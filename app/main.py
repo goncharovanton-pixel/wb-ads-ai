@@ -577,7 +577,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
     if user.is_owner:  # руководителю менеджер отчитывается и по деньгам
         fin = await finance_runner.get_report(session, seller_id, 30)
         keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct",
-                "logistics", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
+                "logistics", "rebill", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
                 "margin_pct", "abc_revenue", "abc_profit")
         digest["finance_30d"] = {"period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
                                  "missing_cost": fin["missing_cost"],

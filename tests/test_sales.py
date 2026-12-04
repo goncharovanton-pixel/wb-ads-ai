@@ -52,3 +52,13 @@ def test_parsing_sales_and_stocks():
     st = parsing.stocks([{"nmId": 1, "quantity": 5, "inWayToClient": 1, "supplierArticle": "a1", "subject": "Свечи"},
                          {"nmId": 1, "quantity": 7, "inWayToClient": 0}])
     assert st[1] == {"quantity": 12, "in_way": 1, "article": "a1", "subject": "Свечи"}
+
+
+def test_stocks_rows_wrapped_and_alt_names():
+    from app.wb_client import _rows
+    assert _rows({"data": {"items": [{"nmId": 1}]}}) == [{"nmId": 1}]
+    assert _rows({"data": [{"nmId": 2}]}) == [{"nmId": 2}]
+    assert _rows([{"nmId": 3}]) == [{"nmId": 3}] and _rows(None) == []
+    st = parsing.stocks([{"nmId": 1, "quantity": 2, "vendorCode": "v1", "subjectName": "Свечи"},
+                         {"nmId": 1, "quantity": 3, "inWayToClient": 1}])
+    assert st[1] == {"quantity": 5, "in_way": 1, "article": "v1", "subject": "Свечи"}

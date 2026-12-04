@@ -73,3 +73,38 @@ def test_fullstats_window_and_ad_days():
     w = parsing.fullstats(raw, today="2026-12-03", since="2026-11-27")[(1, 10)]
     assert (w["views"], w["spend"], w["spend_today"]) == (10, 5, 5)
     assert parsing.ad_days(raw) == {(10, "2026-11-01"): 50, (10, "2026-12-03"): 5}
+
+
+def test_report_days_live_format_2026_12():
+    """Формат отчёта, полученный с живого кабинета 04.12.2026: деньги строками, логистика в
+    deliveryService (deliveryAmount — штуки), хранение paidStorage, дата rrDate."""
+    rows = [
+        {"nmId": 10, "docTypeName": "Продажа", "sellerOperName": "Продажа", "quantity": 1,
+         "retailAmount": "1000.5", "forPay": "800", "commissionPercent": 20, "rrDate": "2026-11-20",
+         "vendorCode": "a10", "deliveryAmount": 0, "deliveryService": "0"},
+        {"nmId": 10, "docTypeName": "", "sellerOperName": "Доставка", "quantity": 0,
+         "deliveryAmount": 1, "returnAmount": 0, "deliveryService": "75.5", "rrDate": "2026-11-20"},
+        {"nmId": 10, "docTypeName": "", "sellerOperName": "Возмещение издержек по перемещению и операционной обработке товара",
+         "quantity": 1, "rebillLogisticCost": "7.6", "rrDate": "2026-11-20"},
+        {"nmId": 10, "docTypeName": "Продажа", "sellerOperName": "Добровольная компенсация при возврате",
+         "quantity": 1, "forPay": "120", "rrDate": "2026-11-20"},
+        {"nmId": 10, "docTypeName": "Возврат", "sellerOperName": "Возврат", "quantity": 1,
+         "retailAmount": "500", "forPay": "400", "rrDate": "2026-11-20"},
+        {"nmId": 0, "docTypeName": "", "sellerOperName": "Хранение", "paidStorage": "300.25", "rrDate": "2026-11-21"},
+        {"nmId": 0, "docTypeName": "", "sellerOperName": "Удержание", "deduction": "50", "paidAcceptance": "10",
+         "rrDate": "2026-11-21"},
+    ]
+    days = {r["nm_id"]: r for r in report_days(rows)}
+    d = days[10]
+    assert d["day"] == "2026-11-20" and d["article"] == "a10"
+    assert d["sales_qty"] == 1 and d["returns_qty"] == 1      # компенсация и возмещение — не продажи
+    assert d["logistics"] == 75.5                            # рубли, а не количество доставок
+    assert d["rebill"] == 7.6
+    assert d["retail"] == 500.5 and d["for_pay"] == 520.0     # 800 + 120 − 400
+    s = days[0]
+    assert s["day"] == "2026-11-21"
+    assert s["storage"] == 300.25 and s["deduction"] == 50.0 and s["acceptance"] == 10.0
+    r = profit_report(list(days.values()), {10: 100.0}, {})
+    assert r["shop_costs"]["storage"] == 300.25 and "rebill" in r["totals"]
+    p = r["products"][0]
+    assert p["profit"] == round(520.0 - 75.5 - 7.6 - 0 * 100.0, 2)

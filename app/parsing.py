@@ -153,16 +153,19 @@ def sales_days(orders: Any, sales: Any) -> list[dict]:
 
 
 def stocks(payload: Any) -> dict[int, dict]:
-    """Ответ /supplier/stocks -> {nm_id: остаток по всем складам}."""
+    """Строки остатков (stocks-report/wb-warehouses, раньше /supplier/stocks) ->
+    {nm_id: остаток по всем складам}. Имена полей нового отчёта не подтверждены, поэтому с запасом."""
     out: dict[int, dict] = {}
     for r in payload or []:
-        nm = r.get("nmId")
+        nm = r.get("nmId", r.get("nmID", r.get("nm_id")))
         if nm is None:
             continue
-        x = out.setdefault(nm, {"quantity": 0, "in_way": 0, "article": r.get("supplierArticle"),
-                                "subject": r.get("subject")})
-        x["quantity"] += r.get("quantity") or 0
-        x["in_way"] += r.get("inWayToClient") or 0
+        x = out.setdefault(nm, {"quantity": 0, "in_way": 0,
+                                "article": r.get("supplierArticle") or r.get("vendorCode"),
+                                "subject": r.get("subject") or r.get("subjectName")})
+        x["article"] = x["article"] or r.get("supplierArticle") or r.get("vendorCode")
+        x["quantity"] += r.get("quantity", r.get("quantityFull", r.get("stockCount"))) or 0
+        x["in_way"] += r.get("inWayToClient", r.get("in_way_to_client")) or 0
     return out
 
 

@@ -8,12 +8,18 @@ from typing import Any, Optional
 AMOUNT_FIELDS = {  # наше поле -> варианты имени в отчёте WB (нормализованные)
     "retail": ("retailamount",),                    # продажа по цене покупателя
     "for_pay": ("ppvzforpay", "forpay"),            # к перечислению продавцу
-    "logistics": ("deliveryrub", "deliveryamount", "logistics"),
-    "storage": ("storagefee", "storage"),
+    # логистика в рублях: deliveryRub в старом отчёте, deliveryService в новом.
+    # deliveryAmount / delivery_amount — это КОЛИЧЕСТВО доставок, не деньги, сюда не брать.
+    "logistics": ("deliveryrub", "deliveryservice"),
+    "rebill": ("rebilllogisticcost",),              # возмещение издержек по перевозке/перемещению
+    "storage": ("paidstorage", "storagefee"),
     "penalty": ("penalty",),
     "deduction": ("deduction",),
-    "acceptance": ("acceptance", "acceptancefee"),
+    "acceptance": ("paidacceptance", "acceptance"),
 }
+EXPENSE_FIELDS = ("logistics", "rebill", "storage", "penalty", "deduction", "acceptance")
+# операции, в которых quantity — проданные/возвращённые штуки (компенсации и корректировки не в счёт)
+QTY_OPERATIONS = ("продажа", "возврат")
 
 
 def _norm(row: dict) -> dict:
@@ -41,7 +47,7 @@ def report_days(rows: Any) -> list[dict]:
     for raw in rows or []:
         r = _norm(raw)
         nm = int(_num(_get(r, "nmid", default=0)))
-        day = str(_get(r, "rrdt", "saledt", "datefrom", default=""))[:10]
+        day = str(_get(r, "rrdate", "rrdt", "saledt", "datefrom", default=""))[:10]
         if len(day) != 10:
             continue
         x = out.setdefault((nm, day), {
@@ -51,7 +57,8 @@ def report_days(rows: Any) -> list[dict]:
         doc = str(_get(r, "doctypename", default="")).lower()
         sign = -1 if "возврат" in doc else 1
         qty = int(_num(_get(r, "quantity", default=0)))
-        if doc:
+        oper = str(_get(r, "selleropername", "supplieropername", default=doc)).lower()
+        if doc and oper in QTY_OPERATIONS:
             if sign > 0:
                 x["sales_qty"] += qty
             else:
@@ -84,7 +91,7 @@ def profit_report(days: list[dict], costs: dict[int, Optional[float]], ads: dict
                   articles: Optional[dict[int, str]] = None) -> dict:
     """days — агрегаты report_days за период; costs — себестоимость единицы; ads — расход на рекламу за период.
 
-    Прибыль товара = к перечислению − логистика − штрафы − удержания − приёмка − хранение
+    Прибыль товара = к перечислению − логистика − возмещение перевозки − штрафы − удержания − приёмка − хранение
                      − себестоимость × (продажи − возвраты) − реклама.
     Расходы без товара (nm_id 0) показываются отдельно и вычитаются только из итога магазина.
     """
@@ -108,7 +115,7 @@ def profit_report(days: list[dict], costs: dict[int, Optional[float]], ads: dict
         if cost is None and net_qty:
             missing_cost.append(nm)
         wb_fee = x["retail"] - x["for_pay"]
-        expenses = x["logistics"] + x["storage"] + x["penalty"] + x["deduction"] + x["acceptance"]
+        expenses = sum(x[k] for k in EXPENSE_FIELDS)
         ad = ads.get(nm, 0.0)
         cogs = (cost or 0.0) * net_qty
         profit = x["for_pay"] - expenses - cogs - ad
@@ -119,7 +126,7 @@ def profit_report(days: list[dict], costs: dict[int, Optional[float]], ads: dict
             "wb_fee": round(wb_fee, 2),
             "wb_fee_pct": round(wb_fee / x["retail"] * 100, 1) if x["retail"] else None,
             "commission_pct": round(x["commission_pct_sum"] / x["commission_pct_n"], 1) if x["commission_pct_n"] else None,
-            "logistics": round(x["logistics"], 2), "storage": round(x["storage"], 2),
+            "logistics": round(x["logistics"], 2), "rebill": round(x["rebill"], 2), "storage": round(x["storage"], 2),
             "penalty": round(x["penalty"], 2), "deduction": round(x["deduction"], 2),
             "acceptance": round(x["acceptance"], 2), "ads": round(ad, 2), "cost_price": cost,
             "cogs": round(cogs, 2), "profit": round(profit, 2) if cost is not None or not net_qty else None,
@@ -133,11 +140,10 @@ def profit_report(days: list[dict], costs: dict[int, Optional[float]], ads: dict
         p["abc_revenue"], p["abc_profit"] = rev_abc[p["nm_id"]], prof_abc[p["nm_id"]]
     products.sort(key=lambda p: -p["revenue"])
 
-    shop_costs = {k: round(shop[k], 2) for k in ("logistics", "storage", "penalty", "deduction", "acceptance")} if shop else {}
+    shop_costs = {k: round(shop[k], 2) for k in EXPENSE_FIELDS} if shop else {}
     shop_extra = sum(shop_costs.values()) - (shop["for_pay"] if shop else 0)
     totals = {k: round(sum(p[k] or 0 for p in products), 2)
-              for k in ("revenue", "for_pay", "wb_fee", "logistics", "storage", "penalty", "deduction",
-                        "acceptance", "ads", "cogs")}
+              for k in ("revenue", "for_pay", "wb_fee", *EXPENSE_FIELDS, "ads", "cogs")}
     totals["net_qty"] = sum(p["net_qty"] for p in products)
     products_profit = sum(p["profit"] or 0 for p in products)
     totals["profit"] = round(products_profit - shop_extra, 2)

@@ -251,17 +251,17 @@ async function viewFinance(id) {
   const rows = r.products.map((p) => `<tr><td>${g(p.abc_revenue)}</td><td>${g(p.abc_profit)}</td>
     <td><a href="#/shop/${id}/product/${p.nm_id}">${p.nm_id}</a></td><td>${esc(p.article || "—")}</td><td class="num">${num(p.net_qty)}</td>
     <td class="num">${num(p.revenue)}</td><td class="num">${num(p.for_pay)}</td><td class="num">${num(p.wb_fee_pct, 1)}</td><td class="num">${num(p.commission_pct, 1)}</td>
-    <td class="num">${num(p.logistics)}</td><td class="num">${num(p.storage)}</td><td class="num">${num(p.penalty + p.deduction)}</td>
+    <td class="num" title="логистика + возмещение издержек по перевозке">${num(p.logistics + (p.rebill || 0))}</td><td class="num">${num(p.storage)}</td><td class="num">${num(p.penalty + p.deduction)}</td>
     <td class="num">${num(p.ads)}</td><td class="num">${num(p.drr_pct, 1)}</td>
     <td class="num">${p.cost_price == null ? `<button class="small plain" data-action="product-settings" data-id="${id}" data-nm="${p.nm_id}">указать</button>` : num(p.cost_price)}</td>
     <td class="num ${p.profit < 0 ? "down" : ""}"><b>${num(p.profit)}</b></td><td class="num">${num(p.profit_per_unit)}</td><td class="num">${num(p.margin_pct, 1)}</td></tr>`);
   view.innerHTML = shopHead(o, "finance") + `<section><div class="between"><h2 style="margin:0">Прибыль за ${r.period.days} дней</h2><div>${per}</div></div>
       <p class="mute" style="font-size:13px">По детальному отчёту WB о реализации. Последний день в отчёте: ${r.period.last_report_day || "отчёта нет"}. WB формирует отчёт раз в неделю, поэтому последние дни могут быть ещё не учтены.</p>
       <div class="tiles">${tile("Выручка, ₽", num(t.revenue))}${tile("К перечислению, ₽", num(t.for_pay))}${tile("Доля WB, ₽", num(t.wb_fee))}
-        ${tile("Логистика, ₽", num(t.logistics))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}
+        ${tile("Логистика, ₽", num(t.logistics + (t.rebill || 0) + (sc.logistics || 0) + (sc.rebill || 0)))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}
         ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
       ${r.missing_cost.length ? `<p class="down" style="margin-bottom:0">Не указана себестоимость у ${r.missing_cost.length} товаров — их прибыль не посчитана. Нажмите «указать» в таблице.</p>` : ""}
-      ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
+      ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
     <section><h2>Товары · ABC по выручке: A ${r.abc_counts.A}, B ${r.abc_counts.B}, C ${r.abc_counts.C}</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
       : '<tr><td class="mute">Отчёта нет. Нажмите «Обновить данные». Нужна категория «Финансы» в токене WB.</td></tr>'}</table></div>
       <p class="mute" style="font-size:13px;margin-bottom:0">A — товары, дающие первые 80 % выручки (прибыли), B — следующие 15 %, C — остальные и убыточные. «Доля WB» — разница между ценой продажи и суммой к перечислению: комиссия вместе с эквайрингом.</p></section>`;

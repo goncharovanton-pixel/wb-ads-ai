@@ -1,8 +1,7 @@
 """Клиент API «Продвижение» WB. Только официальный API, токен категории «Продвижение».
 
-ВАЖНО: пути, поля и лимиты ниже собраны из документации dev.wildberries.ru и заметок
-о её обновлениях; на живом кабинете не проверялись. Перед первым запуском сверьте
-таблицу ENDPOINTS и тела запросов с актуальной документацией.
+Проверено на живом кабинете 04.12.2026 (python -m app.check): все методы ниже, кроме методов
+записи (set_bids, nq_set_minus).
 """
 import asyncio
 import time
@@ -18,10 +17,12 @@ ENDPOINTS = {
     "fullstats": ("GET",   "/adv/v3/fullstats",         21.0),
     "min_bids":  ("POST",  "/api/advert/v1/bids/min",   3.5),
     "set_bids":  ("PATCH", "/api/advert/v1/bids",       0.25),
-    # продажи и остатки: API «Статистика», 1 запрос в минуту на метод
+    # продажи: API «Статистика», 1 запрос в минуту на метод
     "st_orders": ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/orders", 61.0),
     "st_sales":  ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/sales",  61.0),
-    "st_stocks": ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/stocks", 61.0),
+    # остатки на складах WB: API «Аналитика» (категория «Аналитика» в токене), 1 запрос в 20 с.
+    # Старый GET statistics-api .../supplier/stocks WB отключил 23.06.2026.
+    "st_stocks": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/stocks-report/wb-warehouses", 20.5),
     # детальный отчёт о реализации (новая версия, старая v5 отключена WB)
     "fin_detailed": ("POST", "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed", 61.0),
     # поисковые кластеры
@@ -57,6 +58,17 @@ _limiters: dict[int, _Limiter] = {}
 def _chunks(seq, n):
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
+
+
+def _rows(data) -> list[dict]:
+    """Список строк из ответа: голый список или обёртка {"data": [...]}, {"data": {"items": [...]}}."""
+    for _ in range(3):
+        if isinstance(data, list):
+            return data
+        if not isinstance(data, dict):
+            return []
+        data = next((data[k] for k in ("data", "items", "stocks", "report") if k in data), None)
+    return data if isinstance(data, list) else []
 
 
 class WBClient:
@@ -118,8 +130,20 @@ class WBClient:
     async def stat_sales(self, date_from: str) -> list[dict]:
         return await self._call("st_sales", params={"dateFrom": date_from, "flag": 0}) or []
 
-    async def stat_stocks(self) -> list[dict]:
-        return await self._call("st_stocks", params={"dateFrom": "2019-06-20"}) or []
+    async def stat_stocks(self, page: int = 250000, max_pages: int = 20) -> list[dict]:
+        """Текущие остатки на складах WB, офсетная пагинация (до 250 000 строк за запрос).
+
+        Проверено 04.12.2026: тело {"limit", "offset"}; строки «товар × размер × склад» с полями
+        nmId, chrtId, quantity, inWayToClient, inWayFromClient, warehouseId, warehouseName, regionName.
+        """
+        out = []
+        for i in range(max_pages):
+            data = await self._call("st_stocks", json={"limit": page, "offset": i * page})
+            rows = _rows(data)
+            out += rows
+            if len(rows) < page:
+                break
+        return out
 
     # ---- финансы (нужна категория «Финансы» в токене) ----
 

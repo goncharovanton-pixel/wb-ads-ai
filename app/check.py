@@ -8,7 +8,7 @@ import getpass
 import os
 from datetime import date, timedelta
 
-from . import parsing
+from . import finance, parsing
 from .wb_client import WBClient
 
 
@@ -24,7 +24,8 @@ def shape(obj, depth=0):
 
 
 async def main():
-    token = os.getenv("WB_TOKEN") or getpass.getpass("Токен WB (категория «Продвижение»): ")
+    token = os.getenv("WB_TOKEN") or getpass.getpass(
+        "Токен WB (категории «Продвижение», «Статистика», «Финансы», «Аналитика»; только чтение): ")
     client = WBClient(token.strip(), seller_id=0)
     ok = True
 
@@ -90,20 +91,31 @@ async def main():
     else:
         print("Кампаний с ручной ставкой в поиске нет — кластеры не проверялись.")
 
-    print("\nПродажи и остатки (нужна категория «Статистика» в этом же токене):")
+    print("\nПродажи (нужна категория «Статистика» в этом же токене):")
     since = (end - timedelta(days=3)).isoformat()
     for title, call in (("Заказы за 3 дня", client.stat_orders(since)),
-                        ("Выкупы и возвраты за 3 дня", client.stat_sales(since)),
-                        ("Остатки", client.stat_stocks())):
+                        ("Выкупы и возвраты за 3 дня", client.stat_sales(since))):
         data = await step(title, call)
         if data is not None:
             print(f"         строк: {len(data)}; поля: {sorted(shape(data)[0]) if data else '—'}")
+
+    print("\nОстатки на складах WB (нужна категория «Аналитика»):")
+    data = await step("Остатки", client.stat_stocks(max_pages=1))
+    if data is not None:
+        print(f"         строк: {len(data)}; поля: {sorted(shape(data)[0]) if data else '—'}")
+        print(f"         разобрано товаров: {len(parsing.stocks(data))}")
+        if data and not parsing.stocks(data):
+            ok = False
+            print("         [ВНИМАНИЕ] ответ пришёл, но формат не тот, что ждёт parsing.stocks")
 
     print("\nФинансовый отчёт (нужна категория «Финансы»; отчёт WB формирует раз в неделю):")
     fin = await step("Детальный отчёт о реализации за 14 дней",
                      client.finance_report((end - timedelta(days=14)).isoformat(), end.isoformat(), max_pages=1))
     if fin is not None:
         print(f"         строк: {len(fin)}; поля: {sorted(fin[0]) if fin else '—'}")
+        days = finance.report_days(fin)
+        print("         разобрано, ₽: " + ", ".join(
+            f"{k} {sum(d[k] for d in days):.0f}" for k in ("retail", "for_pay", *finance.EXPENSE_FIELDS)))
 
     print("\nИтог:", "всё читается, можно подключать кабинет в панели." if ok
           else "есть расхождения — пришлите этот вывод, поправлю клиент.")

@@ -6,7 +6,7 @@ from sqlalchemy import delete, select
 from . import parsing, sales
 from .crypto import decrypt
 from .models import Item, Product, SaleDay, Seller, Stock
-from .wb_client import WBClient
+from .wb_client import WBClient, WBError
 
 HISTORY_DAYS = 35
 
@@ -17,14 +17,18 @@ async def sync_sales(session, seller: Seller) -> int:
     date_from = (date.today() - timedelta(days=HISTORY_DAYS)).isoformat()
     rows = parsing.sales_days(await client.stat_orders(date_from), await client.stat_sales(date_from))
     rows = [r for r in rows if r["day"] >= date_from]
-    stock = parsing.stocks(await client.stat_stocks())
+    try:  # остатки — другой API (нужна категория «Аналитика»); без них продажи всё равно сохраняем
+        stock = parsing.stocks(await client.stat_stocks())
+    except WBError:
+        stock = None
 
     await session.execute(delete(SaleDay).where(SaleDay.seller_id == seller.id, SaleDay.day >= date_from))
     for r in rows:
         session.add(SaleDay(seller_id=seller.id, **r))
-    await session.execute(delete(Stock).where(Stock.seller_id == seller.id))
-    for nm_id, s in stock.items():
-        session.add(Stock(seller_id=seller.id, nm_id=nm_id, **s))
+    if stock is not None:  # при ошибке оставляем прошлые остатки, а не стираем их
+        await session.execute(delete(Stock).where(Stock.seller_id == seller.id))
+        for nm_id, s in stock.items():
+            session.add(Stock(seller_id=seller.id, nm_id=nm_id, **s))
     await session.flush()
 
     # «на сколько дней хватит остатка» теперь считается само и попадает в движок ставок
