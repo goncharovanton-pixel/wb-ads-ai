@@ -1,0 +1,75 @@
+from app import auth, parsing
+from app.finance import abc, profit_report, report_days
+
+
+def test_report_days_v1_and_v5_names():
+    rows = [
+        # новая версия: camelCase, суммы строками
+        {"rrdId": 1, "nmId": 10, "saName": "a10", "docTypeName": "Продажа", "quantity": 1, "retailAmount": "1000",
+         "forPay": "800", "deliveryRub": "0", "commissionPercent": "15", "rrDt": "2026-11-20"},
+        # старая версия: snake_case
+        {"rrd_id": 2, "nm_id": 10, "doc_type_name": "Продажа", "quantity": 1, "retail_amount": 1000,
+         "ppvz_for_pay": 820, "commission_percent": 13, "rr_dt": "2026-11-20"},
+        {"rrdId": 3, "nmId": 10, "docTypeName": "Возврат", "quantity": 1, "retailAmount": "1000", "forPay": "800",
+         "rrDt": "2026-11-20"},
+        {"rrdId": 4, "nmId": 10, "supplierOperName": "Логистика", "deliveryRub": "90", "rrDt": "2026-11-20"},
+        {"rrdId": 5, "nmId": 0, "supplierOperName": "Хранение", "storageFee": "300", "rrDt": "2026-11-20"},
+        {"rrdId": 6, "nmId": 10, "rrDt": ""},
+    ]
+    days = {r["nm_id"]: r for r in report_days(rows)}
+    p = days[10]
+    assert (p["sales_qty"], p["returns_qty"]) == (2, 1)
+    assert (p["retail"], p["for_pay"], p["logistics"]) == (1000.0, 820.0, 90.0)
+    assert p["commission_pct_sum"] / p["commission_pct_n"] == 14.0 and p["article"] == "a10"
+    assert days[0]["storage"] == 300.0
+
+
+def test_profit_report():
+    days = [{"nm_id": 10, "day": "2026-11-20", "article": "a10", "sales_qty": 10, "returns_qty": 1,
+             "retail": 9000.0, "for_pay": 7000.0, "logistics": 900.0, "storage": 100.0, "penalty": 0.0,
+             "deduction": 0.0, "acceptance": 0.0, "commission_pct_sum": 150.0, "commission_pct_n": 10},
+            {"nm_id": 20, "day": "2026-11-20", "article": "a20", "sales_qty": 2, "returns_qty": 0,
+             "retail": 1000.0, "for_pay": 800.0, "logistics": 200.0, "storage": 0.0, "penalty": 0.0,
+             "deduction": 0.0, "acceptance": 0.0, "commission_pct_sum": 0.0, "commission_pct_n": 0},
+            {"nm_id": 0, "day": "2026-11-20", "article": None, "sales_qty": 0, "returns_qty": 0,
+             "retail": 0.0, "for_pay": 0.0, "logistics": 0.0, "storage": 500.0, "penalty": 0.0,
+             "deduction": 100.0, "acceptance": 0.0, "commission_pct_sum": 0.0, "commission_pct_n": 0}]
+    r = profit_report(days, {10: 300.0}, {10: 1000.0, 30: 50.0})
+    p = {x["nm_id"]: x for x in r["products"]}
+    # 7000 − 900 − 100 − 300 × 9 − 1000 = 2300
+    assert p[10]["profit"] == 2300.0 and p[10]["profit_per_unit"] == round(2300 / 9, 2)
+    assert p[10]["wb_fee_pct"] == 22.2 and p[10]["commission_pct"] == 15.0 and p[10]["drr_pct"] == 11.1
+    assert p[20]["profit"] is None and r["missing_cost"] == [20]       # себестоимости нет — прибыль не считаем
+    assert p[30]["profit"] == -50.0                                    # реклама без продаж — убыток
+    assert r["shop_costs"]["storage"] == 500.0
+    assert r["totals"]["profit"] == 2300.0 - 50.0 - 600.0              # минус расходы магазина
+    assert (p[10]["abc_revenue"], p[20]["abc_revenue"], p[30]["abc_revenue"]) == ("A", "B", "C")
+
+
+def test_abc():
+    g = abc({"a": 70, "b": 20, "c": 6, "d": 4, "e": -5, "f": 0})
+    assert g == {"a": "A", "b": "A", "c": "B", "d": "C", "e": "C", "f": "C"}
+    assert abc({}) == {}
+
+
+def test_tokens_and_passwords(monkeypatch):
+    monkeypatch.setattr(auth.settings.__class__, "secret_key", "k" * 44, raising=False)
+    h = auth.hash_password("secret123")
+    assert auth.check_password("secret123", h) and not auth.check_password("wrong", h)
+    assert not auth.check_password("x", "garbage")
+    t = auth.make_token(auth.Principal(5, "ivan", "manager"), now=1000)
+    p = auth.read_token(t, now=2000)
+    assert (p.user_id, p.login, p.role, p.is_owner) == (5, "ivan", "manager", False)
+    assert auth.read_token(t, now=1000 + auth.TOKEN_TTL + 1) is None      # просрочен
+    data, sig = t.split(".")
+    assert auth.read_token(data + "." + "0" * len(sig), now=2000) is None  # подделан
+    assert auth.read_token("мусор") is None
+
+
+def test_fullstats_window_and_ad_days():
+    raw = [{"advertId": 1, "days": [
+        {"date": "2026-11-01T00:00:00Z", "apps": [{"nms": [{"nmId": 10, "views": 100, "clicks": 1, "sum": 50}]}]},
+        {"date": "2026-12-03T00:00:00Z", "apps": [{"nms": [{"nmId": 10, "views": 10, "clicks": 1, "sum": 5}]}]}]}]
+    w = parsing.fullstats(raw, today="2026-12-03", since="2026-11-27")[(1, 10)]
+    assert (w["views"], w["spend"], w["spend_today"]) == (10, 5, 5)
+    assert parsing.ad_days(raw) == {(10, "2026-11-01"): 50, (10, "2026-12-03"): 5}

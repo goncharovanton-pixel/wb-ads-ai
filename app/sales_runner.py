@@ -1,0 +1,63 @@
+"""Продажи и остатки: сбор из API «Статистика» и сводка для пульта и менеджера."""
+from datetime import date, timedelta
+
+from sqlalchemy import delete, select
+
+from . import parsing, sales
+from .crypto import decrypt
+from .models import Item, Product, SaleDay, Seller, Stock
+from .wb_client import WBClient
+
+HISTORY_DAYS = 35
+
+
+async def sync_sales(session, seller: Seller) -> int:
+    """Тянет заказы, выкупы и остатки. Возвращает число строк «товар × день»."""
+    client = WBClient(decrypt(seller.token_enc), seller.id)
+    date_from = (date.today() - timedelta(days=HISTORY_DAYS)).isoformat()
+    rows = parsing.sales_days(await client.stat_orders(date_from), await client.stat_sales(date_from))
+    rows = [r for r in rows if r["day"] >= date_from]
+    stock = parsing.stocks(await client.stat_stocks())
+
+    await session.execute(delete(SaleDay).where(SaleDay.seller_id == seller.id, SaleDay.day >= date_from))
+    for r in rows:
+        session.add(SaleDay(seller_id=seller.id, **r))
+    await session.execute(delete(Stock).where(Stock.seller_id == seller.id))
+    for nm_id, s in stock.items():
+        session.add(Stock(seller_id=seller.id, nm_id=nm_id, **s))
+    await session.flush()
+
+    # «на сколько дней хватит остатка» теперь считается само и попадает в движок ставок
+    digest = await get_digest(session, seller.id)
+    products = {p.nm_id: p for p in (await session.scalars(
+        select(Product).where(Product.seller_id == seller.id))).all()}
+    for p in digest["products"]:
+        if p["days_left"] is None:
+            continue
+        product = products.get(p["nm_id"])
+        if product is None:
+            product = Product(seller_id=seller.id, nm_id=p["nm_id"])
+            session.add(product)
+        product.stock_days = p["days_left"]
+    await session.commit()
+    return len(rows)
+
+
+async def get_digest(session, seller_id: int) -> dict:
+    days = [{"nm_id": r.nm_id, "day": r.day, "article": r.article, "orders_qty": r.orders_qty,
+             "orders_sum": r.orders_sum, "cancels": r.cancels, "sales_qty": r.sales_qty,
+             "sales_sum": r.sales_sum, "returns_qty": r.returns_qty}
+            for r in (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()]
+    stock = {s.nm_id: {"quantity": s.quantity, "in_way": s.in_way, "article": s.article, "subject": s.subject}
+             for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all()}
+    ads: dict[int, dict] = {}
+    seen = set()
+    for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
+        if (it.advert_id, it.nm_id) in seen:  # статистика общая для зон одной кампании
+            continue
+        seen.add((it.advert_id, it.nm_id))
+        a = ads.setdefault(it.nm_id, {"spend": 0.0, "orders": 0, "revenue": 0.0})
+        a["spend"] += it.spend
+        a["orders"] += it.orders
+        a["revenue"] += it.revenue
+    return sales.build_digest(days, stock, ads, date.today())

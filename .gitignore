@@ -1,0 +1,8 @@
+# секреты и локальные данные — никогда не в репозиторий
+.env
+*.db
+*.db-journal
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store

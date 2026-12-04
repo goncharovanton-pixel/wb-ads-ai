@@ -23,7 +23,7 @@ fi
 set -a; . ./.env; set +a
 echo
 echo "Панель: http://127.0.0.1:8000"
-echo "Пароль панели: $ADMIN_TOKEN"
+echo "Первый вход: логин admin, пароль $ADMIN_TOKEN"
 echo "Режим советов (DRY_RUN=$DRY_RUN): ставки в WB не отправляются."
 echo "Остановить: Ctrl+C"
 echo

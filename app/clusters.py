@@ -1,0 +1,149 @@
+"""Правила автоисключения поисковых кластеров. Чистая логика без сети и БД.
+
+Конфигурация (хранится как JSON на кабинет):
+{
+  "enabled": true,
+  "rules": [                       # правила объединяются через ИЛИ
+    {"conditions": [               # условия внутри правила — через И
+        {"metric": "views", "min": 500},
+        {"metric": "ctr", "max": 1.0}],
+     "words_any": []}              # и/или: кластер содержит любое из слов
+  ],
+  "no_order_spend_factor": 2.0,    # 0 — выключено; иначе: заказов нет, а потрачено
+                                   # больше N допустимых стоимостей заказа
+  "keep_words": []                 # кластеры с этими словами не исключаются никогда
+}
+Границы min и max включаются. Метрика, которую нельзя посчитать (деление на ноль),
+условию не соответствует.
+"""
+from dataclasses import dataclass
+from typing import Optional
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "rules": [{"conditions": [{"metric": "views", "min": 500},
+                              {"metric": "ctr", "max": 1.0}], "words_any": []}],
+    "no_order_spend_factor": 2.0,
+    "keep_words": [],
+}
+
+METRICS = {
+    "views": "Показы", "clicks": "Клики", "atbs": "Корзины", "orders": "Заказы",
+    "spend": "Расход, ₽", "ctr": "CTR, %", "cpc": "CPC, ₽",
+    "cart_cost": "Стоимость корзины, ₽", "order_cost": "Стоимость заказа, ₽",
+    "click_to_cart": "Клик → корзина, %", "click_to_order": "Клик → заказ, %",
+}
+
+
+@dataclass
+class Cluster:
+    norm_query: str
+    views: int = 0
+    clicks: int = 0
+    atbs: int = 0
+    orders: int = 0
+    spend: float = 0.0
+
+
+def _ratio(a: float, b: float, k: float = 1.0) -> Optional[float]:
+    return a / b * k if b else None
+
+
+def metric(c: Cluster, name: str) -> Optional[float]:
+    if name in ("views", "clicks", "atbs", "orders", "spend"):
+        return float(getattr(c, name))
+    return {
+        "ctr": _ratio(c.clicks, c.views, 100),
+        "cpc": _ratio(c.spend, c.clicks),
+        "cart_cost": _ratio(c.spend, c.atbs),
+        "order_cost": _ratio(c.spend, c.orders),
+        "click_to_cart": _ratio(c.atbs, c.clicks, 100),
+        "click_to_order": _ratio(c.orders, c.clicks, 100),
+    }.get(name)
+
+
+def _has_word(query: str, words) -> Optional[str]:
+    q = query.lower()
+    for w in words or []:
+        w = str(w).strip().lower()
+        if w and w in q:
+            return w
+    return None
+
+
+def _fmt(v: float) -> str:
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def _rule_reason(c: Cluster, rule: dict) -> Optional[str]:
+    conditions = rule.get("conditions") or []
+    words = rule.get("words_any") or []
+    if not conditions and not words:
+        return None  # пустое правило ничего не исключает
+    parts = []
+    for cond in conditions:
+        value = metric(c, cond.get("metric", ""))
+        if value is None:
+            return None
+        lo, hi = cond.get("min"), cond.get("max")
+        if lo is not None and value < lo:
+            return None
+        if hi is not None and value > hi:
+            return None
+        parts.append(f"{METRICS.get(cond['metric'], cond['metric'])}: {_fmt(value)}")
+    if words:
+        word = _has_word(c.norm_query, words)
+        if word is None:
+            return None
+        parts.append(f"содержит «{word}»")
+    return ", ".join(parts)
+
+
+def validate(config: dict) -> dict:
+    """Приводит конфигурацию к ожидаемому виду, бросает ValueError на мусоре."""
+    if not isinstance(config, dict):
+        raise ValueError("Конфигурация должна быть объектом")
+    rules = []
+    for rule in config.get("rules") or []:
+        conditions = []
+        for cond in rule.get("conditions") or []:
+            if cond.get("metric") not in METRICS:
+                raise ValueError(f"Неизвестная метрика: {cond.get('metric')}")
+            lo, hi = cond.get("min"), cond.get("max")
+            if lo is None and hi is None:
+                raise ValueError("У условия нужна хотя бы одна граница")
+            conditions.append({"metric": cond["metric"],
+                               "min": None if lo is None else float(lo),
+                               "max": None if hi is None else float(hi)})
+        words = [str(w).strip() for w in rule.get("words_any") or [] if str(w).strip()]
+        if conditions or words:
+            rules.append({"conditions": conditions, "words_any": words})
+    factor = float(config.get("no_order_spend_factor") or 0)
+    if factor < 0:
+        raise ValueError("Множитель расхода без заказов не может быть отрицательным")
+    return {
+        "enabled": bool(config.get("enabled", True)),
+        "rules": rules,
+        "no_order_spend_factor": factor,
+        "keep_words": [str(w).strip() for w in config.get("keep_words") or [] if str(w).strip()],
+    }
+
+
+def evaluate(c: Cluster, config: dict, allowed_cpo: Optional[float] = None) -> Optional[str]:
+    """Причина исключения кластера или None, если его надо оставить.
+
+    allowed_cpo — сколько можно потратить на один заказ по экономике товара, ₽.
+    """
+    if not config.get("enabled", True):
+        return None
+    if _has_word(c.norm_query, config.get("keep_words")):
+        return None
+    factor = config.get("no_order_spend_factor") or 0
+    if factor and allowed_cpo and c.orders == 0 and c.spend >= factor * allowed_cpo:
+        return (f"Потрачено {_fmt(c.spend)} ₽ без заказов — больше {_fmt(factor)} допустимых "
+                f"стоимостей заказа ({_fmt(allowed_cpo)} ₽)")
+    for i, rule in enumerate(config.get("rules") or [], 1):
+        reason = _rule_reason(c, rule)
+        if reason:
+            return f"Правило {i}: {reason}"
+    return None

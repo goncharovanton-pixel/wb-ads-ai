@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WB Ads AI</title>
+<style>
+  :root { --bg:#f3f5f4; --card:#fff; --ink:#15211d; --mute:#6b7773; --line:#e1e6e3; --acc:#0f766e; --soft:#e0f2ef; --ok:#15803d; --bad:#b42318; --warn:#b45309; --warnbg:#fdf0dc; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  a { color:var(--acc); text-decoration:none; } a:hover { text-decoration:underline; }
+  header { display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header .logo { font-weight:700; font-size:17px; color:var(--ink); margin-right:auto; }
+  main { max-width:1240px; margin:0 auto; padding:20px; display:grid; gap:16px; }
+  section, .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  h1 { font-size:22px; margin:0; } h2 { font-size:16px; margin:0 0 12px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
+  .between { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+  label { display:grid; gap:4px; font-size:12px; color:var(--mute); }
+  label.inline { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--ink); }
+  input, select { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); min-width:0; }
+  input[type=number] { width:120px; }
+  button { font:inherit; padding:8px 14px; border:1px solid var(--acc); border-radius:8px; background:var(--acc); color:#fff; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--acc); } button.small { padding:4px 9px; font-size:13px; }
+  button.plain { border-color:var(--line); background:#fff; color:var(--ink); }
+  button:disabled { opacity:.5; cursor:wait; }
+  .tabs { display:flex; gap:4px; flex-wrap:wrap; }
+  .tabs a { padding:7px 12px; border-radius:8px; color:var(--ink); } .tabs a.on { background:var(--soft); color:var(--acc); font-weight:600; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; }
+  .tile { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#fff; }
+  .tile b { display:block; font-size:19px; font-variant-numeric:tabular-nums; } .tile span { font-size:12px; color:var(--mute); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; font-size:13.5px; }
+  th, td { text-align:left; padding:8px 9px; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:middle; }
+  td.wrap { white-space:normal; min-width:230px; } th { font-size:12px; color:var(--mute); font-weight:600; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .chip { display:inline-block; padding:2px 8px; border-radius:20px; font-size:12px; background:var(--soft); color:var(--acc); margin:1px 2px 1px 0; }
+  .chip.warn { background:var(--warnbg); color:var(--warn); } .chip.gray { background:#eef0ef; color:var(--mute); }
+  .up { color:var(--ok); } .down { color:var(--bad); } .mute { color:var(--mute); } .hidden { display:none !important; }
+  .switch { position:relative; display:inline-block; width:38px; height:22px; vertical-align:middle; }
+  .switch input { opacity:0; width:0; height:0; }
+  .switch i { position:absolute; inset:0; background:#cfd6d3; border-radius:22px; transition:.15s; cursor:pointer; }
+  .switch i:before { content:""; position:absolute; width:16px; height:16px; left:3px; top:3px; background:#fff; border-radius:50%; transition:.15s; }
+  .switch input:checked + i { background:var(--acc); } .switch input:checked + i:before { transform:translateX(16px); }
+  .event { display:grid; grid-template-columns:auto 1fr auto; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); align-items:start; }
+  .event:last-child { border-bottom:0; } .event time { font-size:12px; color:var(--mute); white-space:nowrap; }
+  #msg { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:var(--ink); color:#fff; padding:10px 16px; border-radius:8px; max-width:90vw; display:none; z-index:30; }
+  #modal { position:fixed; inset:0; background:rgba(21,33,29,.45); display:none; align-items:flex-start; justify-content:center; padding:6vh 14px; z-index:20; overflow:auto; }
+  #modal .card { width:100%; max-width:520px; display:grid; gap:14px; }
+  #advice { white-space:pre-wrap; margin-top:12px; }
+  .chat { display:grid; gap:10px; max-height:58vh; overflow:auto; padding:4px 2px; }
+  .bubble { padding:10px 12px; border-radius:12px; white-space:pre-wrap; max-width:85%; }
+  .bubble.user { background:var(--soft); justify-self:end; } .bubble.assistant { background:#f6f7f6; border:1px solid var(--line); }
+  .alerts li { margin:4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <a class="logo" href="#/shops">WB Ads AI</a>
+  <span id="mode" class="chip hidden"></span>
+  <span id="who" class="mute hidden" style="font-size:13px"></span>
+  <button id="logout" class="small plain hidden" data-action="logout">Выйти</button>
+</header>
+<main id="view"></main>
+<div id="modal"></div>
+<div id="msg"></div>
+
+<script>
+const $ = (sel, el = document) => el.querySelector(sel);
+const view = $("#view");
+let token = "", me = null, dryRun = true, aiReady = false, cache = {};
+try { token = localStorage.getItem("wbads_token") || ""; } catch (e) {}
+const isOwner = () => me && me.role === "owner";
+
+const ZONE = { search: "Поиск", recommendations: "Рекомендации", combined: "Единая" };
+const STATUS = { proposed: "совет", applied: "применено", rejected: "отклонено", failed: "ошибка" };
+const EVENT = { bid: "Ставка", cluster_exclude: "Исключение кластера", cluster_bid: "Ставка кластера" };
+
+function toast(text) {
+  const m = $("#msg"); m.textContent = text; m.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = "none", 6000);
+}
+async function api(path, method = "GET", body) {
+  const resp = await fetch("/api" + path, {
+    method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401 && path !== "/login") { logout(); throw new Error(data.detail || "Войдите заново"); }
+  if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Ошибка " + resp.status);
+  return data;
+}
+const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const num = (v, d = 0) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { maximumFractionDigits: d });
+const when = (t) => t ? new Date(t).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : "—";
+const campType = (c) => c.payment_type === "cpc" ? "Оплата за клики" : c.bid_type === "unified" ? "Единая ставка" : "Ручная ставка";
+async function busy(btn, fn) {
+  if (btn) btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message); } finally { if (btn) btn.disabled = false; }
+}
+const tile = (label, value) => `<div class="tile"><b>${value}</b><span>${label}</span></div>`;
+function totalsTiles(t, budget) {
+  return `<div class="tiles">${tile("Показы", num(t.views))}${tile("Клики", num(t.clicks))}${tile("CTR, %", num(t.ctr, 2))}
+    ${tile("CPC, ₽", num(t.cpc, 2))}${tile("Заказы", num(t.orders))}${tile("Расход, ₽", num(t.spend))}${tile("ДРР, %", num(t.drr, 1))}
+    ${tile("Сегодня, ₽", num(t.spend_today) + (budget ? ` <span class="mute" style="font-size:13px">/ ${num(budget)}</span>` : ""))}</div>`;
+}
+function shopHead(o, active) {
+  const id = o.seller.id, tab = (key, label, href) => `<a class="${active === key ? "on" : ""}" href="${href}">${label}</a>`;
+  return `<div class="between"><div><a href="#/shops" class="mute">Магазины</a> / <h1 style="display:inline">${esc(o.seller.name)}</h1></div>
+    <div class="row"><span class="mute" style="font-size:13px">${o.seller.last_error ? "Ошибка: " + esc(o.seller.last_error) : "Обновлено: " + when(o.seller.last_sync)}</span>
+    <button data-action="refresh" data-id="${id}">Обновить данные</button></div></div>
+    <div class="tabs">${tab("sales", "Продажи", `#/shop/${id}/sales`)}${isOwner() ? tab("finance", "Финансы", `#/shop/${id}/finance`) : ""}${tab("products", "Реклама", `#/shop/${id}`)}${tab("manager", "Менеджер", `#/shop/${id}/manager`)}${tab("feed", "Лента событий", `#/shop/${id}/feed`)}${isOwner() ? tab("settings", "Настройки", `#/shop/${id}/settings`) : ""}</div>`;
+}
+function aiCell(o, p) {
+  const s = p.settings;
+  return `<label class="switch" title="Автоприменение советов по этому товару"><input type="checkbox" data-action="toggle-ai" data-id="${o.seller.id}" data-nm="${p.nm_id}" ${s.ai_enabled ? "checked" : ""}><i></i></label>
+    <span class="chip">${esc(o.strategies[s.strategy]?.name || s.strategy)}</span>
+    <span class="mute">${s.daily_budget ? num(s.daily_budget) + " ₽/день" : "без лимита"}</span>
+    <button class="small plain" data-action="product-settings" data-id="${o.seller.id}" data-nm="${p.nm_id}">Настроить</button>`;
+}
+async function loadOverview(id, force) {
+  if (force || !cache[id]) cache[id] = await api(`/sellers/${id}/overview`);
+  return cache[id];
+}
+
+/* ---------- экраны ---------- */
+function viewLogin() {
+  view.innerHTML = `<section><h2>Вход</h2><div class="row">
+    <label>Логин<input id="login" autocomplete="username"></label>
+    <label>Пароль<input id="password" type="password" autocomplete="current-password"></label>
+    <button data-action="login">Войти</button></div>
+    <p class="mute" style="font-size:13px;margin-bottom:0">Первый вход: логин <b>admin</b>, пароль — ADMIN_TOKEN из файла .env. Потом заведите пользователей в настройках магазина.</p></section>`;
+  $("#password").onkeydown = (e) => { if (e.key === "Enter") actions.login($("[data-action=login]")); };
+}
+
+async function viewShops() {
+  const list = await api("/sellers");
+  view.innerHTML = `<div class="between"><h1>Магазины</h1></div>
+    <div class="grid">${list.map((s) => `<div class="card">
+      <div class="between"><h2 style="margin:0">${esc(s.name)}</h2><a href="#/shop/${s.id}/sales"><button>Открыть</button></a></div>
+      <p class="mute" style="margin:8px 0 12px;font-size:13px">${s.last_error ? '<span class="down">Ошибка: ' + esc(s.last_error) + "</span>" : "Обновлено: " + when(s.last_sync)}</p>
+      <div class="tiles">${tile("Товаров", num(s.products))}${tile("Активных кампаний", `${num(s.active_campaigns)} <span class="mute" style="font-size:13px">/ ${num(s.campaigns)}</span>`)}
+        ${tile("Расход за период, ₽", num(s.spend))}${tile("Расход сегодня, ₽", num(s.spend_today))}</div></div>`).join("")
+      || '<p class="mute">Магазинов пока нет. Добавьте первый ниже.</p>'}</div>
+    <section class="${isOwner() ? "" : "hidden"}"><h2>Добавить магазин</h2><div class="row">
+      <label>Название<input id="sname" placeholder="Мой магазин"></label>
+      <label style="flex:1;min-width:220px">API-токен WB (категории «Продвижение», «Статистика», «Финансы»)<input id="stoken" type="password"></label>
+      <button data-action="add-shop">Добавить</button></div>
+      <p class="mute" style="margin:10px 0 0;font-size:13px">Для первой проверки возьмите токен только на чтение: с ним сервис не сможет ничего изменить.</p></section>`;
+}
+
+async function viewShop(id) {
+  const o = await loadOverview(id, true);
+  const head = `<tr><th>Артикул WB</th><th>ИИ-управление</th><th>Кампании</th><th class="num">Показы</th><th class="num">Клики</th>
+    <th class="num">CTR %</th><th class="num">Заказы</th><th class="num">Расход ₽</th><th class="num">ДРР %</th><th class="num">Сегодня ₽</th><th>Советы</th></tr>`;
+  const rows = o.products.map((p) => {
+    const kinds = [...new Set(p.campaigns.map((c) => campType(c) + (c.status === 9 ? "" : " (пауза)")))];
+    const t = p.totals;
+    return `<tr><td><a href="#/shop/${id}/product/${p.nm_id}"><b>${p.nm_id}</b></a></td><td>${aiCell(o, p)}</td>
+      <td>${kinds.map((k) => `<span class="chip ${k.includes("пауза") ? "gray" : ""}">${k}</span>`).join("")}</td>
+      <td class="num">${num(t.views)}</td><td class="num">${num(t.clicks)}</td><td class="num">${num(t.ctr, 2)}</td>
+      <td class="num">${num(t.orders)}</td><td class="num">${num(t.spend)}</td><td class="num">${num(t.drr, 1)}</td>
+      <td class="num">${num(t.spend_today)}</td>
+      <td>${p.pending ? `<a href="#/shop/${id}/product/${p.nm_id}"><span class="chip warn">${p.pending}</span></a>` : '<span class="mute">нет</span>'}</td></tr>`;
+  });
+  view.innerHTML = shopHead(o, "products") + `<section>${totalsTiles(o.totals)}</section>
+    <section><h2>Товары: ${o.products.length}</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
+      : '<tr><td class="mute">Данных нет. Нажмите «Обновить данные».</td></tr>'}</table></div></section>`;
+}
+
+async function viewProduct(id, nm) {
+  const o = await loadOverview(id, true);
+  const p = o.products.find((x) => x.nm_id === nm);
+  if (!p) { view.innerHTML = shopHead(o, "products") + '<section class="mute">Товар не найден в рекламных кампаниях.</section>'; return; }
+  const [decisions, ca, clusters] = await Promise.all([
+    api(`/sellers/${id}/decisions`), api(`/sellers/${id}/cluster-actions`), api(`/sellers/${id}/clusters?nm_id=${nm}`)]);
+  const pendingBids = decisions.filter((d) => d.nm_id === nm && d.status === "proposed");
+  const adviceByCluster = {};
+  ca.items.filter((a) => a.nm_id === nm && a.status === "proposed").forEach((a) => adviceByCluster[a.advert_id + "|" + a.norm_query] = a);
+
+  const camps = p.campaigns.map((c) => {
+    const advice = pendingBids.filter((d) => d.advert_id === c.advert_id);
+    return `<div class="card"><div class="between"><h2 style="margin:0">${esc(c.name || "Кампания")} <span class="mute">#${c.advert_id}</span></h2>
+        <span><span class="chip">${campType(c)}</span><span class="chip ${c.status === 9 ? "" : "gray"}">${c.status === 9 ? "Активна" : "Пауза"}</span></span></div>
+      <table style="margin:10px 0">${c.placements.map((z) => `<tr><td>${ZONE[z.placement] || esc(z.placement)}</td>
+        <td class="num"><b>${num(z.bid, 2)} ₽</b></td><td class="mute">минимум WB: ${num(z.min_bid, 2)} ₽</td></tr>`).join("")}</table>
+      <p class="mute" style="margin:0 0 8px;font-size:13px">Показы ${num(c.views)} · клики ${num(c.clicks)} · заказы ${num(c.orders)} · расход ${num(c.spend)} ₽ · сегодня ${num(c.spend_today)} ₽</p>
+      ${advice.map((d) => `<div class="event"><span class="chip warn">совет</span>
+        <div><b>${ZONE[d.placement] || esc(d.placement)}: ${num(d.old_bid, 2)} → <span class="${d.new_bid > d.old_bid ? "up" : "down"}">${num(d.new_bid, 2)} ₽</span></b><br><span class="mute">${esc(d.reason)}</span></div>
+        <span><button class="small" data-action="decision" data-kind="decisions" data-do="apply" data-key="${d.id}">Применить</button>
+          <button class="small ghost" data-action="decision" data-kind="decisions" data-do="reject" data-key="${d.id}">Нет</button></span></div>`).join("")
+        || '<p class="mute" style="margin:0;font-size:13px">Советов по ставке нет.</p>'}</div>`;
+  });
+
+  const chead = `<tr><th>Кластер</th><th class="num">Показы</th><th class="num">Клики</th><th class="num">CTR %</th><th class="num">Корзины</th>
+    <th class="num">Заказы</th><th class="num">Расход ₽</th><th class="num">Ср. позиция</th><th>Совет</th><th></th></tr>`;
+  const crows = clusters.map((c) => {
+    const a = adviceByCluster[c.advert_id + "|" + c.norm_query];
+    const what = !a ? "" : a.kind === "exclude" ? '<span class="chip warn">исключить</span>'
+      : `<span class="chip">ставка ${num(a.old_bid, 2)} → ${num(a.new_bid, 2)}</span>`;
+    const act = !a ? "" : (a.kind === "exclude" ? `<button class="small" data-action="decision" data-kind="cluster-actions" data-do="apply" data-key="${a.id}">Исключить</button> ` : "")
+      + `<button class="small ghost" data-action="decision" data-kind="cluster-actions" data-do="reject" data-key="${a.id}">Нет</button>`;
+    return `<tr><td>${esc(c.norm_query)}</td><td class="num">${num(c.views)}</td><td class="num">${num(c.clicks)}</td><td class="num">${num(c.ctr, 2)}</td>
+      <td class="num">${num(c.atbs)}</td><td class="num">${num(c.orders)}</td><td class="num">${num(c.spend, 2)}</td><td class="num">${num(c.avg_pos, 1)}</td>
+      <td class="wrap">${what}${a ? '<br><span class="mute">' + esc(a.reason) + "</span>" : ""}</td><td>${act}</td></tr>`;
+  });
+
+  view.innerHTML = shopHead(o, "products") + `<section>
+      <div class="between"><h1>Артикул ${nm} <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
+        <div>${aiCell(o, p)}</div></div>
+      <p class="mute" style="font-size:13px">${isOwner() ? `Себестоимость: ${p.settings.cost_price == null ? "не указана" : num(p.settings.cost_price) + " ₽"} · маржа: ${p.settings.margin == null ? "не указана" : num(p.settings.margin) + " ₽"} · ` : ""}выкуп: ${num(p.settings.buyout_pct)} % · остаток: ${p.settings.stock_days == null ? "не указан" : num(p.settings.stock_days, 1) + " дн."}</p>
+      ${totalsTiles(p.totals, p.settings.daily_budget)}</section>
+    <div class="grid">${camps.join("")}</div>
+    <section><h2>Кластеры запросов: ${clusters.length}</h2><div class="scroll"><table>${crows.length ? chead + crows.join("")
+      : '<tr><td class="mute">Кластеров нет: они есть только у кампаний с ручной ставкой в поиске и появляются после обновления данных.</td></tr>'}</table></div></section>`;
+}
+
+async function viewSales(id) {
+  const [o, d] = await Promise.all([loadOverview(id), api(`/sellers/${id}/sales`)]);
+  const w = d.week, ch = w.orders_change_pct;
+  const head = `<tr><th>Артикул WB</th><th>Артикул продавца</th><th class="num">Заказы 7 дн.</th><th class="num">Сумма 7 дн., ₽</th>
+    <th class="num">к прошлой неделе</th><th class="num">Сегодня</th><th class="num">Выкуп 30 дн., %</th><th class="num">Остаток</th>
+    <th class="num">Хватит, дн.</th><th class="num">Реклама, ₽</th><th class="num">ДРР рекламы, %</th></tr>`;
+  const rows = d.products.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${p.nm_id}</a></td><td>${esc(p.article || "—")}</td>
+    <td class="num">${num(p.orders_qty_7)}</td><td class="num">${num(p.orders_sum_7)}</td>
+    <td class="num ${p.orders_change_pct > 0 ? "up" : p.orders_change_pct < 0 ? "down" : ""}">${p.orders_change_pct == null ? "—" : (p.orders_change_pct > 0 ? "+" : "") + num(p.orders_change_pct, 1) + "%"}</td>
+    <td class="num">${num(p.orders_today)}</td><td class="num">${num(p.buyout_pct_30)}</td><td class="num">${num(p.stock)}</td>
+    <td class="num ${p.days_left != null && p.days_left < 10 ? "down" : ""}">${num(p.days_left, 1)}</td>
+    <td class="num">${num(p.ad_spend)}</td><td class="num">${num(p.ad_drr_pct, 1)}</td></tr>`);
+  view.innerHTML = shopHead(o, "sales") + `<section><h2>Неделя ${w.from.slice(5).split("-").reverse().join(".")}–${w.to.slice(5).split("-").reverse().join(".")}</h2>
+      <div class="tiles">${tile("Заказы, шт.", num(w.orders_qty))}${tile("Заказы, ₽", num(w.orders_sum))}
+        ${tile("к прошлой неделе", ch == null ? "—" : `<span class="${ch >= 0 ? "up" : "down"}">${ch > 0 ? "+" : ""}${num(ch, 1)}%</span>`)}
+        ${tile("Выкупы, шт.", num(w.sales_qty))}${tile("Возвраты, шт.", num(w.returns_qty))}${tile("Сегодня заказов", num(d.today.orders_qty))}
+        ${tile("Остаток, шт.", num(d.stock_total))}${tile("Реклама за окно, ₽", num(d.ad_spend_total))}</div></section>
+    <section><h2>Требует внимания</h2>${d.alerts.length ? `<ul class="alerts">${d.alerts.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : '<p class="mute">Тревог нет.</p>'}</section>
+    <section><h2>Товары</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
+      : '<tr><td class="mute">Данных о продажах нет. Нажмите «Обновить данные». Для продаж и остатков в токене WB нужна категория «Статистика».</td></tr>'}</table></div>
+      <p class="mute" style="font-size:13px;margin-bottom:0">Выкуп за 30 дней — грубая оценка: выкупы приходят позже заказов. «Хватит, дн.» — при темпе заказов последних 14 дней.</p></section>`;
+}
+
+let finDays = 30;
+async function viewFinance(id) {
+  const [o, r] = await Promise.all([loadOverview(id), api(`/sellers/${id}/finance?days=${finDays}`)]);
+  const t = r.totals, sc = r.shop_costs;
+  const per = [7, 30, 90].map((d) => `<button class="small ${d === finDays ? "" : "plain"}" data-action="fin-days" data-id="${id}" data-d="${d}">${d} дней</button>`).join(" ");
+  const head = `<tr><th>ABC выручка</th><th>ABC прибыль</th><th>Артикул WB</th><th>Артикул продавца</th><th class="num">Продано, шт.</th>
+    <th class="num">Выручка ₽</th><th class="num">К перечислению ₽</th><th class="num">Доля WB %</th><th class="num">Комиссия %</th>
+    <th class="num">Логистика ₽</th><th class="num">Хранение ₽</th><th class="num">Штрафы ₽</th><th class="num">Реклама ₽</th><th class="num">ДРР %</th>
+    <th class="num">Себест. ед. ₽</th><th class="num">Прибыль ₽</th><th class="num">на ед. ₽</th><th class="num">Маржа %</th></tr>`;
+  const g = (x) => `<span class="chip ${x === "A" ? "" : x === "B" ? "warn" : "gray"}">${x}</span>`;
+  const rows = r.products.map((p) => `<tr><td>${g(p.abc_revenue)}</td><td>${g(p.abc_profit)}</td>
+    <td><a href="#/shop/${id}/product/${p.nm_id}">${p.nm_id}</a></td><td>${esc(p.article || "—")}</td><td class="num">${num(p.net_qty)}</td>
+    <td class="num">${num(p.revenue)}</td><td class="num">${num(p.for_pay)}</td><td class="num">${num(p.wb_fee_pct, 1)}</td><td class="num">${num(p.commission_pct, 1)}</td>
+    <td class="num">${num(p.logistics)}</td><td class="num">${num(p.storage)}</td><td class="num">${num(p.penalty + p.deduction)}</td>
+    <td class="num">${num(p.ads)}</td><td class="num">${num(p.drr_pct, 1)}</td>
+    <td class="num">${p.cost_price == null ? `<button class="small plain" data-action="product-settings" data-id="${id}" data-nm="${p.nm_id}">указать</button>` : num(p.cost_price)}</td>
+    <td class="num ${p.profit < 0 ? "down" : ""}"><b>${num(p.profit)}</b></td><td class="num">${num(p.profit_per_unit)}</td><td class="num">${num(p.margin_pct, 1)}</td></tr>`);
+  view.innerHTML = shopHead(o, "finance") + `<section><div class="between"><h2 style="margin:0">Прибыль за ${r.period.days} дней</h2><div>${per}</div></div>
+      <p class="mute" style="font-size:13px">По детальному отчёту WB о реализации. Последний день в отчёте: ${r.period.last_report_day || "отчёта нет"}. WB формирует отчёт раз в неделю, поэтому последние дни могут быть ещё не учтены.</p>
+      <div class="tiles">${tile("Выручка, ₽", num(t.revenue))}${tile("К перечислению, ₽", num(t.for_pay))}${tile("Доля WB, ₽", num(t.wb_fee))}
+        ${tile("Логистика, ₽", num(t.logistics))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}
+        ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
+      ${r.missing_cost.length ? `<p class="down" style="margin-bottom:0">Не указана себестоимость у ${r.missing_cost.length} товаров — их прибыль не посчитана. Нажмите «указать» в таблице.</p>` : ""}
+      ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
+    <section><h2>Товары · ABC по выручке: A ${r.abc_counts.A}, B ${r.abc_counts.B}, C ${r.abc_counts.C}</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
+      : '<tr><td class="mute">Отчёта нет. Нажмите «Обновить данные». Нужна категория «Финансы» в токене WB.</td></tr>'}</table></div>
+      <p class="mute" style="font-size:13px;margin-bottom:0">A — товары, дающие первые 80 % выручки (прибыли), B — следующие 15 %, C — остальные и убыточные. «Доля WB» — разница между ценой продажи и суммой к перечислению: комиссия вместе с эквайрингом.</p></section>`;
+}
+
+const chats = {};
+async function viewManager(id) {
+  const o = await loadOverview(id);
+  chats[id] = chats[id] || [];
+  view.innerHTML = shopHead(o, "manager") + `<section><h2>Виртуальный менеджер</h2>
+    <p class="mute" style="margin-top:0;font-size:13px">Отвечает по заказам, выкупам, остаткам и рекламе из последнего обновления данных. Только читает: в кабинете ничего не меняет.</p>
+    ${aiReady ? "" : '<p class="down">Не задан OPENROUTER_API_KEY — менеджер не сможет ответить.</p>'}
+    <div class="chat" id="chat"></div>
+    <div class="row" style="margin-top:12px"><input id="ask" style="flex:1;min-width:220px" placeholder="Например: что с продажами за неделю и что пополнить?">
+      <button data-action="ask-manager" data-id="${id}">Спросить</button></div>
+    <div class="row" style="margin-top:8px">${["Как прошла неделя?", "Что скоро закончится на складе?", "Где реклама тратит впустую?", "Какие товары растут, а какие падают?"]
+      .map((q) => `<button class="small plain" data-action="quick-ask" data-id="${id}" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div></section>`;
+  drawChat(id);
+  $("#ask").onkeydown = (e) => { if (e.key === "Enter") actions["ask-manager"]($('[data-action="ask-manager"]')); };
+}
+function drawChat(id) {
+  const box = $("#chat");
+  box.innerHTML = chats[id].map((m) => `<div class="bubble ${m.role}">${esc(m.content)}</div>`).join("")
+    || '<p class="mute">Задайте вопрос или выберите один из вариантов ниже.</p>';
+  box.scrollTop = box.scrollHeight;
+}
+
+async function viewFeed(id) {
+  const [o, events] = await Promise.all([loadOverview(id), api(`/sellers/${id}/feed`)]);
+  cache.feed = events;
+  view.innerHTML = shopHead(o, "feed") + `<section><div class="between"><h2 style="margin:0">Лента событий</h2>
+      <div class="row">${Object.entries(EVENT).map(([k, v]) => `<label class="inline"><input type="checkbox" class="ftype" value="${k}" checked> ${v}</label>`).join("")}
+      <label class="inline"><input type="checkbox" id="fdone"> только выполненные</label></div></div><div id="feed"></div></section>`;
+  view.querySelectorAll(".ftype, #fdone").forEach((el) => el.onchange = () => drawFeed(id));
+  drawFeed(id);
+}
+function drawFeed(id) {
+  const types = [...view.querySelectorAll(".ftype:checked")].map((el) => el.value), done = $("#fdone").checked;
+  const list = cache.feed.filter((e) => types.includes(e.type) && (!done || e.status === "applied"));
+  $("#feed").innerHTML = list.map((e) => `<div class="event"><time>${when(e.time)}</time>
+    <div><b>${esc(e.title)}</b> <a href="#/shop/${id}/product/${e.nm_id}" class="mute">арт. ${e.nm_id}</a><br>
+      <span class="mute">${esc(e.text)}</span>${e.error ? '<br><span class="down">' + esc(e.error) + "</span>" : ""}</div>
+    <span class="chip ${e.status === "applied" ? "" : e.status === "failed" ? "warn" : "gray"}">${STATUS[e.status] || esc(e.status)}</span></div>`).join("")
+    || '<p class="mute">Событий нет.</p>';
+}
+
+async function viewSettings(id) {
+  const [o, rule, cc] = await Promise.all([loadOverview(id), api(`/sellers/${id}/rule`), api(`/sellers/${id}/cluster-config`)]);
+  const f = (label, key, step = "1") => `<label>${label}<input type="number" step="${step}" data-k="${key}" value="${rule[key]}"></label>`;
+  view.innerHTML = shopHead(o, "settings") + `<section><h2>Цели магазина</h2>
+      <p class="mute" style="margin-top:0;font-size:13px">Стратегия товара («Запуск новинки», «Рост позиций» и другие) применяет к этим цифрам свои поправки.</p>
+      <div class="row" id="rule"><label>Цель<select data-k="mode"><option value="drr">Держать ДРР</option><option value="profit">Доля маржи на рекламу</option></select></label>
+        ${f("Целевой ДРР, %", "target_drr", "0.5")}${f("Доля маржи, %", "profit_share")}${f("Потолок CPM, ₽", "max_cpm")}${f("Потолок CPC, ₽", "max_cpc", "0.5")}
+        ${f("Шаг за цикл, %", "step_pct")}${f("Мин. кликов", "min_clicks")}${f("Мин. показов", "min_views")}${f("Мало остатка, дней", "low_stock_days", "0.5")}${f("Окно статистики, дней", "window_days")}
+        <button data-action="save-rule" data-id="${id}">Сохранить</button></div></section>
+    <section><h2>Автоисключение кластеров</h2><div class="row">
+        <label class="inline"><input type="checkbox" id="ccEnabled"> Предлагать исключения</label>
+        <label>Показов от<input type="number" id="ccViews"></label><label>и CTR до, %<input type="number" step="0.1" id="ccCtr"></label>
+        <label title="Допустимая стоимость заказа считается из целей магазина">Расход без заказов, в допустимых стоимостях заказа (0 — выкл.)<input type="number" step="0.5" id="ccFactor"></label>
+        <label style="flex:1;min-width:200px">Всегда исключать со словами (через запятую)<input id="ccBad"></label>
+        <label style="flex:1;min-width:200px">Никогда не исключать со словами<input id="ccKeep"></label>
+        <button class="ghost" data-action="cc-preview" data-id="${id}">Предпросмотр</button><button data-action="cc-save" data-id="${id}">Сохранить</button></div>
+      <p id="ccInfo" class="mute" style="margin:12px 0 8px"></p><div class="scroll"><table id="ccTable"></table></div></section>
+    <section><h2>Пользователи</h2>
+      <p class="mute" style="margin-top:0;font-size:13px">Руководитель видит всё. Менеджер работает с рекламой, продажами, остатками и чатом, но не видит себестоимость, прибыль, финансовые отчёты и настройки.</p>
+      <div class="scroll"><table id="usersTable"></table></div>
+      <div class="row" style="margin-top:12px"><label>Логин<input id="uLogin" autocomplete="off"></label><label>Имя<input id="uName"></label>
+        <label>Роль<select id="uRole"><option value="manager">Менеджер</option><option value="owner">Руководитель</option></select></label>
+        <label>Пароль (от 8 символов)<input id="uPass" type="password" autocomplete="new-password"></label>
+        <button data-action="add-user">Добавить</button></div></section>
+    <section class="${aiReady ? "" : "hidden"}"><h2>Разбор от ИИ</h2><button class="ghost" data-action="advice" data-id="${id}">Разобрать кабинет</button><div id="advice"></div></section>`;
+  $('#rule [data-k="mode"]').value = rule.mode;
+  drawUsers();
+  const c = cc.config, byMetric = (c.rules || []).find((r) => (r.conditions || []).length) || { conditions: [] };
+  const byWords = (c.rules || []).find((r) => !(r.conditions || []).length && (r.words_any || []).length);
+  const cond = (m) => byMetric.conditions.find((x) => x.metric === m) || {};
+  $("#ccEnabled").checked = !!c.enabled; $("#ccViews").value = cond("views").min ?? ""; $("#ccCtr").value = cond("ctr").max ?? "";
+  $("#ccFactor").value = c.no_order_spend_factor ?? 0; $("#ccBad").value = byWords ? byWords.words_any.join(", ") : ""; $("#ccKeep").value = (c.keep_words || []).join(", ");
+}
+// Форма покрывает правило «показы + CTR» и правило по словам; более сложные наборы задаются через API.
+function readClusterForm() {
+  const words = (sel) => $(sel).value.split(",").map((w) => w.trim()).filter(Boolean), rules = [];
+  if ($("#ccViews").value !== "" && $("#ccCtr").value !== "")
+    rules.push({ conditions: [{ metric: "views", min: Number($("#ccViews").value) }, { metric: "ctr", max: Number($("#ccCtr").value) }], words_any: [] });
+  if (words("#ccBad").length) rules.push({ conditions: [], words_any: words("#ccBad") });
+  return { enabled: $("#ccEnabled").checked, rules, no_order_spend_factor: Number($("#ccFactor").value || 0), keep_words: words("#ccKeep") };
+}
+
+async function drawUsers() {
+  const list = await api("/users");
+  $("#usersTable").innerHTML = "<tr><th>Логин</th><th>Имя</th><th>Роль</th><th></th></tr>" + (list.map((u) =>
+    `<tr><td>${esc(u.login)}</td><td>${esc(u.name)}</td><td>${u.role === "owner" ? "Руководитель" : "Менеджер"}</td>
+      <td>${me.login === u.login ? '<span class="mute">это вы</span>' : `<button class="small ghost" data-action="del-user" data-id="${u.id}">Удалить</button>`}</td></tr>`).join("")
+    || '<tr><td class="mute" colspan="4">Пользователей нет. Вы вошли аварийным логином admin.</td></tr>');
+}
+
+function productModal(id, nm) {
+  const o = cache[id], p = o.products.find((x) => x.nm_id === nm), s = p.settings;
+  $("#modal").innerHTML = `<div class="card"><div class="between"><h2 style="margin:0">Артикул ${nm}</h2><button class="small plain" data-action="close-modal">Закрыть</button></div>
+    <label class="inline"><span class="switch"><input type="checkbox" id="mAi" ${s.ai_enabled ? "checked" : ""}><i></i></span> ИИ-управление: применять советы по ставкам без подтверждения</label>
+    <label>Стратегия<select id="mStrategy">${Object.entries(o.strategies).map(([k, v]) => `<option value="${k}" ${k === s.strategy ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>
+    <p id="mAbout" class="mute" style="margin:-6px 0 0;font-size:13px"></p>
+    <div class="row"><label>Дневной бюджет, ₽ (пусто — без лимита)<input type="number" id="mBudget" value="${s.daily_budget ?? ""}"></label></div>
+    <p class="mute" style="margin:-6px 0 0;font-size:13px">Когда расход за день достигает бюджета, сервис опускает ставки до минимума WB. Кампанию он пока не останавливает.</p>
+    <h2 style="margin:6px 0 0">Экономика товара</h2>
+    <div class="row">${isOwner() ? `<label>Себестоимость единицы, ₽<input type="number" id="mCost" value="${s.cost_price ?? ""}"></label>
+      <label>Маржа с единицы до рекламы, ₽<input type="number" id="mMargin" value="${s.margin ?? ""}"></label>` : ""}
+      <label>Выкуп, %<input type="number" id="mBuyout" value="${s.buyout_pct ?? 100}"></label>
+      <label>Остатка хватит, дней<input type="number" step="0.5" id="mStock" value="${s.stock_days ?? ""}"></label></div>
+    <div class="row" style="justify-content:flex-end"><button data-action="save-product" data-id="${id}" data-nm="${nm}">Сохранить</button></div></div>`;
+  const about = () => $("#mAbout").textContent = o.strategies[$("#mStrategy").value].about;
+  $("#mStrategy").onchange = about; about();
+  $("#modal").style.display = "flex";
+}
+const closeModal = () => { $("#modal").style.display = "none"; $("#modal").innerHTML = ""; };
+async function saveProduct(id, nm, patch) {
+  const s = { ...cache[id].products.find((x) => x.nm_id === nm).settings, ...patch };
+  await api(`/sellers/${id}/products`, "PUT", { nm_id: nm, margin: s.margin, buyout_pct: s.buyout_pct || 100,
+    stock_days: s.stock_days, ai_enabled: s.ai_enabled, strategy: s.strategy, daily_budget: s.daily_budget,
+    cost_price: s.cost_price ?? null });
+  if (s.ai_enabled && dryRun) toast("ИИ-управление включено, но сервис в режиме советов (DRY_RUN): ставки в WB не отправляются.");
+}
+
+/* ---------- действия ---------- */
+const actions = {
+  async login(btn) { await busy(btn, async () => {
+    const r = await api("/login", "POST", { login: $("#login").value.trim(), password: $("#password").value });
+    token = r.token; try { localStorage.setItem("wbads_token", token); } catch (e) {}
+    await render();
+  }); },
+  logout() { logout(); },
+  async "fin-days"(btn) { finDays = Number(btn.dataset.d); await viewFinance(Number(btn.dataset.id)); },
+  async "add-user"(btn) { await busy(btn, async () => {
+    await api("/users", "POST", { login: $("#uLogin").value.trim(), name: $("#uName").value.trim(), role: $("#uRole").value, password: $("#uPass").value });
+    ["#uLogin", "#uName", "#uPass"].forEach((x) => $(x).value = ""); await drawUsers(); toast("Пользователь добавлен. Передайте ему логин и пароль.");
+  }); },
+  async "del-user"(btn) { await busy(btn, async () => { await api(`/users/${btn.dataset.id}`, "DELETE"); await drawUsers(); }); },
+  async "add-shop"(btn) { await busy(btn, async () => {
+    const s = await api("/sellers", "POST", { name: $("#sname").value.trim(), token: $("#stoken").value.trim() });
+    location.hash = `#/shop/${s.id}/sales`; toast("Магазин добавлен. Нажмите «Обновить данные».");
+  }); },
+  async refresh(btn) { await busy(btn, async () => {
+    toast("Собираю данные из WB — это может занять до пары минут…");
+    const r = await api(`/sellers/${btn.dataset.id}/refresh`, "POST");
+    await render();
+    const problems = [r.cluster_error && "кластеры: " + r.cluster_error, r.sales_error && "продажи: " + r.sales_error,
+      isOwner() && r.finance_error && "финансы: " + r.finance_error].filter(Boolean);
+    toast(problems.length ? "Реклама обновлена, но не загрузились " + problems.join("; ")
+      : `Готово: строк продаж ${r.sales_rows}, советов по ставкам ${r.decisions}, по кластерам ${r.cluster_actions}`);
+  }); },
+  async "toggle-ai"(el) {
+    try { await saveProduct(Number(el.dataset.id), Number(el.dataset.nm), { ai_enabled: el.checked }); await render(); }
+    catch (e) { el.checked = !el.checked; toast(e.message); }
+  },
+  "product-settings"(btn) { productModal(Number(btn.dataset.id), Number(btn.dataset.nm)); },
+  "close-modal": closeModal,
+  async "save-product"(btn) { await busy(btn, async () => {
+    const v = (sel) => $(sel).value === "" ? null : Number($(sel).value);
+    await saveProduct(Number(btn.dataset.id), Number(btn.dataset.nm), { ai_enabled: $("#mAi").checked, strategy: $("#mStrategy").value,
+      daily_budget: v("#mBudget"), buyout_pct: v("#mBuyout") ?? 100, stock_days: v("#mStock"),
+      ...(isOwner() ? { margin: v("#mMargin"), cost_price: v("#mCost") } : {}) });
+    closeModal(); await render(); toast("Сохранено. Советы пересчитаются при следующем обновлении данных.");
+  }); },
+  async decision(btn) { await busy(btn, async () => {
+    const r = await api(`/${btn.dataset.kind}/${btn.dataset.key}/${btn.dataset.do}`, "POST");
+    if (r.status === "failed") toast("Не получилось: " + (r.error || ""));
+    await render();
+  }); },
+  async "save-rule"(btn) { await busy(btn, async () => {
+    const body = {};
+    view.querySelectorAll("#rule [data-k]").forEach((el) => body[el.dataset.k] = el.tagName === "SELECT" ? el.value : Number(el.value));
+    await api(`/sellers/${btn.dataset.id}/rule`, "PUT", body);
+    toast("Цели сохранены. Новые советы появятся после обновления данных.");
+  }); },
+  async "cc-preview"(btn) { await busy(btn, async () => {
+    const r = await api(`/sellers/${btn.dataset.id}/cluster-preview`, "POST", readClusterForm());
+    $("#ccInfo").textContent = `Предпросмотр: исключится кластеров — ${r.count}, их расход за период — ${num(r.spend)} ₽. Правила не сохранены.`;
+    $("#ccTable").innerHTML = r.items.length ? "<tr><th>Кластер</th><th>Артикул</th><th class='num'>Расход ₽</th><th>Почему</th></tr>"
+      + r.items.map((a) => `<tr><td>${esc(a.norm_query)}</td><td>${a.nm_id}</td><td class="num">${num(a.spend, 2)}</td><td class="wrap">${esc(a.reason)}</td></tr>`).join("") : "";
+  }); },
+  async "cc-save"(btn) { await busy(btn, async () => {
+    await api(`/sellers/${btn.dataset.id}/cluster-config`, "PUT", readClusterForm());
+    toast("Правила сохранены, советы по кластерам пересчитаны.");
+  }); },
+  async "ask-manager"(btn) {
+    const id = Number(btn.dataset.id), q = $("#ask").value.trim();
+    if (!q) return;
+    $("#ask").value = "";
+    chats[id].push({ role: "user", content: q }); drawChat(id);
+    await busy(btn, async () => {
+      try { chats[id].push({ role: "assistant", content: (await api(`/sellers/${id}/manager`, "POST", { messages: chats[id] })).text }); }
+      catch (e) { chats[id].pop(); $("#ask").value = q; throw e; }
+      finally { drawChat(id); }
+    });
+  },
+  "quick-ask"(btn) { $("#ask").value = btn.dataset.q; actions["ask-manager"]($('[data-action="ask-manager"]')); },
+  async advice(btn) { await busy(btn, async () => {
+    $("#advice").textContent = "ИИ читает статистику…";
+    try { $("#advice").textContent = (await api(`/sellers/${btn.dataset.id}/advice`, "POST")).text; }
+    catch (e) { $("#advice").textContent = ""; throw e; }
+  }); },
+};
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("button[data-action]");
+  if (el && actions[el.dataset.action]) actions[el.dataset.action](el);
+  if (e.target.id === "modal") closeModal();
+});
+document.addEventListener("change", (e) => {
+  if (e.target.matches('input[data-action="toggle-ai"]')) actions["toggle-ai"](e.target);
+});
+
+function logout() {
+  token = ""; me = null; cache = {};
+  try { localStorage.removeItem("wbads_token"); } catch (e) {}
+  ["#mode", "#who", "#logout"].forEach((x) => $(x).classList.add("hidden"));
+  viewLogin();
+}
+async function render() {
+  if (!token) return viewLogin();
+  if (!me) {
+    try { me = await api("/state"); } catch (e) { return; }
+    dryRun = me.dry_run; aiReady = me.ai;
+    const m = $("#mode"); m.classList.remove("hidden"); m.classList.toggle("warn", !dryRun);
+    m.textContent = dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим";
+    $("#who").textContent = `${me.login} · ${me.role_name}`; $("#who").classList.remove("hidden"); $("#logout").classList.remove("hidden");
+  }
+  const parts = location.hash.replace(/^#\/?/, "").split("/");
+  try {
+    if (parts[0] === "shop" && parts[1]) {
+      const id = Number(parts[1]);
+      if (parts[2] === "product") return await viewProduct(id, Number(parts[3]));
+      if (parts[2] === "feed") return await viewFeed(id);
+      if (parts[2] === "sales") return await viewSales(id);
+      if (parts[2] === "manager") return await viewManager(id);
+      if (parts[2] === "settings" && isOwner()) return await viewSettings(id);
+      if (parts[2] === "finance" && isOwner()) return await viewFinance(id);
+      return await viewShop(id);
+    }
+    return await viewShops();
+  } catch (e) { toast(e.message); }
+}
+window.addEventListener("hashchange", render);
+render();
+</script>
+</body>
+</html>
