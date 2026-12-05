@@ -9,17 +9,20 @@ fi
 . .venv/bin/activate
 pip install -q --upgrade pip
 pip install -q -r requirements.txt
-if [ ! -f .env ]; then
-  python - > .env <<'PY'
+# недостающие настройки дописываются в .env (файл может уже быть, например только с WB_TOKEN)
+touch .env && chmod 600 .env
+python - <<'PY'
 import secrets
 from cryptography.fernet import Fernet
-print("ADMIN_TOKEN=" + secrets.token_urlsafe(18))
-print("SECRET_KEY=" + Fernet.generate_key().decode())
-print("DRY_RUN=true")
-print("CYCLE_MINUTES=30")
+text = open(".env").read()
+have = {l.split("=", 1)[0].strip() for l in text.splitlines() if "=" in l and not l.lstrip().startswith("#")}
+need = {"ADMIN_TOKEN": secrets.token_urlsafe(18), "SECRET_KEY": Fernet.generate_key().decode(),
+        "DRY_RUN": "true", "CYCLE_MINUTES": "30"}
+add = [f"{k}={v}" for k, v in need.items() if k not in have]
+if add:
+    with open(".env", "a") as f:
+        f.write(("" if not text or text.endswith("\n") else "\n") + "\n".join(add) + "\n")
 PY
-  chmod 600 .env
-fi
 set -a; . ./.env; set +a
 echo
 echo "Панель: http://127.0.0.1:8000"

@@ -161,18 +161,21 @@ async def run_all():
                 except Exception:
                     log.exception("clusters, seller %s", sid)
                     await session.rollback()
+                    await session.refresh(seller)  # rollback сбрасывает объект продавца
                 try:
                     from . import sales_runner
                     await sales_runner.sync_sales(session, seller)
                 except Exception:
                     log.exception("sales, seller %s", sid)
                     await session.rollback()
+                    await session.refresh(seller)  # rollback сбрасывает объект продавца
                 try:  # финансовый отчёт меняется раз в неделю — тянем не чаще раза в 6 часов
                     from . import finance_runner
                     await finance_runner.sync_finance(session, seller, min_interval_hours=6)
                 except Exception:
                     log.exception("finance, seller %s", sid)
                     await session.rollback()
+                    await session.refresh(seller)  # rollback сбрасывает объект продавца
             except Exception as e:
                 log.exception("seller %s", sid)
                 await session.rollback()

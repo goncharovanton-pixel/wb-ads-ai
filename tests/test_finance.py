@@ -108,3 +108,12 @@ def test_report_days_live_format_2026_12():
     assert r["shop_costs"]["storage"] == 300.25 and "rebill" in r["totals"]
     p = r["products"][0]
     assert p["profit"] == round(520.0 - 75.5 - 7.6 - 0 * 100.0, 2)
+
+
+def test_report_days_keys_fit_finance_table():
+    """Каждое поле report_days должно быть колонкой FinanceDay, иначе синхронизация финансов падает."""
+    from app.models import FinanceDay
+    cols = {c.name for c in FinanceDay.__table__.columns}
+    row = report_days([{"nmId": 1, "rrDate": "2026-11-20", "docTypeName": "Продажа",
+                        "sellerOperName": "Продажа", "quantity": 1, "forPay": "1"}])[0]
+    assert set(row) <= cols, set(row) - cols

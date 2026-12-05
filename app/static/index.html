@@ -11,7 +11,7 @@
   a { color:var(--acc); text-decoration:none; } a:hover { text-decoration:underline; }
   header { display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
   header .logo { font-weight:700; font-size:17px; color:var(--ink); margin-right:auto; }
-  main { max-width:1240px; margin:0 auto; padding:20px; display:grid; gap:16px; }
+  main { max-width:1240px; margin:0 auto; padding:20px; display:grid; grid-template-columns:minmax(0,1fr); gap:16px; }
   section, .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
   h1 { font-size:22px; margin:0; } h2 { font-size:16px; margin:0 0 12px; }
   .row { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
@@ -171,7 +171,20 @@ async function viewShop(id) {
 async function viewProduct(id, nm) {
   const o = await loadOverview(id, true);
   const p = o.products.find((x) => x.nm_id === nm);
-  if (!p) { view.innerHTML = shopHead(o, "products") + '<section class="mute">Товар не найден в рекламных кампаниях.</section>'; return; }
+  if (!p) {
+    // Товар без рекламы (ссылки на него есть в «Продажах» и «Финансах»): показываем продажи и остаток.
+    const s = (await api(`/sellers/${id}/sales`)).products.find((x) => x.nm_id === nm);
+    view.innerHTML = shopHead(o, "sales") + `<section>
+      <h1>Артикул ${nm}${s && s.article ? ` <span class="mute" style="font-size:15px">${esc(s.article)}</span>` : ""}
+        <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
+      <p class="mute" style="font-size:13px">Товара нет в рекламных кампаниях, поэтому ставок, кластеров и ИИ-управления у него нет.</p>
+      ${s ? `<div class="tiles">${tile("Заказы 7 дн., шт.", num(s.orders_qty_7))}${tile("Заказы 7 дн., ₽", num(s.orders_sum_7))}
+        ${tile("к прошлой неделе", s.orders_change_pct == null ? "—" : `<span class="${s.orders_change_pct >= 0 ? "up" : "down"}">${s.orders_change_pct > 0 ? "+" : ""}${num(s.orders_change_pct, 1)}%</span>`)}
+        ${tile("Заказы сегодня", num(s.orders_today))}${tile("Заказы 30 дн., шт.", num(s.orders_qty_30))}${tile("Выкуп 30 дн., %", num(s.buyout_pct_30))}
+        ${tile("Остаток, шт.", num(s.stock))}${tile("В пути, шт.", num(s.in_way))}${tile("Хватит, дн.", num(s.days_left, 1))}</div>`
+        : '<p class="mute">Данных о продажах по товару нет.</p>'}</section>`;
+    return;
+  }
   const [decisions, ca, clusters] = await Promise.all([
     api(`/sellers/${id}/decisions`), api(`/sellers/${id}/cluster-actions`), api(`/sellers/${id}/clusters?nm_id=${nm}`)]);
   const pendingBids = decisions.filter((d) => d.nm_id === nm && d.status === "proposed");

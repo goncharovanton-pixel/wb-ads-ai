@@ -193,6 +193,7 @@ class FinanceDay(Base):
     retail: Mapped[float] = mapped_column(Float, default=0.0)
     for_pay: Mapped[float] = mapped_column(Float, default=0.0)
     logistics: Mapped[float] = mapped_column(Float, default=0.0)
+    rebill: Mapped[float] = mapped_column(Float, default=0.0)  # возмещение издержек по перевозке
     storage: Mapped[float] = mapped_column(Float, default=0.0)
     penalty: Mapped[float] = mapped_column(Float, default=0.0)
     deduction: Mapped[float] = mapped_column(Float, default=0.0)

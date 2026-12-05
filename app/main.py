@@ -45,6 +45,7 @@ def _ensure_columns(conn):
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
                      "cost_price": "FLOAT"},
         "items": {"spend_today": "FLOAT DEFAULT 0"},
+        "finance_days": {"rebill": "FLOAT DEFAULT 0"},
     }
     insp = inspect(conn)
     for table, columns in wanted.items():
@@ -348,6 +349,13 @@ async def delete_seller(seller_id: int, session: AsyncSession = Depends(get_sess
     return {"ok": True}
 
 
+async def _reset(session, seller):
+    """Откат после сбоя шага. rollback сбрасывает загруженные объекты, и без refresh следующий шаг
+    падает на seller.id (MissingGreenlet) — сбой одного шага ломал все последующие."""
+    await session.rollback()
+    await session.refresh(seller)
+
+
 @app.post("/api/sellers/{seller_id}/refresh", dependencies=[Depends(auth)])
 async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Собрать данные из кабинета и пересчитать ставки прямо сейчас."""
@@ -363,19 +371,19 @@ async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
     try:  # продажи и остатки: нужна категория «Статистика» в токене
         result["sales_rows"] = await sales_runner.sync_sales(session, seller)
     except Exception as e:
-        await session.rollback()
+        await _reset(session, seller)
         result["sales_error"] = str(e)[:300]
     result["finance_rows"], result["finance_error"] = 0, None
     try:  # детальный отчёт о реализации: нужна категория «Финансы»
         result["finance_rows"] = await finance_runner.sync_finance(session, seller, min_interval_hours=1)
     except Exception as e:
-        await session.rollback()
+        await _reset(session, seller)
         result["finance_error"] = str(e)[:300]
     try:  # кластеры — отдельный шаг: их сбой не должен ломать основную синхронизацию
         result["clusters"] = await cluster_runner.sync_clusters(session, seller)
         result["cluster_actions"] = await cluster_runner.decide_clusters(session, seller)
     except Exception as e:
-        await session.rollback()
+        await _reset(session, seller)
         result["cluster_error"] = str(e)[:300]
     return result
 

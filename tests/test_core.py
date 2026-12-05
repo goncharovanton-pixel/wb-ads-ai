@@ -107,3 +107,18 @@ def test_strategies():
     assert apply_strategy(base, "clearance").low_stock_days == 0.0
     assert apply_strategy(Rule(target_drr=80, step_pct=40), "growth").target_drr == 100.0  # потолки
     assert base.target_drr == 10.0  # исходное правило не меняется
+
+
+def test_cluster_config_garbage_is_value_error():
+    """Мусор в настройках кластеров — ValueError (422), а не падение сервера (500)."""
+    import pytest
+    from app import clusters as cl
+    for bad in ({"rules": "x"}, {"rules": ["x"]}, {"rules": [{"conditions": "x"}]},
+                {"rules": [{"conditions": [{"metric": "views", "min": [1]}]}]},
+                {"rules": [{"conditions": [{"metric": ["views"], "min": 1}]}]},
+                {"rules": [{"conditions": [{"metric": "views", "min": "nan"}]}]},
+                {"no_order_spend_factor": "abc"}, {"keep_words": "слово"}, "x"):
+        with pytest.raises(ValueError):
+            cl.validate(bad)
+    ok = cl.validate(cl.DEFAULT_CONFIG)
+    assert ok["rules"][0]["conditions"][0] == {"metric": "views", "min": 500.0, "max": None}

@@ -99,33 +99,63 @@ def _rule_reason(c: Cluster, rule: dict) -> Optional[str]:
     return ", ".join(parts)
 
 
+def _list(value, what: str) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{what}: нужен список")
+    return value
+
+
+def _number(value, what: str) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{what}: нужно число")
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what}: нужно число") from None
+    if x != x or x in (float("inf"), float("-inf")):
+        raise ValueError(f"{what}: нужно конечное число")
+    return x
+
+
+def _words(value, what: str) -> list[str]:
+    return [str(w).strip() for w in _list(value, what) if isinstance(w, (str, int, float)) and str(w).strip()]
+
+
 def validate(config: dict) -> dict:
-    """Приводит конфигурацию к ожидаемому виду, бросает ValueError на мусоре."""
+    """Приводит конфигурацию к ожидаемому виду, бросает ValueError на мусоре
+    (в том числе на неверных типах — иначе сервер отвечал 500)."""
     if not isinstance(config, dict):
         raise ValueError("Конфигурация должна быть объектом")
     rules = []
-    for rule in config.get("rules") or []:
+    for rule in _list(config.get("rules"), "Правила"):
+        if not isinstance(rule, dict):
+            raise ValueError("Каждое правило должно быть объектом")
         conditions = []
-        for cond in rule.get("conditions") or []:
-            if cond.get("metric") not in METRICS:
-                raise ValueError(f"Неизвестная метрика: {cond.get('metric')}")
-            lo, hi = cond.get("min"), cond.get("max")
+        for cond in _list(rule.get("conditions"), "Условия правила"):
+            if not isinstance(cond, dict):
+                raise ValueError("Каждое условие должно быть объектом")
+            metric = cond.get("metric")
+            if not isinstance(metric, str) or metric not in METRICS:
+                raise ValueError(f"Неизвестная метрика: {metric}")
+            lo, hi = _number(cond.get("min"), "Нижняя граница"), _number(cond.get("max"), "Верхняя граница")
             if lo is None and hi is None:
                 raise ValueError("У условия нужна хотя бы одна граница")
-            conditions.append({"metric": cond["metric"],
-                               "min": None if lo is None else float(lo),
-                               "max": None if hi is None else float(hi)})
-        words = [str(w).strip() for w in rule.get("words_any") or [] if str(w).strip()]
+            conditions.append({"metric": metric, "min": lo, "max": hi})
+        words = _words(rule.get("words_any"), "Слова правила")
         if conditions or words:
             rules.append({"conditions": conditions, "words_any": words})
-    factor = float(config.get("no_order_spend_factor") or 0)
+    factor = _number(config.get("no_order_spend_factor"), "Множитель расхода без заказов") or 0.0
     if factor < 0:
         raise ValueError("Множитель расхода без заказов не может быть отрицательным")
     return {
         "enabled": bool(config.get("enabled", True)),
         "rules": rules,
         "no_order_spend_factor": factor,
-        "keep_words": [str(w).strip() for w in config.get("keep_words") or [] if str(w).strip()],
+        "keep_words": _words(config.get("keep_words"), "Слова-исключения"),
     }
 
 
