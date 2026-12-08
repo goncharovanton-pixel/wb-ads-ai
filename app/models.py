@@ -101,6 +101,7 @@ class Product(Base):
     # габариты для логистики: объём упаковки, л, и откуда он — «замер WB» или «карточка»
     volume_l: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     volume_source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    barcodes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON [{sku, size}] из карточки — для поставок
 
 
 class Competitor(Base):
@@ -498,6 +499,29 @@ class Measurement(Base):
     coef_from: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
     coef_to: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
     photo: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class SupplyRequest(Base):
+    """Заявка на поставку на склад WB: менеджер (код по плану поставок) предлагает, руководитель подтверждает,
+    и только тогда в кабинете WB создаётся черновик поставки с товарами (API «Поставки»). Склад и дату WB
+    выбирают при планировании поставки в кабинете: в API черновика их нет, поэтому склад здесь — рекомендация.
+
+    status: proposed — предложена; sent — черновик создан в WB; rejected — отклонена; failed — WB не принял."""
+    __tablename__ = "supply_requests"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(10), default="proposed")
+    okrug: Mapped[str] = mapped_column(String(100), default="")
+    warehouse: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)  # рекомендованный склад
+    alternatives: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: другие склады округа
+    items: Mapped[str] = mapped_column(Text, default="[]")  # JSON [{nm_id, article, qty, why}]
+    reason: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(10), default="ai")  # ai / owner
+    draft_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    decided_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class AiLog(Base):

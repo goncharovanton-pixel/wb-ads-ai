@@ -698,6 +698,7 @@ async function viewSupply(id) {
       <p class="sub" style="margin:6px 0 0">Сколько нужно — считает код: продажи в день за 30 дней × ${p.cover_days} дней минус остаток. Куда — по спросу покупателей в федеральных округах:
         WB с 2026 года не показывает в API свои склады по отдельности, поэтому склад для поставки выбирается в нужном округе. ИИ объясняет и расставляет приоритеты.</p>
       <div id="supplyAdvice" class="ai-text"></div></section>
+    <section id="supplyReqs"></section>
     <section><h2>Где покупают: доля заказов магазина по округам</h2><p>${p.shop_okrugs.map((s) => `<span class="chip gray" title="${esc(s.okrug)}">${esc(okr(s.okrug))} ${pct(s.share, 0)}</span>`).join(" ")}</p>
       <p class="sub">ЦФО — Центральный, ПФО — Приволжский, ЮФО — Южный, СЗФО — Северо-Западный, СФО — Сибирский, УФО — Уральский, СКФО — Северо-Кавказский, ДФО — Дальневосточный.</p></section>
     <section><h2>План по товарам</h2><div class="scroll"><table><tr><th>ABC</th><th>Артикул</th><th class="num">Заказов за 30 дн.</th><th class="num">В день</th><th class="num">На WB</th><th class="num">Свой склад</th>
@@ -710,6 +711,47 @@ async function viewSupply(id) {
         <td class="num">${r.lack ? `<b class="down">${num(r.lack)}</b>` : "—"}</td><td class="wrap mute" style="font-size:12.5px">${best(r)}</td></tr>`).join("")
         || '<tr><td colspan="12" class="mute">Нет данных. Нажмите «Обновить данные».</td></tr>'}</table></div>
       <p class="sub" style="margin-top:10px">Отгрузка на WB ограничена остатком своего склада; если его не хватает — разница в «Произвести». Индекс ×1,5 — в этом округе доля товара в 1,5 раза выше, чем доля всего магазина.</p></section>`;
+  await loadSupplyRequests(id);
+}
+
+const REQ_STATUS = { proposed: ["ждёт подтверждения", "warn"], sent: ["черновик в WB создан", "ok"], rejected: ["отклонена", "gray"], failed: ["WB не принял", "bad"] };
+async function loadSupplyRequests(id) {
+  const box = $("#supplyReqs");
+  if (!box) return;
+  const d = await api(`/sellers/${id}/supply-requests`);
+  const open = d.requests.filter((r) => r.status === "proposed").sort((a, b) => b.qty - a.qty), done = d.requests.filter((r) => r.status !== "proposed").slice(0, 10);
+  const card = (r) => {
+    const edit = r.status === "proposed" && isOwner();
+    const whs = [r.warehouse, ...r.alternatives.map((a) => a.warehouse)].filter(Boolean);
+    const [label, cls] = REQ_STATUS[r.status] || [r.status, "gray"];
+    return `<div class="card" style="box-shadow:none;margin-top:12px" data-req="${r.id}">
+      <div class="between" style="flex-wrap:wrap;gap:8px"><div><b>${esc(r.okrug)}</b> · ${num(r.qty)} шт. <span class="chip ${cls}">${label}</span>
+        ${r.source === "owner" ? '<span class="chip gray">исправлена руководителем</span>' : ""}</div>
+        <div class="mute" style="font-size:12.5px">${dt(r.created_at)}${r.decided_by ? ` · ${esc(r.decided_by)} ${dt(r.decided_at)}` : ""}</div></div>
+      <p class="sub" style="margin:6px 0">${esc(r.reason)}</p>
+      <div style="margin:6px 0">Склад: ${edit && whs.length ? `<select data-f="wh">${whs.map((w) => `<option ${w === r.warehouse ? "selected" : ""}>${esc(w)}</option>`).join("")}</select>`
+        : `<b>${esc(r.warehouse || "выбрать в кабинете")}</b>`}
+        ${r.alternatives.length ? `<span class="mute" style="font-size:12.5px"> · запасные: ${r.alternatives.map((a) => `${esc(a.warehouse)} (${num(a.delivery_base, 0)} ₽ за 1 л)`).join(", ")}</span>` : ""}</div>
+      <div class="scroll"><table><tr><th>Товар</th><th class="num">Штук</th><th>Почему</th></tr>${r.items.map((i) => `<tr><td><a href="#/shop/${id}/product/${i.nm_id}">${esc(i.article || i.nm_id)}</a></td>
+        <td class="num">${edit ? `<input type="number" min="0" step="1" value="${i.qty}" data-nm="${i.nm_id}" style="width:80px">` : num(i.qty)}</td>
+        <td class="wrap mute" style="font-size:12.5px">${esc(i.why || "")}</td></tr>`).join("")}</table></div>
+      ${r.draft_id ? `<p class="sub" style="margin:8px 0 0">Черновик № ${esc(r.draft_id)} — в кабинете WB: «Поставки» → «Черновики». Там выберите склад${r.warehouse ? ` (${esc(r.warehouse)})` : ""}, дату и тип упаковки и запланируйте поставку.</p>` : ""}
+      ${r.error ? `<p class="note" style="margin:8px 0 0">${esc(r.error)}</p>` : ""}
+      ${edit ? `<div class="row" style="gap:8px;margin-top:10px"><button data-action="req-approve" data-id="${r.id}" data-shop="${id}">Подтвердить — создать черновик в WB</button>
+        <button class="ghost" data-action="req-save" data-id="${r.id}" data-shop="${id}">Сохранить правки</button>
+        <button class="plain" data-action="req-reject" data-id="${r.id}" data-shop="${id}">Отклонить</button></div>` : ""}</div>`;
+  };
+  box.innerHTML = `<div class="between"><h2 style="margin:0">Заявки на поставку</h2><button class="ghost" data-action="req-propose" data-id="${id}">Составить заявки</button></div>
+    <p class="sub" style="margin:6px 0 0">Менеджер составляет заявки сам — после совета по поставкам и каждое утро вместе с советами на «Сводке»: товары и штуки по округам покупателей, склад с самой дешёвой логистикой в округе.
+      В WB ничего не уходит, пока руководитель не подтвердит. После подтверждения в кабинете появляется <b>черновик поставки</b>: склад и дату WB даёт выбрать только в кабинете.
+      ${d.dry_run ? "<b>Сейчас включён DRY_RUN</b> — подтверждение не отправит черновик, пока его не выключить." : ""}</p>
+    ${open.map(card).join("") || '<p class="mute">Открытых заявок нет: везти на склады WB сейчас нечего — или нажмите «Составить заявки».</p>'}
+    ${done.length ? `<details style="margin-top:12px"><summary class="mute" style="cursor:pointer">История (${done.length})</summary>${done.map(card).join("")}</details>` : ""}`;
+}
+function reqBody(rid) {
+  const el = document.querySelector(`[data-req="${rid}"]`);
+  return { warehouse: el.querySelector('[data-f="wh"]')?.value || null,
+    items: [...el.querySelectorAll("input[data-nm]")].map((i) => ({ nm_id: Number(i.dataset.nm), qty: Number(i.value) || 0 })) };
 }
 
 const TAX_LABEL = (r, tx) => `${tx.modes[r.mode]}${r.mode === "none" ? "" : " " + num(r.rate, 1) + "%"}${r.vat_rate ? ", НДС " + num(r.vat_rate, 0) + "%" : ""} с ${ruDate(r.valid_from)}`;
@@ -1406,6 +1448,27 @@ const actions = {
     const box = $("#supplyAdvice"); box.innerHTML = '<p class="note info">ИИ-менеджер изучает остатки и спрос по регионам — около минуты…</p>';
     try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-top:12px">${md((await api(`/sellers/${btn.dataset.id}/supply-advice?cover=${supplyCover}`, "POST")).text)}</div>`; }
     catch (e) { box.innerHTML = ""; throw e; }
+    await loadSupplyRequests(Number(btn.dataset.id));
+  }); },
+  "req-propose"(btn) { busy(btn, async () => {
+    const r = await api(`/sellers/${btn.dataset.id}/supply-requests/propose`, "POST");
+    await loadSupplyRequests(Number(btn.dataset.id));
+    toast(r.count ? `Заявок: ${r.count}, всего ${num(r.qty)} шт. — ждут подтверждения` : "Везти на склады WB сейчас нечего");
+  }); },
+  "req-save"(btn) { busy(btn, async () => {
+    await api(`/supply-requests/${btn.dataset.id}`, "PUT", reqBody(btn.dataset.id));
+    await loadSupplyRequests(Number(btn.dataset.shop)); toast("Заявка сохранена");
+  }); },
+  "req-approve"(btn) { busy(btn, async () => {
+    if (!confirm("Создать черновик поставки в кабинете WB по этой заявке?")) return;
+    await api(`/supply-requests/${btn.dataset.id}`, "PUT", reqBody(btn.dataset.id));
+    try { await api(`/supply-requests/${btn.dataset.id}/approve`, "POST"); }
+    finally { await loadSupplyRequests(Number(btn.dataset.shop)); }
+    toast("Черновик создан в WB: «Поставки» → «Черновики»");
+  }); },
+  "req-reject"(btn) { busy(btn, async () => {
+    await api(`/supply-requests/${btn.dataset.id}/reject`, "POST");
+    await loadSupplyRequests(Number(btn.dataset.shop)); toast("Заявка отклонена");
   }); },
   async "cost-template"(btn) { await busy(btn, async () => {
     const resp = await fetch(`/api/sellers/${btn.dataset.id}/costs/template`, { headers: { Authorization: "Bearer " + token } });

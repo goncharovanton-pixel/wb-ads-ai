@@ -56,6 +56,13 @@ ENDPOINTS = {
     # (позиция, видимость, переходы из поиска; только с подпиской «Джем»). Оба — 3 запроса в минуту
     "item_rating": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v2/item-rating", 20.5),
     "search_items": ("POST", "https://seller-analytics-api.wildberries.ru/api/v2/search-report/table/details", 20.5),
+    # черновики поставок FBW (категория «Поставки», персональный или сервисный токен), 30 запросов в минуту.
+    # Склад и дату WB выбирают при планировании поставки в кабинете: в черновике их нет
+    "drafts":       ("GET",    "https://supplies-api.wildberries.ru/api/supplies/v1/drafts", 2.1),
+    "draft_create": ("POST",   "https://supplies-api.wildberries.ru/api/supplies/v1/drafts", 2.1),
+    "draft_items":  ("GET",    "https://supplies-api.wildberries.ru/api/supplies/v1/drafts/{id}/items", 2.1),
+    "draft_add":    ("POST",   "https://supplies-api.wildberries.ru/api/supplies/v1/drafts/{id}/items", 2.1),
+    "draft_delete": ("DELETE", "https://supplies-api.wildberries.ru/api/supplies/v1/drafts/{id}", 2.1),
     # поисковые кластеры
     "nq_stats":     ("POST", "/adv/v0/normquery/stats",     6.5),
     "nq_get_minus": ("POST", "/adv/v0/normquery/get-minus", 0.5),
@@ -64,7 +71,9 @@ ENDPOINTS = {
 
 
 # методы с общим лимитом: ждём по группе, а не по методу
-LIMIT_GROUP = {"st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics",
+LIMIT_GROUP = {"drafts": "drafts", "draft_create": "drafts", "draft_items": "drafts", "draft_add": "drafts",
+               "draft_delete": "drafts",
+               "st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics",
                "item_rating": "analytics", "search_items": "analytics"}
 
 
@@ -117,8 +126,10 @@ class WBClient:
         self._headers = {"Authorization": token}
         self._limiter = _limiters.setdefault(seller_id, _Limiter())
 
-    async def _call(self, name: str, *, params=None, json=None):
+    async def _call(self, name: str, *, params=None, json=None, path_args: Optional[dict] = None):
         method, path, interval = ENDPOINTS[name]
+        if path_args:
+            path = path.format(**path_args)
         async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30, proxy=_proxy()) as http:
             for attempt in range(4):
                 await self._limiter.wait(LIMIT_GROUP.get(name, name), interval)
@@ -230,7 +241,7 @@ class WBClient:
         return await self._report("measure_pen", date_from, date_to)
 
     async def cards_dimensions(self, max_pages: int = 50) -> dict[int, dict]:
-        """Габариты упаковки из карточек (API «Контент»): {nmID: {length, width, height, subject}}, см."""
+        """Габариты упаковки (см) и штрихкоды из карточек (API «Контент»): {nmID: {length, width, height, subject, skus}}."""
         out, cursor = {}, {"limit": 100}
         for _ in range(max_pages):
             data = await self._call("cards", json={"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}}) or {}
@@ -238,7 +249,9 @@ class WBClient:
             for c in cards:
                 d = c.get("dimensions") or {}
                 out[int(c["nmID"])] = {"length": d.get("length"), "width": d.get("width"), "height": d.get("height"),
-                                       "subject": c.get("subjectName")}
+                                       "subject": c.get("subjectName"),
+                                       "skus": [{"sku": str(sku), "size": z.get("techSize") or z.get("wbSize") or ""}
+                                                for z in c.get("sizes") or [] for sku in z.get("skus") or []]}
             cur = data.get("cursor") or {}
             if len(cards) < 100 or not cur.get("nmID"):
                 break
@@ -310,6 +323,28 @@ class WBClient:
             out += (data.get("data") or {}).get("products") or []
         return out
 
+    # ---- черновики поставок (категория «Поставки») ----
+
+    async def drafts(self, limit: int = 50) -> dict:
+        return await self._call("drafts", params={"limit": limit, "offset": 0, "sort": "createdDt", "order": "desc"}) or {}
+
+    async def draft_create(self) -> str:
+        data = await self._call("draft_create") or {}
+        if not data.get("draftId"):
+            raise WBError(f"WB не вернул номер черновика: {str(data)[:200]}")
+        return str(data["draftId"])
+
+    async def draft_add(self, draft_id: str, items: list[dict]) -> list[dict]:
+        """items: [{sku, quantity}]. Атомарно: при ошибке в любом штрихкоде WB не добавит ничего и вернёт ошибки."""
+        data = await self._call("draft_add", path_args={"id": draft_id}, json={"items": items}) or {}
+        return data.get("results") or []
+
+    async def draft_items(self, draft_id: str) -> dict:
+        return await self._call("draft_items", path_args={"id": draft_id}) or {}
+
+    async def draft_delete(self, draft_id: str):
+        await self._call("draft_delete", path_args={"id": draft_id})
+
     # ---- финансы (нужна категория «Финансы» в токене) ----
 
     async def finance_report(self, date_from: str, date_to: str, max_pages: int = 20) -> list[dict]:
@@ -359,6 +394,7 @@ SCOPES = {
     "analytics": ("Аналитика", "https://seller-analytics-api.wildberries.ru/ping", "воронка, остатки своего склада", True),
     "finance": ("Финансы", "https://finance-api.wildberries.ru/ping", "отчёт о реализации, прибыль", True),
     "content": ("Контент", "https://content-api.wildberries.ru/ping", "характеристики карточек для подбора конкурентов", False),
+    "supplies": ("Поставки", "https://supplies-api.wildberries.ru/ping", "черновики поставок на склады WB", False),
     "prices": ("Цены и скидки", "https://discounts-prices-api.wildberries.ru/ping", "видеть и менять цену", False),
 }
 

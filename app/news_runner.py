@@ -3,6 +3,7 @@
 Идёт своим циклом раз в час, без runner.LOCK: строки кампаний не трогает, а лимиты этих методов WB
 (1 запрос в минуту) могут задерживать цикл на минуты. Частота источников — ниже, в INTERVAL_H.
 """
+import json
 import logging
 from datetime import date, datetime, timedelta, timezone
 
@@ -217,14 +218,18 @@ async def sync_volumes(session, seller: Seller, client: WBClient) -> int:
     for nm in known:
         vol, src = (measured[nm], "замер WB") if nm in measured else (volume_l(**{k: (cards.get(nm) or {}).get(k)
                                                                               for k in ("length", "width", "height")}), "карточка")
-        if vol is None:
+        skus = (cards.get(nm) or {}).get("skus")
+        if vol is None and not skus:
             continue
         p = products.get(nm)
         if p is None:
             p = Product(seller_id=seller.id, nm_id=nm)
             session.add(p)
-        p.volume_l, p.volume_source = vol, src
-        n += 1
+        if vol is not None:
+            p.volume_l, p.volume_source = vol, src
+            n += 1
+        if skus:  # штрихкоды — для черновиков поставок на склады WB
+            p.barcodes = json.dumps(skus, ensure_ascii=False)
     return n
 
 

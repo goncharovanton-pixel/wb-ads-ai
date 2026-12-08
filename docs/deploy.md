@@ -75,6 +75,9 @@ docker compose logs tunnel                        # «Туннель до …» 
 
 Проверка WB с сервера: `docker compose exec app python -m app.check`.
 
+Проверка черновиков поставок (создаёт черновик на 1 шт. и сразу удаляет; с `--keep` — оставляет, чтобы
+посмотреть в кабинете): `docker compose exec app python -m app.supply_test`.
+
 ## Обновление версии
 
 ```bash

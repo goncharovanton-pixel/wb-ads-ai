@@ -1,4 +1,5 @@
 """Веб-приложение: API и панель управления."""
+import json
 import asyncio
 import hmac
 import logging
@@ -14,14 +15,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, budget, factors, factors_runner, fulfillment, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, llm, manager, market, memory, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, budget, factors, factors_runner, fulfillment, supply_requests, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, llm, manager, market, memory, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
 from .crypto import decrypt, encrypt
 from .db import Session as SessionMaker, engine, get_session
-from .models import (AdDay, AiLog, Base, MemoryNote, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .models import (AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -69,7 +70,7 @@ def _ensure_columns(conn):
                      "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
                      "recommended_drr": "FLOAT", "price_strategy": "VARCHAR(20) DEFAULT 'monitor'",
                      "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT", "pack_qty": "FLOAT",
-                     "volume_l": "FLOAT", "volume_source": "VARCHAR(20)"},
+                     "volume_l": "FLOAT", "volume_source": "VARCHAR(20)", "barcodes": "TEXT"},
         "rules": {"fbs_cost_unit": "FLOAT DEFAULT 0", "supply_cost_liter": "FLOAT DEFAULT 0", "wb_cover_days": "INTEGER DEFAULT 30"},
         "competitors": {"pack_qty": "FLOAT", "source": "VARCHAR(20) DEFAULT 'manual'"},
         "sale_days": {"buyer_sum": "FLOAT DEFAULT 0", "fbs_qty": "INTEGER DEFAULT 0", "subject": "VARCHAR(200)"},
@@ -1122,7 +1123,9 @@ async def _brief_data(session, seller_id: int) -> dict:
                                                        "ship_to_wb", "lack")}
                                     for r in plan["products"] if r["days_left"] is not None and r["days_left"] < 14][:20]},
             "wb_changes": wb_news.memory(events, limit=25),
-            "sales_factors": factors.compact(await factors_runner.build(session, seller_id), top=15)}
+            "sales_factors": factors.compact(await factors_runner.build(session, seller_id), top=15),
+            "supply_requests": [{k: r[k] for k in ("okrug", "warehouse", "qty", "items")}
+                                for r in await _propose_supply(session, seller_id)]}
 
 
 async def _make_brief(seller_id: int, user: Optional[str]) -> str:
@@ -1178,13 +1181,142 @@ async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depen
                         session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     cover = max(7, min(90, cover))
+    reqs = await _propose_supply(session, seller_id)  # менеджер сразу готовит заявки — на подтверждение
     try:
         text = await advisor.supply_advice(await _supply_plan(session, seller_id, cover),
-                                           memory=await _memory_ctx(session, seller_id))
+                                           memory=await _memory_ctx(session, seller_id), requests=reqs)
     except Exception as e:
         raise HTTPException(502, str(e))
     await _remember(seller_id, "supply", user.login, f"Что, сколько и куда везти (запас на {cover} дней)", text)
     return {"text": text}
+
+
+# ---------- заявки на поставку на склады WB (supply_requests.py) ----------
+
+def _supply_req(r: SupplyRequest) -> dict:
+    d = as_dict(r)
+    d["items"] = json.loads(r.items or "[]")
+    d["alternatives"] = json.loads(r.alternatives or "[]")
+    d["qty"] = sum(int(i.get("qty") or 0) for i in d["items"])
+    return d
+
+
+async def _propose_supply(session, seller_id: int) -> list[dict]:
+    """Новые заявки по плану поставок (запас на wb_cover_days дней) вместо прежних неподтверждённых."""
+    rule = await runner.get_rule(session, seller_id)
+    plan = await _supply_plan(session, seller_id, rule.wb_cover_days or 30)
+    ful = await _fulfillment(session, seller_id, with_finance=False)
+    day = await session.scalar(select(func.max(TariffWarehouse.day)).where(
+        TariffWarehouse.seller_id == seller_id, TariffWarehouse.day <= runner.msk_now().date().isoformat()))
+    tariffs = [as_dict(t) for t in (await session.scalars(select(TariffWarehouse).where(
+        TariffWarehouse.seller_id == seller_id, TariffWarehouse.day == day))).all()] if day else []
+    reqs = supply_requests.propose(plan, ful["rows"], tariffs)
+    await session.execute(delete(SupplyRequest).where(SupplyRequest.seller_id == seller_id,
+                                                      SupplyRequest.status == "proposed", SupplyRequest.source == "ai"))
+    for r in reqs:
+        session.add(SupplyRequest(seller_id=seller_id, okrug=r["okrug"], warehouse=r["warehouse"], reason=r["reason"],
+                                  alternatives=json.dumps(r["alternatives"], ensure_ascii=False),
+                                  items=json.dumps(r["items"], ensure_ascii=False), source="ai"))
+    await session.commit()
+    return reqs
+
+
+@app.get("/api/sellers/{seller_id}/supply-requests", dependencies=[Depends(auth)])
+async def supply_requests_list(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    rows = (await session.scalars(select(SupplyRequest).where(SupplyRequest.seller_id == seller_id)
+                                  .order_by(SupplyRequest.id.desc()).limit(50))).all()
+    return {"requests": [_supply_req(r) for r in rows], "dry_run": settings.dry_run}
+
+
+@app.post("/api/sellers/{seller_id}/supply-requests/propose", dependencies=[Depends(auth)])
+async def supply_requests_propose(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Менеджер составляет заявки по плану поставок. В WB ничего не отправляется."""
+    await seller_or_404(seller_id, session)
+    reqs = await _propose_supply(session, seller_id)
+    return {"count": len(reqs), "qty": sum(r["qty"] for r in reqs)}
+
+
+class SupplyReqIn(BaseModel):
+    warehouse: Optional[str] = Field(None, max_length=120)
+    items: list[dict]
+
+
+async def _open_request(rid: int, session) -> SupplyRequest:
+    r = await session.get(SupplyRequest, rid)
+    if r is None or r.status != "proposed":
+        raise HTTPException(404, "Заявка не найдена или уже обработана")
+    return r
+
+
+@app.put("/api/supply-requests/{rid}", dependencies=[Depends(owner)])
+async def supply_request_edit(rid: int, body: SupplyReqIn, session: AsyncSession = Depends(get_session)):
+    """Руководитель правит количество и склад перед подтверждением."""
+    r = await _open_request(rid, session)
+    old = {i["nm_id"]: i for i in json.loads(r.items or "[]")}
+    items = []
+    for it in body.items:
+        nm, qty = int(it.get("nm_id") or 0), int(it.get("qty") or 0)
+        if nm in old and qty > 0:
+            items.append({**old[nm], "qty": min(qty, 100000)})
+    r.items = json.dumps(items, ensure_ascii=False)
+    r.warehouse = body.warehouse or r.warehouse
+    r.source = "owner"  # правленную руководителем заявку новый расчёт не заменит
+    await session.commit()
+    return _supply_req(r)
+
+
+@app.post("/api/supply-requests/{rid}/approve")
+async def supply_request_approve(rid: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    """Подтверждение руководителя: создать в кабинете WB черновик поставки с товарами заявки."""
+    r = await _open_request(rid, session)
+    if settings.dry_run:
+        raise HTTPException(409, "Включён DRY_RUN: в WB ничего не отправляется. Поставьте DRY_RUN=false и "
+                                 "перезапустите сервис — черновик создастся по этой же заявке.")
+    seller = await seller_or_404(r.seller_id, session)
+    items = json.loads(r.items or "[]")
+    products = {p.nm_id: p for p in (await session.scalars(select(Product).where(
+        Product.seller_id == r.seller_id, Product.nm_id.in_([i["nm_id"] for i in items])))).all()}
+    barcodes = {nm: supply_requests.parse_barcodes(p.barcodes) for nm, p in products.items()}
+    client = wb_client.WBClient(decrypt(seller.token_enc), seller.id)
+    if any(not barcodes.get(i["nm_id"]) for i in items):  # штрихкодов ещё нет — берём из карточек сейчас
+        try:
+            cards = await client.cards_dimensions()
+        except wb_client.WBError as e:
+            raise HTTPException(502, f"Не удалось получить штрихкоды из карточек (категория «Контент»): {e}")
+        for i in items:
+            barcodes[i["nm_id"]] = barcodes.get(i["nm_id"]) or (cards.get(i["nm_id"]) or {}).get("skus") or []
+    rows, missing, warnings = supply_requests.draft_items(items, barcodes)
+    if missing or not rows:
+        raise HTTPException(409, "Черновик не создан: " + ("; ".join(missing) or "в заявке нет товаров"))
+    try:
+        draft_id = await client.draft_create()
+        bad = await client.draft_add(draft_id, rows)
+        if bad:  # WB не добавил ничего: убираем пустой черновик
+            await client.draft_delete(draft_id)
+            raise wb_client.WBError("WB отклонил штрихкоды: " + "; ".join(
+                f"{b.get('sku')} — {(b.get('error') or {}).get('detail') or (b.get('error') or {}).get('title')}" for b in bad))
+    except wb_client.WBError as e:
+        r.status, r.error = "failed", str(e)[:1000]
+        r.decided_by, r.decided_at = user.login, datetime.now(timezone.utc)
+        await session.commit()
+        raise HTTPException(502, f"WB не принял черновик: {e}")
+    r.status, r.draft_id, r.error = "sent", draft_id, "; ".join(warnings) or None
+    r.decided_by, r.decided_at = user.login, datetime.now(timezone.utc)
+    await session.commit()
+    await _remember(r.seller_id, "supply", user.login, f"Руководитель подтвердил заявку на поставку в {r.okrug}",
+                    f"Создан черновик поставки в WB {draft_id}: {sum(int(i['qty']) for i in items)} шт., "
+                    f"рекомендованный склад {r.warehouse or 'не выбран'}. Позиции: "
+                    + ", ".join(f"{i.get('article') or i['nm_id']} — {i['qty']} шт." for i in items))
+    return _supply_req(r)
+
+
+@app.post("/api/supply-requests/{rid}/reject")
+async def supply_request_reject(rid: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    r = await _open_request(rid, session)
+    r.status, r.decided_by, r.decided_at = "rejected", user.login, datetime.now(timezone.utc)
+    await session.commit()
+    return _supply_req(r)
 
 
 # ---------- цены и конкуренты ----------
