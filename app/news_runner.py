@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select
 
-from . import advisor, wb_news
+from . import advisor, factors_runner, wb_news
 from .config import settings
 from .crypto import decrypt
 from .db import Session
@@ -18,7 +18,8 @@ from .wb_client import WBClient
 
 log = logging.getLogger("wbads.news")
 
-INTERVAL_H = {"news": 1, "notices": 1, "tariffs": 24, "commissions": 24, "measurements": 6, "volumes": 24}
+INTERVAL_H = {"news": 1, "notices": 1, "tariffs": 24, "commissions": 24, "measurements": 6, "volumes": 24,
+              "ratings": 12, "search": 12}
 FIRST_NEWS_DAYS = 30        # при первом запуске — новости за 30 дней
 MEASURE_DAYS = 90           # замеры и штрафы за габариты — за 90 дней
 ANALYZE_BATCH, ANALYZE_MAX = 8, 40  # разбор ИИ: по 8 сообщений, не больше 40 за проход
@@ -267,9 +268,11 @@ async def analyze(session, seller_id: int, limit: int = ANALYZE_MAX) -> int:
 
 
 SOURCES = (("news", sync_news), ("notices", sync_notices), ("tariffs", sync_tariffs),
-           ("commissions", sync_commissions), ("measurements", sync_measurements), ("volumes", sync_volumes))
+           ("commissions", sync_commissions), ("measurements", sync_measurements), ("volumes", sync_volumes),
+           ("ratings", factors_runner.sync_ratings), ("search", factors_runner.sync_search))
 SOURCE_NAMES = {"news": "новости", "notices": "уведомления", "tariffs": "тарифы", "commissions": "комиссии",
-                "measurements": "замеры", "volumes": "габариты товаров", "analyze": "разбор ИИ"}
+                "measurements": "замеры", "volumes": "габариты товаров", "analyze": "разбор ИИ",
+                "ratings": "рейтинг и отзывы", "search": "позиции в поиске", "learn": "выводы о факторах продаж"}
 
 
 async def sync_seller(session, seller: Seller, force: bool = False) -> dict:
@@ -294,6 +297,13 @@ async def sync_seller(session, seller: Seller, force: bool = False) -> dict:
         log.warning("analyze, seller %s: %s", seller.id, e)
         await session.rollback()
         st["analyze"] = str(e)[:300]
+    try:  # раз в неделю ИИ делает выводы о том, что влияет на продажи, и пишет их в долгую память
+        result["learn"] = await factors_runner.learn_if_due(session, seller.id)
+        st.pop("learn", None)
+    except Exception as e:
+        log.warning("learn, seller %s: %s", seller.id, e)
+        await session.rollback()
+        st["learn"] = str(e)[:300]
     return result
 
 

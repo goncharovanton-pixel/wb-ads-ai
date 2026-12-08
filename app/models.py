@@ -368,6 +368,33 @@ class FunnelDay(Base):
     wishlist: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class ProductDay(Base):
+    """Снимок карточки за день (МСК) — для поиска причин продаж (app/factors.py): остатки на складах WB и своём,
+    локализация (доля заказов со склада в регионе покупателя — скорость доставки), рейтинг и отзывы, скрыт ли
+    товар из каталога, позиция и видимость в поиске (отчёт «Поисковые запросы», только с подпиской «Джем»).
+    Поля, которых в этот день не было, — None."""
+    __tablename__ = "product_days"
+    __table_args__ = (UniqueConstraint("seller_id", "nm_id", "day"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    wb_stock: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    mp_stock: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    localization: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # %, за 7 дней
+    rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # рейтинг карточки
+    feedback_rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # по отзывам
+    feedbacks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # оценок за год
+    rating_percentile: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # % товаров предмета с рейтингом ниже
+    shadowed: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)  # скрыт из каталога
+    position: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # средняя позиция в поиске
+    visibility: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # % видимости в поиске
+    search_opens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    search_carts: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    search_orders: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    advertised: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)  # в продвижении в поиске
+
+
 class RegionDay(Base):
     """Заказы товара по региону покупателя за день (из /supplier/orders)."""
     __tablename__ = "region_days"

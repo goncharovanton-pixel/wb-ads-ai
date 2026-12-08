@@ -52,6 +52,10 @@ ENDPOINTS = {
     "measure_pen": ("GET", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/measurement-penalties", 61.0),
     # карточки товаров (API «Контент»): габариты упаковки, 100 запросов в минуту
     "cards":       ("POST", "https://content-api.wildberries.ru/content/v2/get/cards/list", 0.7),
+    # оценки товаров (рейтинг, отзывы, скрыт ли из каталога) и отчёт «Поисковые запросы по вашим товарам»
+    # (позиция, видимость, переходы из поиска; только с подпиской «Джем»). Оба — 3 запроса в минуту
+    "item_rating": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v2/item-rating", 20.5),
+    "search_items": ("POST", "https://seller-analytics-api.wildberries.ru/api/v2/search-report/table/details", 20.5),
     # поисковые кластеры
     "nq_stats":     ("POST", "/adv/v0/normquery/stats",     6.5),
     "nq_get_minus": ("POST", "/adv/v0/normquery/get-minus", 0.5),
@@ -60,7 +64,8 @@ ENDPOINTS = {
 
 
 # методы с общим лимитом: ждём по группе, а не по методу
-LIMIT_GROUP = {"st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics"}
+LIMIT_GROUP = {"st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics",
+               "item_rating": "analytics", "search_items": "analytics"}
 
 
 def _proxy():
@@ -280,6 +285,29 @@ class WBClient:
         for part in _chunks(nm_ids, 20):
             out += await self._call("funnel_hist", json={"selectedPeriod": {"start": start, "end": end},
                                                          "nmIds": part, "aggregationLevel": "day"}) or []
+        return out
+
+    async def item_rating(self, start: str, end: str, page: int = 1000, max_pages: int = 10) -> list[dict]:
+        """Оценки товаров за период: рейтинг карточки и по отзывам, перцентиль в предмете, число оценок, скрыт ли."""
+        out = []
+        for i in range(max_pages):
+            data = await self._call("item_rating", json={"currentPeriod": {"start": start, "end": end},
+                                                         "limit": page, "offset": i * page}) or {}
+            part = (data.get("data") or {}).get("items") or []
+            out += part
+            if len(part) < page:
+                break
+        return out
+
+    async def search_items(self, nm_ids: list[int], start: str, end: str, page: int = 1000) -> list[dict]:
+        """Позиция, видимость и переходы из поиска по товарам за период (нужна подписка «Джем»)."""
+        out = []
+        for part in _chunks(nm_ids, page):
+            data = await self._call("search_items", json={
+                "currentPeriod": {"start": start, "end": end}, "nmIds": part, "positionCluster": "all",
+                "orderBy": {"field": "avgPosition", "mode": "asc"}, "includeSubstitutedSKUs": True,
+                "includeSearchTexts": True, "limit": page, "offset": 0}) or {}
+            out += (data.get("data") or {}).get("products") or []
         return out
 
     # ---- финансы (нужна категория «Финансы» в токене) ----

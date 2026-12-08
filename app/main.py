@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, budget, fulfillment, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, llm, manager, market, memory, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, budget, factors, factors_runner, fulfillment, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, llm, manager, market, memory, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
@@ -1121,7 +1121,8 @@ async def _brief_data(session, seller_id: int) -> dict:
                        "soon_out": [{k: r[k] for k in ("nm_id", "article", "per_day", "stock_wb", "stock_mp", "days_left",
                                                        "ship_to_wb", "lack")}
                                     for r in plan["products"] if r["days_left"] is not None and r["days_left"] < 14][:20]},
-            "wb_changes": wb_news.memory(events, limit=25)}
+            "wb_changes": wb_news.memory(events, limit=25),
+            "sales_factors": factors.compact(await factors_runner.build(session, seller_id), top=15)}
 
 
 async def _make_brief(seller_id: int, user: Optional[str]) -> str:
@@ -1788,6 +1789,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
         WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()
         if user.is_owner or e.kind != "penalty"]
     digest["wb_changes_90d"] = wb_news.memory(events)
+    digest["sales_factors"] = factors.compact(await factors_runner.build(session, seller_id))
     if user.is_owner:  # руководителю менеджер отчитывается и по деньгам
         fin = await finance_runner.get_report(session, seller_id, 30)
         keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct",
@@ -1850,6 +1852,31 @@ async def wb_events_sync(seller_id: int, session: AsyncSession = Depends(get_ses
                 log.exception("сбор изменений WB")
     _wb_sync_tasks[seller_id] = asyncio.create_task(job())
     return {"started": True, "text": "Сбор запущен: займёт 3–5 минут, обновите страницу позже"}
+
+
+@app.get("/api/sellers/{seller_id}/factors", dependencies=[Depends(auth)])
+async def factors_view(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Что влияет на продажи: факторы внутри товаров, связь между товарами, проблемы товаров, выводы ИИ."""
+    await seller_or_404(seller_id, session)
+    rep = await factors_runner.build(session, seller_id)
+    st = news_runner.status.get(seller_id, {})
+    rep["errors"] = {news_runner.SOURCE_NAMES[k]: v for k, v in st.items() if k in ("ratings", "search", "learn")}
+    rep["ai"] = bool(settings.llm_api_key)
+    rep["lessons"] = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(
+        MemoryNote.seller_id == seller_id, MemoryNote.kind == "lesson").order_by(MemoryNote.id.desc()))).all()]
+    return rep
+
+
+@app.post("/api/sellers/{seller_id}/factors/learn", dependencies=[Depends(owner)])
+async def factors_learn(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Выводы ИИ сейчас, не дожидаясь недели: текст в журнал, выводы — в долгую память."""
+    await seller_or_404(seller_id, session)
+    if not settings.llm_api_key:
+        raise HTTPException(400, "ИИ не подключён: задайте LLM_API_KEY")
+    try:
+        return await factors_runner.learn(session, seller_id, await _memory_ctx(session, seller_id))
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
 
 
 @app.get("/api/sellers/{seller_id}/tariffs")

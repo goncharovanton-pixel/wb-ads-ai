@@ -214,6 +214,41 @@ def funnel_products(payload: Any) -> dict[int, dict]:
     return out
 
 
+def _cur(v):
+    """{"current": x, "dynamics": y} -> x; голое число — как есть."""
+    return v.get("current") if isinstance(v, dict) else v
+
+
+def item_rating(items: Any) -> dict[int, dict]:
+    """Ответ analytics/v2/item-rating (items) -> {nm_id: {rating, feedback_rating, feedbacks, rating_percentile, shadowed}}.
+    feedbacks — оценок за запрошенный период (берём год)."""
+    out = {}
+    for it in items or []:
+        nm = it.get("nmId")
+        if nm is None:
+            continue
+        fr = it.get("feedbackRating")
+        out[nm] = {"rating": it.get("rating"), "feedback_rating": _cur(fr),
+                   "rating_percentile": fr.get("percentile") if isinstance(fr, dict) else None,
+                   "feedbacks": _cur(it.get("feedbackCount")), "shadowed": it.get("isShadowed")}
+    return out
+
+
+def search_items(products: Any) -> dict[int, dict]:
+    """Ответ search-report/table/details (products) -> {nm_id: позиция, видимость, переходы, корзины, заказы из поиска}."""
+    out = {}
+    for p in products or []:
+        nm = p.get("nmId")
+        if nm is None:
+            continue
+        out[nm] = {"position": _cur(p.get("avgPosition")), "visibility": _cur(p.get("visibility")),
+                   "search_opens": _cur(p.get("openCard")), "search_carts": _cur(p.get("addToCart")),
+                   "search_orders": _cur(p.get("orders")), "advertised": p.get("isAdvertised")}
+        if not out[nm]["position"]:  # 0 — товара не было в выдаче за день
+            out[nm]["position"] = None
+    return out
+
+
 def stocks(payload: Any) -> dict[int, dict]:
     """Строки остатков (stocks-report/wb-warehouses, раньше /supplier/stocks) ->
     {nm_id: остаток по всем складам}. Имена полей нового отчёта не подтверждены, поэтому с запасом."""

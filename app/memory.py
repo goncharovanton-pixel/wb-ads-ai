@@ -14,7 +14,8 @@ from . import llm
 KINDS = {"fact": "факт о магазине", "decision": "решение владельца", "rule": "правило работы", "lesson": "вывод из опыта"}
 SOURCES = {"owner": "владелец", "ai": "ИИ-менеджер", "import": "перенесено"}
 KIND_LABELS = {"chat": "вопрос менеджеру", "drr": "совет по ДРР", "supply": "совет по поставкам",
-               "pricing": "совет по ценам", "ads": "разбор рекламы", "brief": "советы на сводке"}
+               "pricing": "совет по ценам", "ads": "разбор рекламы", "brief": "советы на сводке",
+               "factors": "выводы о факторах продаж"}
 MAX_NOTES, MAX_LOG = 80, 12
 
 
@@ -145,3 +146,24 @@ def import_notes(data: dict, existing: list[str]) -> list[dict]:
 def model_name(model: Optional[str] = None) -> str:
     from .config import settings
     return f"{model or settings.llm_model} ({llm.provider()})"
+
+
+def parse_lessons(raw: str, existing: list[str]) -> tuple[str, list[dict]]:
+    """Ответ advisor.learn_factors -> (текст для владельца, новые выводы). У вывода replaces — какой старый заменить."""
+    start, end = raw.find("{"), raw.rfind("}")
+    try:
+        data = json.loads(raw[start:end + 1]) if 0 <= start < end else {}
+    except json.JSONDecodeError:
+        data = {}
+    if not isinstance(data, dict) or not data:
+        return raw.strip(), []
+    items = data.get("lessons") if isinstance(data.get("lessons"), list) else []
+    replaced = {_key(str(it.get("replaces"))) for it in items if isinstance(it, dict) and it.get("replaces")}
+    notes = parse_notes(json.dumps([{**it, "kind": "lesson"} for it in items if isinstance(it, dict)], ensure_ascii=False),
+                        [t for t in existing if _key(t) not in replaced])
+    by_text = {_key(str(it.get("text") or "")): it for it in items if isinstance(it, dict)}
+    for n in notes:
+        n["kind"] = "lesson"
+        rep = (by_text.get(_key(n["text"])) or {}).get("replaces")
+        n["replaces"] = str(rep).strip() if rep else None
+    return str(data.get("summary") or "").strip(), notes[:6]
