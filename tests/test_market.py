@@ -18,3 +18,23 @@ def test_unit_price_and_urls():
     u = market.search_url("коробка самосборная 7х7х6")
     assert market.query_from_url(u) == "коробка самосборная 7х7х6"
     assert market.WB_ORIGIN.match("https://www.wildberries.ru") and not market.WB_ORIGIN.match("https://wildberries.ru.evil.com")
+
+
+def test_long_429_does_not_sleep(monkeypatch):
+    """Долгий запрет WB (X-Ratelimit-Retry > минуты) — ошибка сразу, повторный вызов не идёт в сеть."""
+    import asyncio, httpx, pytest
+    from app import wb_client
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(429, headers={"X-Ratelimit-Retry": "1409"})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(wb_client.httpx, "AsyncClient", lambda *a, **kw: real(transport=httpx.MockTransport(handler),
+                                                                               base_url=kw.get("base_url", "")))
+    c = wb_client.WBClient("x" * 40, 999)
+    with pytest.raises(wb_client.WBError, match="1409"):
+        asyncio.run(c._call("balance"))
+    with pytest.raises(wb_client.WBError, match="ещё на"):
+        asyncio.run(c._call("balance"))
+    assert len(calls) == 1

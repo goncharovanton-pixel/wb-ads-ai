@@ -70,7 +70,8 @@ def _ensure_columns(conn):
                      "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
                      "recommended_drr": "FLOAT", "price_strategy": "VARCHAR(20) DEFAULT 'monitor'",
                      "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT", "pack_qty": "FLOAT",
-                     "volume_l": "FLOAT", "volume_source": "VARCHAR(20)", "barcodes": "TEXT"},
+                     "volume_l": "FLOAT", "volume_source": "VARCHAR(20)", "barcodes": "TEXT",
+                     "vendor_code": "VARCHAR(100)", "title": "VARCHAR(300)", "photo": "VARCHAR(500)"},
         "rules": {"fbs_cost_unit": "FLOAT DEFAULT 0", "supply_cost_liter": "FLOAT DEFAULT 0", "wb_cover_days": "INTEGER DEFAULT 30"},
         "competitors": {"pack_qty": "FLOAT", "source": "VARCHAR(20) DEFAULT 'manual'"},
         "sale_days": {"buyer_sum": "FLOAT DEFAULT 0", "fbs_qty": "INTEGER DEFAULT 0", "subject": "VARCHAR(200)"},
@@ -159,6 +160,7 @@ class SellerIn(BaseModel):
 
 
 class SellerPatch(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     autopilot: Optional[bool] = None  # управление рекламой отдано сервису
     reviews_mode: Optional[str] = Field(default=None, pattern="^(off|draft|auto)$")
     reviews_auto_min: Optional[int] = Field(default=None, ge=1, le=5)
@@ -299,6 +301,10 @@ async def sellers(session: AsyncSession = Depends(get_session)):
         by_nm = _campaigns((await session.scalars(select(Item).where(Item.seller_id == s.id))).all())
         camps = [c for cs in by_nm.values() for c in cs.values()]
         unique = {c["advert_id"]: c for c in camps}.values()
+        since7 = (runner.msk_now().date() - timedelta(days=6)).isoformat()
+        q7, s7 = (await session.execute(select(func.sum(SaleDay.orders_qty), func.sum(SaleDay.orders_sum)).where(
+            SaleDay.seller_id == s.id, SaleDay.day >= since7))).one()
+        d.update(orders_qty_7=q7 or 0, orders_sum_7=round(s7 or 0, 2))
         d.update(products=len(by_nm), campaigns=len(unique),
                  active_campaigns=sum(1 for c in unique if c["status"] == 9),
                  spend=round(sum(c["spend"] for c in camps), 2),
@@ -326,12 +332,15 @@ async def overview(seller_id: int, user: Principal = Depends(auth), session: Asy
     t = runner.msk_now()
     share = eng.plan_share(t.hour, t.minute)
     products_out = []
+    articles = {s.nm_id: s.article for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all() if s.article}
     for nm_id, camps in by_nm.items():
         p = settings_by_nm.get(nm_id)
         totals = _totals(camps.values())
         budget = p.daily_budget if p else None
         products_out.append({
             "nm_id": nm_id, "campaigns": list(camps.values()), "totals": totals,
+            "article": (p.vendor_code if p else None) or articles.get(nm_id), "title": p.title if p else None,
+            "photo": p.photo if p else None,
             "pending": pending.get(nm_id, 0), "external_bids_24h": nm_id in external,
             "pace": None if not budget else {
                 "budget": budget, "spent": round(totals["spend_today"], 2),
@@ -391,10 +400,34 @@ async def feed(seller_id: int, session: AsyncSession = Depends(get_session)):
 
 @app.post("/api/sellers", dependencies=[Depends(owner)])
 async def add_seller(body: SellerIn, session: AsyncSession = Depends(get_session)):
-    seller = Seller(name=body.name, token_enc=encrypt(body.token.strip()))
+    """Новый кабинет WB: проверяем токен (обязательные категории), не даём добавить тот же кабинет дважды,
+    сохраняем и сразу в фоне собираем данные."""
+    tok = body.token.strip()
+    for s in (await session.scalars(select(Seller))).all():
+        try:
+            same = decrypt(s.token_enc) == tok
+        except Exception:
+            same = False
+        if same:
+            raise HTTPException(409, f"Этот токен уже подключён: кабинет «{s.name}»")
+    res = await wb_client.check_scopes(tok)
+    if all(v is False for v in res.values()):
+        raise HTTPException(422, "WB не принял токен ни для одной категории — проверьте, что скопирован весь токен")
+    missing = [wb_client.SCOPES[k][0] for k, v in res.items() if wb_client.SCOPES[k][3] and v is False]
+    if missing:
+        raise HTTPException(422, "В токене нет обязательных категорий: " + ", ".join(missing) + ". Кабинет не добавлен.")
+    seller = Seller(name=body.name.strip(), token_enc=encrypt(tok))
     session.add(seller)
     await session.commit()
-    return as_dict(seller)
+    sid = seller.id
+
+    async def first_sync():
+        try:
+            await runner.run_seller(sid)
+        except Exception:
+            log.exception("первая загрузка кабинета %s", sid)
+    _bulk_tasks[-sid] = asyncio.create_task(first_sync())
+    return {**as_dict(seller), "scopes": _scopes_out(res)}
 
 
 @app.patch("/api/sellers/{seller_id}", dependencies=[Depends(owner)])
@@ -439,14 +472,11 @@ async def replace_token(seller_id: int, body: TokenIn, session: AsyncSession = D
 
 @app.delete("/api/sellers/{seller_id}", dependencies=[Depends(owner)])
 async def delete_seller(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Удалить кабинет и все его данные: каждая таблица с колонкой seller_id (SQLite без PRAGMA не каскадирует)."""
     seller = await seller_or_404(seller_id, session)
-    for model in (Decision, Item, Product, Cluster, ClusterAction, SaleDay, Stock, FinanceDay, AdDay):
-        for row in (await session.scalars(select(model).where(model.seller_id == seller_id))).all():
-            await session.delete(row)
-    for model in (runner.RuleRow, ClusterConfig):
-        row = await session.get(model, seller_id)
-        if row:
-            await session.delete(row)
+    for table in reversed(Base.metadata.sorted_tables):
+        if "seller_id" in table.c and table.name != "sellers":
+            await session.execute(table.delete().where(table.c.seller_id == seller_id))
     await session.delete(seller)
     await session.commit()
     return {"ok": True}
@@ -1516,7 +1546,11 @@ async def comms_view(seller_id: int, status: str = "draft", session: AsyncSessio
         msgs = (await session.scalars(select(ChatMessage).where(ChatMessage.seller_id == seller_id, ChatMessage.chat_id == c.chat_id)
                                       .order_by(ChatMessage.ts.desc()).limit(6))).all()[::-1]
         out_chats.append({**as_dict(c, skip=("reply_sign",)), "messages": [as_dict(m) for m in msgs]})
+    positive = (await session.execute(select(func.count()).where(
+        Review.seller_id == seller_id, Review.kind == "review", Review.rating >= 4,
+        Review.status.in_(("new", "draft")), Review.needs_human.is_(False)))).scalar()
     return {"settings": {k: getattr(seller, k) for k in COMM_FIELDS}, "modes": comms.MODES, "dry_run": settings.dry_run,
+            "positive_ready": positive,
             "counts": counts, "chat_counts": chat_counts, "reviews": [as_dict(r) for r in reviews], "chats": out_chats}
 
 
@@ -1527,6 +1561,36 @@ async def comms_sync(seller_id: int, session: AsyncSession = Depends(get_session
         raise HTTPException(409, "Обработка отзывов и чатов уже идёт — подождите пару минут")
     async with comms_runner.LOCK:
         return await comms_runner.run(session, seller)
+
+
+class BulkIn(BaseModel):
+    min_rating: int = Field(default=4, ge=1, le=5)
+
+
+_bulk_tasks: dict[int, asyncio.Task] = {}
+
+
+@app.post("/api/sellers/{seller_id}/reviews/answer-positive", dependencies=[Depends(auth)])
+async def answer_positive(seller_id: int, body: BulkIn, session: AsyncSession = Depends(get_session)):
+    """Кнопка «Ответить на все 4–5★»: ставит в очередь отзывы с такой оценкой без пометки «нужен человек»
+    (новые и черновики); отправка идёт сразу в фоне и продолжается в цикле — по одному, в лимитах WB."""
+    seller = await seller_or_404(seller_id, session)
+    rows = (await session.scalars(select(Review).where(
+        Review.seller_id == seller_id, Review.kind == "review", Review.rating >= body.min_rating,
+        Review.status.in_(("new", "draft")), Review.needs_human.is_(False)))).all()
+    for r in rows:
+        r.status, r.note = "queued", None
+    await session.commit()
+    if not settings.dry_run and rows and not (_bulk_tasks.get(seller_id) and not _bulk_tasks[seller_id].done()):
+        async def go():
+            async with comms_runner.LOCK, SessionMaker() as s:
+                sel = await s.get(Seller, seller_id)
+                try:
+                    await comms_runner.send_queue(s, sel, comms_runner.CommClient(decrypt(sel.token_enc)), limit=len(rows))
+                except Exception:
+                    log.exception("очередь ответов, seller %s", seller_id)
+        _bulk_tasks[seller_id] = asyncio.create_task(go())
+    return {"queued": len(rows), "dry_run": settings.dry_run}
 
 
 class DraftIn(BaseModel):

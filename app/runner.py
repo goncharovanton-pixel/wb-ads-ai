@@ -257,24 +257,39 @@ async def run_all():
     async with Session() as session:
         seller_ids = (await session.scalars(select(Seller.id))).all()
     for sid in seller_ids:
+        await run_seller(sid)
+
+
+async def run_seller(sid: int):
+    """Полный проход по одному кабинету (плановый цикл и первая загрузка нового кабинета)."""
+    if True:  # отступ сохранён от прежнего цикла в run_all
         async with LOCK, Session() as session:
             seller = await session.get(Seller, sid)
+            if seller is None:
+                return
             try:
-                await sync_seller(session, seller)
-                from . import cluster_runner  # импорт здесь: модуль сам импортирует runner
-                try:  # кластеры до ставок: по ним статистика делится на поиск и рекомендации
-                    await cluster_runner.sync_clusters(session, seller)
-                except Exception:
-                    log.exception("clusters, seller %s", sid)
-                    await session.rollback()
-                    await session.refresh(seller)  # rollback сбрасывает объект продавца
-                await decide_seller(session, seller)
-                try:  # сбой кластеров не должен отменять основную синхронизацию
-                    await cluster_runner.decide_clusters(session, seller)
-                except Exception:
-                    log.exception("cluster actions, seller %s", sid)
+                ads_error = None
+                try:  # реклама: сбой (например, лимит WB) не должен отменять продажи, воронку и финансы
+                    await sync_seller(session, seller)
+                    from . import cluster_runner  # импорт здесь: модуль сам импортирует runner
+                    try:  # кластеры до ставок: по ним статистика делится на поиск и рекомендации
+                        await cluster_runner.sync_clusters(session, seller)
+                    except Exception:
+                        log.exception("clusters, seller %s", sid)
+                        await session.rollback()
+                        await session.refresh(seller)  # rollback сбрасывает объект продавца
+                    await decide_seller(session, seller)
+                    try:  # сбой кластеров не должен отменять основную синхронизацию
+                        await cluster_runner.decide_clusters(session, seller)
+                    except Exception:
+                        log.exception("cluster actions, seller %s", sid)
+                        await session.rollback()
+                        await session.refresh(seller)
+                except Exception as e:
+                    log.exception("ads, seller %s", sid)
                     await session.rollback()
                     await session.refresh(seller)
+                    ads_error = f"Реклама: {e}"[:500]
                 try:
                     from . import sales_runner
                     await sales_runner.sync_sales(session, seller)
@@ -296,6 +311,9 @@ async def run_all():
                     log.exception("finance, seller %s", sid)
                     await session.rollback()
                     await session.refresh(seller)  # rollback сбрасывает объект продавца
+                if ads_error:  # остальное собрали — ошибку рекламы показываем в панели
+                    seller.last_error = ads_error
+                    await session.commit()
             except Exception as e:
                 log.exception("seller %s", sid)
                 await session.rollback()

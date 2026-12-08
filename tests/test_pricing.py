@@ -25,7 +25,13 @@ def test_below_min_uses_spp_to_get_seller_price():
 def test_floor_stops_price_war_and_no_cost_no_cut():
     comps = [{"site_price": 500}]
     r = recommend(1100, 20, comps, {"strategy": "below_min", "offset_pct": 1, "min_margin_pct": 10}, ECON, None, 10)
-    assert r["price"] == r["floor"] == 667 and "нижнюю границу" in r["reason"]  # 400 / (0,8 − 0,2)
+    assert r["price"] == r["floor"] == 909 and "нижнюю границу" in r["reason"]  # 400 / (0,8 × 0,8 − 0,2): СПП 20 %
     r2 = recommend(1100, 20, comps, {"strategy": "below_min"}, {**ECON, "cost": None}, None, 10)
     assert r2["price"] is None and "без себестоимости" in r2["reason"]
     assert recommend(1100, 20, comps, {"strategy": "monitor"}, ECON, None, 10)["price"] is None
+
+
+def test_tax_from_realization_not_lk_price():
+    econ = {**ECON, "real_ratio": 0.8}  # СПП 20 %: реализация 800 при цене в ЛК 1000
+    # к перечислению 800 × 0,8 = 640; налог 6 % от 800 = 48; маржа 640 − 100 − 300 − 48
+    assert round(unit_margin(1000, econ, USN6), 2) == 192

@@ -153,6 +153,35 @@ async def send_chat(session, client: CommClient, ch: Chat, who: str) -> None:
     ch.status, ch.note = "sent", f"отправил: {who}"
 
 
+async def send_queue(session, seller: Seller, client: CommClient, limit: int = SENDS_PER_CYCLE) -> int:
+    """Очередь, поставленная кнопкой «Ответить на все 4–5★»: черновик (если нет) и отправка по одному.
+    Что ИИ пометил «нужен человек» — возвращается в черновики. Лимит WB — останавливаемся, продолжим в цикле."""
+    if settings.dry_run:
+        return 0
+    sent = 0
+    for row in (await session.scalars(select(Review).where(Review.seller_id == seller.id, Review.status == "queued")
+                                      .order_by(Review.created.desc()).limit(limit))).all():
+        if not row.draft:
+            await draft_review(session, seller, row)
+            if row.status != "draft" or row.needs_human:
+                await session.commit()
+                continue
+        if row.needs_human:
+            row.status = "draft"
+            continue
+        try:
+            await send_review(session, client, row, "кнопка 4–5★")
+            sent += 1
+        except RateLimited:
+            row.status = "queued"
+            await session.commit()
+            raise
+        except (ValueError, RuntimeError, PermissionError) as e:
+            row.status, row.note = "error", str(e)[:500]
+        await session.commit()
+    return sent
+
+
 async def run(session, seller: Seller) -> dict:
     """Цикл: синхронизация, черновики, автоотправка (если разрешено). Лимит WB — выходим тихо, продолжим потом."""
     out = {"reviews": 0, "chats": 0, "drafts": 0, "sent": 0, "limited": None}
@@ -187,6 +216,7 @@ async def run(session, seller: Seller) -> dict:
         return out
     sent = 0
     try:
+        sent += await send_queue(session, seller, client)
         if seller.reviews_mode == "auto":
             for row in (await session.scalars(select(Review).where(Review.seller_id == seller.id, Review.status == "draft",
                                                                    Review.needs_human.is_(False)).limit(SENDS_PER_CYCLE))).all():

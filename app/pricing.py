@@ -22,11 +22,14 @@ STRATEGIES = {"monitor": "Только наблюдать", "below_min": "Деш
 
 
 def unit_margin(price: float, econ: dict, tax: Optional[dict]) -> Optional[float]:
-    """Маржа единицы до рекламы при цене продавца price. econ: pay_ratio (к перечислению / цена), wb_costs_unit, cost."""
+    """Маржа единицы до рекламы при цене продавца price (в ЛК, после нашей скидки).
+    econ: pay_ratio (к перечислению / цена реализации), wb_costs_unit, cost, real_ratio (реализация / цена в ЛК).
+    Реализация по финотчёту WB — цена продажи с учётом СПП: налог и выплата считаются от неё, не от цены в ЛК."""
     if econ.get("cost") is None or econ.get("pay_ratio") is None:
         return None
-    for_pay = price * econ["pay_ratio"]
-    t, v = taxes.turnover(tax, price, for_pay)
+    real = price * econ.get("real_ratio", 1.0)
+    for_pay = real * econ["pay_ratio"]
+    t, v = taxes.turnover(tax, real, for_pay)
     return for_pay - (econ.get("wb_costs_unit") or 0) - econ["cost"] - t - v
 
 
@@ -45,6 +48,7 @@ def recommend(our_price: Optional[float], spp: Optional[float], competitors: lis
               econ: dict, tax: Optional[dict], drr_pct: float) -> dict:
     """our_price — наша цена продавца (после нашей скидки); competitors — [{site_price}]; rule — стратегия."""
     k = 1 - (spp or 0) / 100
+    econ = {**econ, "real_ratio": econ.get("real_ratio", k)}  # реализация ≈ цена в ЛК × (1 − СПП)
     prices = [c["site_price"] for c in competitors if c.get("site_price")]
     out = {"strategy": rule.get("strategy") or "monitor", "our_price": our_price,
            "our_site_price": round(our_price * k) if our_price else None,

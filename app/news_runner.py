@@ -218,13 +218,17 @@ async def sync_volumes(session, seller: Seller, client: WBClient) -> int:
     for nm in known:
         vol, src = (measured[nm], "замер WB") if nm in measured else (volume_l(**{k: (cards.get(nm) or {}).get(k)
                                                                               for k in ("length", "width", "height")}), "карточка")
-        skus = (cards.get(nm) or {}).get("skus")
-        if vol is None and not skus:
+        card = cards.get(nm) or {}
+        skus = card.get("skus")
+        if vol is None and not skus and not card:
             continue
         p = products.get(nm)
         if p is None:
             p = Product(seller_id=seller.id, nm_id=nm)
             session.add(p)
+        p.vendor_code = (card.get("vendor_code") or p.vendor_code or None)
+        p.title = ((card.get("title") or "")[:300] or p.title)
+        p.photo = ((card.get("photo") or "")[:500] or p.photo)
         if vol is not None:
             p.volume_l, p.volume_source = vol, src
             n += 1

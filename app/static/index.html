@@ -23,6 +23,7 @@
   #side .brand { display:flex; align-items:center; gap:10px; color:#fff; font-weight:700; font-size:16px; padding:4px 10px 18px; }
   #side .brand i { width:28px; height:28px; border-radius:8px; background:linear-gradient(135deg,#257de0,#6a4ce2); display:inline-block; }
   #side .shop { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:#7d8592; padding:10px 10px 6px; }
+  #side select.shops { width:100%; margin:0 0 10px; background:#1c2330; color:#e8ebf0; border:1px solid #2a3342; border-radius:8px; padding:8px 10px; font:inherit; font-size:14px; }
   #side a { display:flex; align-items:center; gap:10px; color:var(--side-ink); padding:9px 10px; border-radius:9px; font-size:14px; }
   #side a:hover { background:rgba(255,255,255,.06); text-decoration:none; color:#fff; }
   #side a.on { background:rgba(37,125,224,.22); color:#fff; font-weight:600; }
@@ -212,10 +213,20 @@ const NAV = [["dashboard", "Сводка", ""], ["sales", "Продажи и о�
   ["wbnews", "Изменения WB", "/wb"], ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
 const TITLE = { dashboard: "Сводка", sales: "Продажи и остатки", economics: "Себестоимость и ДРР", finance: "Финансы",
   products: "Реклама и ставки", budgets: "Бюджеты кампаний", supply: "Поставки", pricing: "Цены и конкуренты", comms: "Отзывы и чаты", factors: "Что влияет на продажи", manager: "ИИ-менеджер", wbnews: "Изменения WB", feed: "Лента событий", settings: "Настройки" };
+let shopsList = null;  // кабинеты для переключателя в меню; сбрасывается при добавлении, удалении, переименовании
+async function loadShops(force) { if (force || !shopsList) shopsList = (await api("/sellers")).map((x) => ({ id: x.id, name: x.name })); return shopsList; }
+document.addEventListener("change", (e) => {
+  const el = e.target.closest("[data-change=switch-shop]"); if (!el) return;
+  const v = el.value;
+  location.hash = v === "all" ? "#/shops" : v === "add" ? "#/shops/add" : `#/shop/${v}`;
+});
 function sideNav(o, active) {
   const id = o.seller.id, side = $("#side");
   side.classList.remove("hidden");
-  side.innerHTML = `<div class="brand"><i></i>WB Ads AI</div><div class="shop">${esc(o.seller.name)}</div>`
+  const list = shopsList || [{ id, name: o.seller.name }];
+  side.innerHTML = `<div class="brand"><i></i>WB Ads AI</div><div class="shop">Кабинет WB</div>
+    <select class="shops" data-change="switch-shop" aria-label="Кабинет WB">${list.map((x) => `<option value="${x.id}" ${x.id === id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}
+      <option value="all">Все кабинеты…</option>${isOwner() ? '<option value="add">+ Добавить кабинет</option>' : ""}</select>`
     + NAV.filter((n) => !n[3] || isOwner()).map(([key, label, path]) => `<a class="${active === key ? "on" : ""}" href="#/shop/${id}${path}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICON[key]}</svg>${label}</a>`).join("")
     + `<div class="foot">${dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим: автопилот включён"}</div>`;
@@ -681,13 +692,13 @@ function competitorFinder(id, r) {
 
 /* ---------- отзывы, вопросы, чаты ---------- */
 let commTab = "reviews", commStatus = "draft";
-const STATUS_RU = { new: "новые", draft: "черновики", sent: "отправлены", skipped: "пропущены", error: "ошибки", done: "отвечены", all: "все" };
+const STATUS_RU = { queued: "в очереди", new: "новые", draft: "черновики", sent: "отправлены", skipped: "пропущены", error: "ошибки", done: "отвечены", all: "все" };
 const stars = (n) => n == null ? "" : `<span title="${n} из 5" style="color:var(--s4);letter-spacing:1px">${"★".repeat(n)}<span style="color:var(--grid)">${"★".repeat(5 - n)}</span></span>`;
 async function viewComms(id) {
   const [o, d] = await Promise.all([loadOverview(id), api(`/sellers/${id}/comms?status=${commStatus}`)]);
   const st = d.settings, cnt = commTab === "reviews" ? d.counts : d.chat_counts;
   const tabs = `<div class="seg">${[["reviews", "Отзывы и вопросы"], ["chats", "Чаты"]].map(([k, v]) => `<button class="${k === commTab ? "on" : ""}" data-action="comm-tab" data-id="${id}" data-t="${k}">${v}</button>`).join("")}</div>`;
-  const stSeg = `<div class="seg wrap">${["draft", "new", "error", "sent", "skipped", "all"].map((k) => `<button class="${k === commStatus ? "on" : ""}" data-action="comm-status" data-id="${id}" data-s="${k}">${STATUS_RU[k]}${cnt[k] ? ` (${num(cnt[k])})` : ""}</button>`).join("")}</div>`;
+  const stSeg = `<div class="seg wrap">${["draft", "new", ...(commTab === "reviews" ? ["queued"] : []), "error", "sent", "skipped", "all"].map((k) => `<button class="${k === commStatus ? "on" : ""}" data-action="comm-status" data-id="${id}" data-s="${k}">${STATUS_RU[k]}${cnt[k] ? ` (${num(cnt[k])})` : ""}</button>`).join("")}</div>`;
   const mode = commTab === "reviews" ? st.reviews_mode : st.chat_mode;
   const banner = `<p class="note ${d.dry_run ? "info" : ""}" style="margin:0 0 12px">Режим: <b>${esc(d.modes[mode])}</b>${commTab === "reviews" && mode === "auto" ? ` — автоматически уходят ответы на отзывы от ${st.reviews_auto_min}★ и вопросы; негатив и сложные случаи ждут вас` : ""}.
     ${d.dry_run ? " Сервис в режиме советов (DRY_RUN): ответы готовятся, но в WB не отправляются." : ""} ${isOwner() ? `<a href="#/shop/${id}/settings">Настроить</a>` : ""}</p>`;
@@ -713,13 +724,17 @@ async function viewComms(id) {
         <button class="small ghost" data-action="ch-skip" data-id="${id}" data-c="${c.id}">Не отвечать</button></div>` : ""}</div>`;
   const list = commTab === "reviews" ? (d.reviews.length ? d.reviews.map(reviewCard).join("") : '<p class="mute">Здесь пусто.</p>')
     : (d.chats.length ? d.chats.map(chatCard).join("") : '<p class="mute">Чатов за 14 дней с таким статусом нет.</p>');
+  const bulk = commTab === "reviews" ? `<div class="note" style="margin:0 0 12px;display:flex;gap:12px;align-items:center;justify-content:space-between;background:var(--okbg)">
+      <span>Отзывы на 4–5★ без пометки «нужен человек»: <b>${num(d.positive_ready)}</b>. ИИ ответит на них сам — по одному, в лимитах WB; негатив и сложные останутся вам.</span>
+      <button data-action="rv-bulk" data-id="${id}" ${d.positive_ready ? "" : "disabled"}>Ответить на все 4–5★</button></div>` : "";
   view.innerHTML = shopHead(o, "comms") + `<section><div class="between"><div class="row">${tabs}${stSeg}</div>
-      <button class="ghost" data-action="comm-sync" data-id="${id}">Проверить новые</button></div><div style="margin-top:12px">${banner}${list}</div></section>`;
+      <button class="ghost" data-action="comm-sync" data-id="${id}">Проверить новые</button></div>${bulk}<div style="margin-top:12px">${banner}${list}</div></section>`;
 }
 function commsSettings(id, s) {
   const sel = (key, val) => `<select id="${key}">${Object.entries({ off: "Выключено", draft: "Черновики на утверждение", auto: "Отвечать автоматически" })
     .map(([k, v]) => `<option value="${k}" ${k === val ? "selected" : ""}>${v}</option>`).join("")}</select>`;
   return `<section><h2>Управление кабинетом</h2>
+    <div class="row" style="margin-bottom:10px"><label style="min-width:280px">Название кабинета<input id="sName" value="${esc(s.name || "")}"></label></div>
     <p class="mute" style="margin-top:0;font-size:13px">${dryRun ? "<b>Сейчас сервис в режиме советов (DRY_RUN)</b>: что бы ни было включено здесь, в WB ничего не отправляется. Снятие этого замка — одна строка в настройках сервера (DRY_RUN=false) и перезапуск. " : ""}
       Каждую функцию можно отдать сервису отдельно и в любой момент забрать.</p>
     <label class="inline" style="margin:6px 0 4px"><span class="switch"><input type="checkbox" id="sAuto" ${s.autopilot ? "checked" : ""}><i></i></span>
@@ -866,32 +881,47 @@ function viewLogin() {
   $("#password").onkeydown = (e) => { if (e.key === "Enter") actions.login($("[data-action=login]")); };
 }
 
-async function viewShops() {
+async function viewShops(explicit = false, focusAdd = false) {
   $("#side").classList.add("hidden");
   const list = await api("/sellers");
-  if (list.length === 1 && !viewShops.seen) { viewShops.seen = true; location.hash = `#/shop/${list[0].id}`; return; }
-  view.innerHTML = `<div class="between"><h1>Магазины</h1></div>
+  shopsList = list.map((x) => ({ id: x.id, name: x.name }));
+  if (list.length === 1 && !explicit && !viewShops.seen) { viewShops.seen = true; location.hash = `#/shop/${list[0].id}`; return; }
+  const tot = (k) => list.reduce((a, x) => a + (x[k] || 0), 0);
+  view.innerHTML = `<div class="between"><h1>Кабинеты WB</h1>${list.length ? `<a href="#/shop/${list[0].id}"><button class="plain">← В кабинет</button></a>` : ""}</div>
+    ${list.length > 1 ? `<div class="tiles" style="margin-bottom:16px">${tile("Кабинетов", num(list.length))}${tile("Заказы 7 дн., ₽", num(tot("orders_sum_7")))}
+      ${tile("Заказы 7 дн., шт.", num(tot("orders_qty_7")))}${tile("Расход на рекламу сегодня, ₽", num(tot("spend_today")))}</div>` : ""}
     <div class="grid">${list.map((s) => `<div class="card">
       <div class="between"><h2 style="margin:0">${esc(s.name)}</h2><a href="#/shop/${s.id}"><button>Открыть</button></a></div>
-      <p class="mute" style="margin:8px 0 12px;font-size:13px">${s.last_error ? '<span class="down">Ошибка: ' + esc(s.last_error) + "</span>" : "Обновлено: " + when(s.last_sync)}</p>
-      <div class="tiles">${tile("Товаров", num(s.products))}${tile("Активных кампаний", `${num(s.active_campaigns)} <span class="mute" style="font-size:13px">/ ${num(s.campaigns)}</span>`)}
-        ${tile("Расход за период, ₽", num(s.spend))}${tile("Расход сегодня, ₽", num(s.spend_today))}</div></div>`).join("")
-      || '<p class="mute">Магазинов пока нет. Добавьте первый ниже.</p>'}</div>
-    <section class="${isOwner() ? "" : "hidden"}"><h2>Добавить магазин</h2><div class="row">
-      <label>Название<input id="sname" placeholder="Мой магазин"></label>
-      <label style="flex:1;min-width:220px">API-токен WB (категории «Продвижение», «Статистика», «Финансы»)<input id="stoken" type="password"></label>
-      <button data-action="add-shop">Добавить</button></div>
-      <p class="mute" style="margin:10px 0 0;font-size:13px">Для первой проверки возьмите токен только на чтение: с ним сервис не сможет ничего изменить.</p></section>`;
+      <p class="mute" style="margin:8px 0 12px;font-size:13px">${s.last_error ? '<span class="down">Ошибка: ' + esc(s.last_error) + "</span>" : s.last_sync ? "Обновлено: " + when(s.last_sync) : "Данные загружаются…"}</p>
+      <div class="tiles">${tile("Заказы 7 дн., ₽", num(s.orders_sum_7))}${tile("Товаров в рекламе", num(s.products))}
+        ${tile("Активных кампаний", `${num(s.active_campaigns)} <span class="mute" style="font-size:13px">/ ${num(s.campaigns)}</span>`)}${tile("Расход сегодня, ₽", num(s.spend_today))}</div>
+      ${isOwner() ? `<div class="row" style="margin-top:10px"><button class="small ghost" data-action="rename-shop" data-id="${s.id}" data-name="${esc(s.name)}">Переименовать</button>
+        <button class="small ghost" data-action="delete-shop" data-id="${s.id}" data-name="${esc(s.name)}">Удалить</button></div>` : ""}</div>`).join("")
+      || '<p class="mute">Кабинетов пока нет. Добавьте первый ниже.</p>'}</div>
+    <section id="addShop" class="${isOwner() ? "" : "hidden"}"><h2>Добавить кабинет WB</h2>
+      <p class="mute" style="margin-top:0;font-size:13px">У каждого кабинета — свой токен, свои товары, реклама, себестоимость, налоги и настройки. Токен выпускается в кабинете WB:
+        Настройки → Доступ к API. Обязательные категории: «Продвижение», «Статистика», «Аналитика», «Финансы»; желательно — «Контент», «Цены и скидки», «Вопросы и отзывы», «Чат с покупателями».
+        Сервис проверит токен, сохранит его зашифрованным и сразу начнёт загружать данные.</p>
+      <div class="row"><label>Название<input id="sname" placeholder="Например: Свечка Картоновна"></label>
+      <label style="flex:1;min-width:260px">API-токен WB<input id="stoken" type="password" autocomplete="off"></label>
+      <button data-action="add-shop">Проверить и добавить</button></div><div id="addScopes"></div></section>`;
+  if (focusAdd) { $("#addShop").scrollIntoView(); $("#sname").focus(); }
 }
 
+// товар наглядно: фото из карточки, артикул продавца, название, артикул WB мелко
+const thumb = (p, size = 44) => p.photo ? `<img src="${esc(p.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer" style="width:${size}px;height:${Math.round(size * 4 / 3)}px;object-fit:cover;border-radius:6px;background:var(--grid);flex:none">`
+  : `<span style="width:${size}px;height:${Math.round(size * 4 / 3)}px;border-radius:6px;background:var(--grid);flex:none;display:inline-block"></span>`;
+const prodCell = (id, p) => `<a href="#/shop/${id}/product/${p.nm_id}" style="display:flex;gap:10px;align-items:center;text-decoration:none;color:inherit">${thumb(p)}
+  <span style="min-width:0"><b>${esc(p.article || String(p.nm_id))}</b>${p.title ? `<div class="mute" title="${esc(p.title)}" style="font-size:12px;max-width:230px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.title)}</div>` : ""}
+  <div class="mute" style="font-size:11.5px">WB ${p.nm_id}</div></span></a>`;
 async function viewShop(id) {
   const o = await loadOverview(id, true);
-  const head = `<tr><th>Артикул WB</th><th>ИИ-управление</th><th>Кампании</th><th class="num">Показы</th><th class="num">Клики</th>
+  const head = `<tr><th>Товар</th><th>ИИ-управление</th><th>Кампании</th><th class="num">Показы</th><th class="num">Клики</th>
     <th class="num">CTR %</th><th class="num">Заказы</th><th class="num">Расход ₽</th><th class="num">ДРР %</th><th class="num">Сегодня ₽</th><th>Советы</th></tr>`;
   const rows = o.products.map((p) => {
     const kinds = [...new Set(p.campaigns.map((c) => campType(c) + (c.status === 9 ? "" : " (пауза)")))];
     const t = p.totals;
-    return `<tr><td><a href="#/shop/${id}/product/${p.nm_id}"><b>${p.nm_id}</b></a></td><td>${aiCell(o, p)}</td>
+    return `<tr><td style="min-width:300px;max-width:320px">${prodCell(id, p)}</td><td>${aiCell(o, p)}</td>
       <td>${kinds.map((k) => `<span class="chip ${k.includes("пауза") ? "gray" : ""}">${k}</span>`).join("")}</td>
       <td class="num">${num(t.views)}</td><td class="num">${num(t.clicks)}</td><td class="num">${num(t.ctr, 2)}</td>
       <td class="num">${num(t.orders)}</td><td class="num">${num(t.spend)}</td><td class="num">${num(t.drr, 1)}</td>
@@ -976,7 +1006,7 @@ async function viewProduct(id, nm) {
   });
 
   view.innerHTML = shopHead(o, "products") + `<section>
-      <div class="between"><h1>Артикул ${nm} <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
+      <div class="between"><h1 style="display:flex;gap:14px;align-items:center">${thumb(p, 56)}<span>${esc(p.article || "Артикул " + nm)}${p.title ? `<div class="mute" style="font-size:14px;font-weight:400">${esc(p.title)} · WB ${nm}</div>` : `<div class="mute" style="font-size:14px;font-weight:400">WB ${nm}</div>`}</span> <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
         <div>${aiCell(o, p)}</div></div>
       <p class="mute" style="font-size:13px">${isOwner() ? `Себестоимость: ${p.settings.cost_price == null ? "не указана" : num(p.settings.cost_price) + " ₽"} · маржа: ${p.settings.margin == null ? "не указана" : num(p.settings.margin) + " ₽"} · ` : ""}выкуп: ${num(p.settings.buyout_pct)} % · остаток: ${p.settings.stock_days == null ? "не указан" : num(p.settings.stock_days, 1) + " дн."}</p>
       ${totalsTiles(p.totals, p.settings.daily_budget)}${pace}${foreign}</section>
@@ -1374,7 +1404,7 @@ async function viewSettings(id) {
     <section><h2>Налоги</h2>
       <p class="mute" style="margin-top:0;font-size:13px">Налоги с оборота (УСН и АУСН «Доходы», НДС) уменьшают маржу товара и ДРР безубыточности. Налог с прибыли (УСН и АУСН «Доходы минус расходы», ОСНО) считается на итог периода:
         реклама — расход, поэтому безубыточный ДРР он не меняет. Ставки хранятся с историей: новая действует с указанной даты, прошлые месяцы считаются по старой.
-        Вычеты входящего НДС и уменьшение УСН на страховые взносы не учитываются — это оценка сверху. Сколько уходит на налоги и сравнение режимов — в разделе <a href="#/shop/${id}/finance">«Финансы»</a>.</p>
+        Налог считается от цены реализации по финотчёту WB — сколько фактически заплатил покупатель с учётом СПП, а не от цены в личном кабинете (она выше на размер СПП). Вычеты входящего НДС и уменьшение УСН на страховые взносы не учитываются — это оценка сверху. Сколько уходит на налоги и сравнение режимов — в разделе <a href="#/shop/${id}/finance">«Финансы»</a>.</p>
       <p>Сейчас: <b>${tx.current ? esc(TAX_LABEL(tx.current, tx)) : "не указаны — прибыль считается без налогов"}</b></p>
       <div class="row" id="taxForm"><label>Режим<select id="tMode">${Object.entries(tx.modes).map(([k, v]) => `<option value="${k}" ${k === cur.mode ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
         <label>Ставка налога, %<input type="number" step="0.5" min="0" max="50" id="tRate" value="${cur.rate}"></label>
@@ -1627,9 +1657,24 @@ const actions = {
   }); },
   async "del-user"(btn) { await busy(btn, async () => { await api(`/users/${btn.dataset.id}`, "DELETE"); await drawUsers(); }); },
   async "add-shop"(btn) { await busy(btn, async () => {
-    const s = await api("/sellers", "POST", { name: $("#sname").value.trim(), token: $("#stoken").value.trim() });
-    location.hash = `#/shop/${s.id}/sales`; toast("Магазин добавлен. Нажмите «Обновить данные».");
+    const name = $("#sname").value.trim(), tok = $("#stoken").value.trim();
+    if (!name) return toast("Укажите название кабинета");
+    if (tok.length < 20) return toast("Вставьте токен целиком");
+    const s = await api("/sellers", "POST", { name, token: tok });
+    $("#stoken").value = ""; await loadShops(true); cache = {};
+    location.hash = `#/shop/${s.id}`; toast(`Кабинет «${s.name}» добавлен. Данные загружаются в фоне — первые цифры появятся через несколько минут.`);
   }); },
+  async "rename-shop"(btn) {
+    const name = (prompt("Новое название кабинета", btn.dataset.name) || "").trim();
+    if (!name || name === btn.dataset.name) return;
+    await api(`/sellers/${btn.dataset.id}`, "PATCH", { name }); await loadShops(true); cache = {}; await render(); toast("Переименовано");
+  },
+  async "delete-shop"(btn) {
+    const typed = prompt(`Удалить кабинет «${btn.dataset.name}» и все его данные в сервисе (в WB ничего не удаляется)? Чтобы подтвердить, введите название кабинета.`);
+    if (typed === null) return;
+    if (typed.trim() !== btn.dataset.name) return toast("Название не совпало — кабинет не удалён");
+    await api(`/sellers/${btn.dataset.id}`, "DELETE"); await loadShops(true); cache = {}; viewShops.seen = true; location.hash = "#/shops"; await render(); toast("Кабинет удалён");
+  },
   async refresh(btn) { await busy(btn, async () => {
     toast("Собираю данные из WB — это может занять до пары минут…");
     const r = await api(`/sellers/${btn.dataset.id}/refresh`, "POST");
@@ -1659,6 +1704,13 @@ const actions = {
     toast("Ответ отправлен в WB"); await viewComms(Number(btn.dataset.id));
   }); },
   async "rv-redraft"(btn) { await busy(btn, async () => { await api(`/reviews/${btn.dataset.r}/redraft`, "POST"); await viewComms(Number(btn.dataset.id)); }); },
+  async "rv-bulk"(btn) { await busy(btn, async () => {
+    if (!confirm("Отправить ответы ИИ на все отзывы 4–5★ без пометки «нужен человек»? Черновики, которых ещё нет, ИИ напишет сам.")) return;
+    const r = await api(`/sellers/${btn.dataset.id}/reviews/answer-positive`, "POST", { min_rating: 4 });
+    toast(r.dry_run ? `В очереди: ${r.queued}. Сервис в режиме советов (DRY_RUN) — отправка начнётся, когда замок снимут.`
+      : `В очереди: ${r.queued}. Ответы уходят по одному в лимитах WB — статус видно во вкладке «в очереди».`);
+    commStatus = "queued"; await viewComms(Number(btn.dataset.id));
+  }); },
   async "rv-skip"(btn) { await busy(btn, async () => { await api(`/reviews/${btn.dataset.r}/skip`, "POST"); await viewComms(Number(btn.dataset.id)); }); },
   async "ch-send"(btn) { await busy(btn, async () => {
     const t = view.querySelector(`[data-chat="${btn.dataset.c}"]`).value.trim();
@@ -1670,9 +1722,9 @@ const actions = {
   async "save-comm"(btn) { await busy(btn, async () => {
     const on = $("#sAuto").checked;
     if (on && !confirm("Отдать сервису управление рекламой? Ставки будут меняться автоматически у товаров с включённым ИИ-управлением.")) return;
-    await api(`/sellers/${btn.dataset.id}`, "PATCH", { autopilot: on, reviews_mode: $("#sRev").value, reviews_auto_min: Number($("#sMin").value),
+    await api(`/sellers/${btn.dataset.id}`, "PATCH", { name: $("#sName").value.trim() || undefined, autopilot: on, reviews_mode: $("#sRev").value, reviews_auto_min: Number($("#sMin").value),
       reviews_days: Number($("#sDays").value), reply_style: $("#sStyle").value, chat_mode: $("#sChat").value });
-    cache = {}; toast("Сохранено");
+    cache = {}; await loadShops(true); toast("Сохранено"); await render();
   }); },
   async "comp-queries"(btn) { await busy(btn, async () => {
     const id = Number(btn.dataset.id), nm = Number(btn.dataset.nm);
@@ -1819,8 +1871,10 @@ async function render() {
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   try {
     if (parts[0] === "capture") return await viewCapture();
+    if (parts[0] === "shops") return await viewShops(true, parts[1] === "add");
     if (parts[0] === "shop" && parts[1]) {
       const id = Number(parts[1]);
+      await loadShops();
       if (parts[2] === "product") return await viewProduct(id, Number(parts[3]));
       if (parts[2] === "feed") return await viewFeed(id);
       if (parts[2] === "sales") return await viewSales(id);

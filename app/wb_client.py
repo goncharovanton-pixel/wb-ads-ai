@@ -15,6 +15,8 @@ import httpx
 from .config import settings
 
 BASE = "https://advert-api.wildberries.ru"
+MAX_429_WAIT = 60  # с: дольше ждать в запросе не будем
+_penalty: dict[tuple, float] = {}  # (хвост токена, группа) -> до какого времени WB запретил запросы
 
 # имя -> (HTTP-метод, путь, минимальная пауза между запросами в секундах)
 ENDPOINTS = {
@@ -130,13 +132,25 @@ class WBClient:
         method, path, interval = ENDPOINTS[name]
         if path_args:
             path = path.format(**path_args)
+        group = LIMIT_GROUP.get(name, name)
+        key = (self._headers.get("Authorization", "")[-16:], group)
+        left = _penalty.get(key, 0) - time.time()
+        if left > 0:  # WB уже сказал ждать — не стучимся и не держим цикл
+            raise WBError(f"{method} {path}: WB ограничил запросы ещё на {int(left)} с")
         async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30, proxy=_proxy()) as http:
             for attempt in range(4):
-                await self._limiter.wait(LIMIT_GROUP.get(name, name), interval)
+                await self._limiter.wait(group, interval)
                 resp = await http.request(method, path, params=params, json=json)
                 if resp.status_code == 429 and attempt < 3:
                     retry = resp.headers.get("X-Ratelimit-Retry")
-                    await asyncio.sleep(float(retry) if retry else interval * 2 ** (attempt + 1))
+                    try:
+                        wait = float(retry) if retry else interval * 2 ** (attempt + 1)
+                    except ValueError:
+                        wait = interval * 2 ** (attempt + 1)
+                    if wait > MAX_429_WAIT:  # долгий запрет: запоминаем и выходим, а не спим под замком цикла
+                        _penalty[key] = time.time() + wait
+                        raise WBError(f"{method} {path}: WB ограничил запросы на {int(wait)} с")
+                    await asyncio.sleep(wait)
                     continue
                 if resp.status_code >= 400:
                     raise WBError(f"{method} {path} -> {resp.status_code}: {resp.text[:300]}")
@@ -248,8 +262,10 @@ class WBClient:
             cards = data.get("cards") or []
             for c in cards:
                 d = c.get("dimensions") or {}
+                ph = (c.get("photos") or [{}])[0]
                 out[int(c["nmID"])] = {"length": d.get("length"), "width": d.get("width"), "height": d.get("height"),
-                                       "subject": c.get("subjectName"),
+                                       "subject": c.get("subjectName"), "vendor_code": c.get("vendorCode"),
+                                       "title": c.get("title"), "photo": ph.get("tm") or ph.get("c246x328") or ph.get("big"),
                                        "skus": [{"sku": str(sku), "size": z.get("techSize") or z.get("wbSize") or ""}
                                                 for z in c.get("sizes") or [] for sku in z.get("skus") or []]}
             cur = data.get("cursor") or {}

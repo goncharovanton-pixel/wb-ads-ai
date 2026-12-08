@@ -168,6 +168,10 @@ class Product(Base):
     volume_l: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     volume_source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     barcodes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON [{sku, size}] из карточки — для поставок
+    # из карточки (API «Контент»): артикул продавца, название, маленькое фото (ссылка на CDN WB, грузит браузер)
+    vendor_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    title: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    photo: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
 
 class Competitor(Base):
