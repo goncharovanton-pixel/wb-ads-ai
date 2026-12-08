@@ -50,6 +50,8 @@ ENDPOINTS = {
     # замеры габаритов (отчёты «Аналитики»): замеры склада и штрафы за занижение габаритов, 1/мин каждый
     "measure_wh":  ("GET", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/warehouse-measurements", 61.0),
     "measure_pen": ("GET", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/measurement-penalties", 61.0),
+    # карточки товаров (API «Контент»): габариты упаковки, 100 запросов в минуту
+    "cards":       ("POST", "https://content-api.wildberries.ru/content/v2/get/cards/list", 0.7),
     # поисковые кластеры
     "nq_stats":     ("POST", "/adv/v0/normquery/stats",     6.5),
     "nq_get_minus": ("POST", "/adv/v0/normquery/get-minus", 0.5),
@@ -221,6 +223,22 @@ class WBClient:
     async def measurement_penalties(self, date_from: str, date_to: str) -> list[dict]:
         """Удержания за занижение габаритов: замер склада против габаритов карточки, сумма штрафа."""
         return await self._report("measure_pen", date_from, date_to)
+
+    async def cards_dimensions(self, max_pages: int = 50) -> dict[int, dict]:
+        """Габариты упаковки из карточек (API «Контент»): {nmID: {length, width, height, subject}}, см."""
+        out, cursor = {}, {"limit": 100}
+        for _ in range(max_pages):
+            data = await self._call("cards", json={"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}}) or {}
+            cards = data.get("cards") or []
+            for c in cards:
+                d = c.get("dimensions") or {}
+                out[int(c["nmID"])] = {"length": d.get("length"), "width": d.get("width"), "height": d.get("height"),
+                                       "subject": c.get("subjectName")}
+            cur = data.get("cursor") or {}
+            if len(cards) < 100 or not cur.get("nmID"):
+                break
+            cursor = {"limit": 100, "updatedAt": cur.get("updatedAt"), "nmID": cur.get("nmID")}
+        return out
 
     # ---- продажи и остатки (нужна категория «Статистика» в том же токене) ----
 

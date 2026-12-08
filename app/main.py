@@ -3,7 +3,7 @@ import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, budget, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, llm, manager, market, memory, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, budget, fulfillment, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, llm, manager, market, memory, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
@@ -68,7 +68,9 @@ def _ensure_columns(conn):
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
                      "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
                      "recommended_drr": "FLOAT", "price_strategy": "VARCHAR(20) DEFAULT 'monitor'",
-                     "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT", "pack_qty": "FLOAT"},
+                     "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT", "pack_qty": "FLOAT",
+                     "volume_l": "FLOAT", "volume_source": "VARCHAR(20)"},
+        "rules": {"fbs_cost_unit": "FLOAT DEFAULT 0", "supply_cost_liter": "FLOAT DEFAULT 0", "wb_cover_days": "INTEGER DEFAULT 30"},
         "competitors": {"pack_qty": "FLOAT", "source": "VARCHAR(20) DEFAULT 'manual'"},
         "sale_days": {"buyer_sum": "FLOAT DEFAULT 0", "fbs_qty": "INTEGER DEFAULT 0", "subject": "VARCHAR(200)"},
         "stocks": {"wb_quantity": "INTEGER", "mp_quantity": "INTEGER", "balance_sum": "FLOAT", "title": "VARCHAR(300)"},
@@ -98,7 +100,8 @@ async def lifespan(app: FastAPI):
              asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок")),
              asyncio.create_task(_loop(24 * 60, _backup, "резервная копия")),
              # новости, уведомления, тарифы, комиссии, замеры WB: раз в час, первый раз через 2 минуты после запуска
-             asyncio.create_task(_loop(60, news_runner.run_all, "изменения WB", first=2))]
+             asyncio.create_task(_loop(60, news_runner.run_all, "изменения WB", first=2)),
+             asyncio.create_task(_loop(60, _daily_briefs, "советы на сводке", first=20))]
     await _backup()  # копия при каждом запуске: перед обновлением версии она особенно нужна
     yield
     for t in tasks:
@@ -1020,6 +1023,148 @@ async def _supply_plan(session, seller_id: int, cover_days: int) -> dict:
     return out
 
 
+# ---------- свой склад или склад WB (fulfillment.py) и ежедневные советы менеджера ----------
+
+async def _fulfillment(session, seller_id: int, with_finance: bool = True) -> dict:
+    """Сравнение FBS и FBO по каждому товару: данные собирает здесь, считает fulfillment.compare."""
+    plan = await _supply_plan(session, seller_id, 30)
+    rule = await runner.get_rule(session, seller_id)
+    params = {"fbs_cost_unit": rule.fbs_cost_unit or 0, "supply_cost_liter": rule.supply_cost_liter or 0,
+              "wb_cover_days": rule.wb_cover_days or 30}
+    since = (runner.msk_now().date() - timedelta(days=29)).isoformat()
+    agg: dict[int, dict] = {}
+    for r in (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id, SaleDay.day >= since))).all():
+        a = agg.setdefault(r.nm_id, {"qty": 0, "sum": 0.0, "fbs": 0, "subject": None})
+        a["qty"] += r.orders_qty or 0
+        a["sum"] += r.orders_sum or 0
+        a["fbs"] += r.fbs_qty or 0
+        a["subject"] = a["subject"] or r.subject
+    comm = {c.subject: {"fbs": c.fbs, "fbw": c.fbw} for c in (await session.scalars(
+        select(CommissionRate).where(CommissionRate.seller_id == seller_id))).all()}
+    today = runner.msk_now().date().isoformat()
+    tday = await session.scalar(select(func.max(TariffWarehouse.day)).where(
+        TariffWarehouse.seller_id == seller_id, TariffWarehouse.day <= today))
+    tariffs = await news_runner._snapshot(session, seller_id, tday) if tday else []
+    vols = {p.nm_id: (p.volume_l, p.volume_source) for p in (await session.scalars(
+        select(Product).where(Product.seller_id == seller_id))).all()}
+    fact = {}
+    if with_finance:  # фактическая логистика на штуку по финотчёту — для сверки с тарифной оценкой
+        for p in (await finance_runner.get_report(session, seller_id, 30))["products"]:
+            if (p.get("net_qty") or 0) >= 3:
+                fact[p["nm_id"]] = round(((p.get("logistics") or 0) + (p.get("rebill") or 0)) / p["net_qty"], 1)
+    rows = []
+    by_nm = {r["nm_id"]: r for r in plan["products"]}
+    info = _product_info((await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all(), [])
+    for nm in set(by_nm) | set(agg):
+        a = agg.get(nm) or {}
+        r = by_nm.get(nm) or {"nm_id": nm, "article": (info.get(nm) or {}).get("article"), "stock": None,
+                              "stock_wb": None, "stock_mp": None, "ship_to_wb": None, "best_okrugs": []}
+        if not a.get("qty") and not r.get("stock"):
+            continue
+        rows.append(fulfillment.compare({
+            "nm_id": nm, "article": r["article"], "subject": a.get("subject"),
+            # скорость — по всем заказам за 30 дней (в плане поставок — только заказы с известным регионом)
+            "price": round(a["sum"] / a["qty"], 2) if a.get("qty") else None,
+            "per_day": round(a.get("qty", 0) / 30, 2),
+            "fbs_share": round(a["fbs"] / a["qty"] * 100) if a.get("qty") else None,
+            "volume": (vols.get(r["nm_id"]) or (None, None))[0], "volume_source": (vols.get(r["nm_id"]) or (None, None))[1],
+            "stock_wb": r["stock_wb"], "stock_mp": r["stock_mp"], "ship_to_wb": r["ship_to_wb"],
+            "best_okrugs": [o["okrug"] for o in r["best_okrugs"]], "logistics_fact": fact.get(nm)},
+            comm.get(a.get("subject")), tariffs, params))
+    order = {"на склад WB": 0, "без разницы": 1, "свой склад": 2, "нет данных": 3}
+    rows.sort(key=lambda x: (order[x["verdict"]], -(x["saving_month"] or 0), -(x["per_day"] or 0)))
+    return {"rows": rows, "summary": fulfillment.summary(rows), "params": params, "tariff_day": tday,
+            "fbs_share": plan.get("fbs_share"), "has_commissions": bool(comm), "has_tariffs": bool(tariffs)}
+
+
+@app.get("/api/sellers/{seller_id}/fulfillment", dependencies=[Depends(owner)])
+async def fulfillment_view(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    return await _fulfillment(session, seller_id)
+
+
+class FulfillmentParams(BaseModel):
+    fbs_cost_unit: float = Field(0, ge=0, le=10000)
+    supply_cost_liter: float = Field(0, ge=0, le=1000)
+    wb_cover_days: int = Field(30, ge=7, le=120)
+
+
+@app.put("/api/sellers/{seller_id}/fulfillment-params", dependencies=[Depends(owner)])
+async def fulfillment_params(seller_id: int, body: FulfillmentParams, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    rule = await runner.get_rule(session, seller_id)
+    for k, v in body.model_dump().items():
+        setattr(rule, k, v)
+    await session.commit()
+    return body.model_dump()
+
+
+def _fulfillment_compact(f: dict, limit: int = 30) -> dict:
+    keep = ("nm_id", "article", "subject", "price", "per_day", "fbs_share", "volume", "volume_source", "stock_wb",
+            "stock_mp", "ship_to_wb", "best_okrugs", "fbs_unit", "fbo_unit", "saving_unit", "saving_month", "verdict",
+            "why", "parts", "logistics_fact")
+    return {"summary": f["summary"], "params": f["params"], "shop_fbs_share_pct": f["fbs_share"],
+            "tariff_day": f["tariff_day"], "products": [{k: r.get(k) for k in keep} for r in f["rows"][:limit]]}
+
+
+async def _brief_data(session, seller_id: int) -> dict:
+    fin = await finance_runner.get_report(session, seller_id, 30)
+    plan = await _supply_plan(session, seller_id, 30)
+    since = (runner.msk_now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    events = [as_dict(e) for e in (await session.scalars(select(WbEvent).where(
+        WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()]
+    t = fin["totals"]
+    return {"costs_30d": {**dashboard.revenue_structure(t, fin["shop_costs"]), "ads": t.get("ads"),
+                          "missing_cost_products": len(fin["missing_cost"]), "tax_label": t.get("tax_label")},
+            "fulfillment": _fulfillment_compact(await _fulfillment(session, seller_id)),
+            "supply": {"totals": plan["totals"], "fbs_share": plan.get("fbs_share"),
+                       "soon_out": [{k: r[k] for k in ("nm_id", "article", "per_day", "stock_wb", "stock_mp", "days_left",
+                                                       "ship_to_wb", "lack")}
+                                    for r in plan["products"] if r["days_left"] is not None and r["days_left"] < 14][:20]},
+            "wb_changes": wb_news.memory(events, limit=25)}
+
+
+async def _make_brief(seller_id: int, user: Optional[str]) -> str:
+    async with SessionMaker() as s:
+        text = await advisor.brief(await _brief_data(s, seller_id), memory=await _memory_ctx(s, seller_id))
+    await _remember(seller_id, "brief", user, "Советы на сводке: склады WB или свой, расходы, риски", text)
+    return text
+
+
+@app.get("/api/sellers/{seller_id}/brief", dependencies=[Depends(owner)])
+async def brief_get(seller_id: int, session: AsyncSession = Depends(get_session)):
+    row = await session.scalar(select(AiLog).where(AiLog.seller_id == seller_id, AiLog.kind == "brief")
+                               .order_by(AiLog.id.desc()).limit(1))
+    return {"text": row.answer if row else None, "created_at": row.created_at if row else None,
+            "model": row.model if row else None, "ai": bool(settings.llm_api_key)}
+
+
+@app.post("/api/sellers/{seller_id}/brief", dependencies=[Depends(owner)])
+async def brief_make(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    try:
+        return {"text": await _make_brief(seller_id, user.login)}
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+async def _daily_briefs():
+    """Раз в день, после 8:00 МСК, свежие советы на сводку — если ИИ подключён и сегодня их ещё не было."""
+    now = runner.msk_now()
+    if not settings.llm_api_key or now.hour < 8:
+        return
+    start = datetime(now.year, now.month, now.day, tzinfo=runner.MSK).astimezone(timezone.utc)
+    async with SessionMaker() as s:
+        seller_ids = (await s.scalars(select(Seller.id))).all()
+        done = set((await s.scalars(select(AiLog.seller_id).where(AiLog.kind == "brief", AiLog.created_at >= start))).all())
+    for sid in seller_ids:
+        if sid not in done:
+            try:
+                await _make_brief(sid, None)
+            except Exception:
+                log.exception("советы на сводке, seller %s", sid)
+
+
 @app.get("/api/sellers/{seller_id}/supply", dependencies=[Depends(auth)])
 async def supply_view(seller_id: int, cover: int = 30, session: AsyncSession = Depends(get_session)):
     """План поставок: сколько нужно на cover дней, сколько отгрузить на WB и в какие округа."""
@@ -1648,6 +1793,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
         keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct",
                 "logistics", "rebill", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
                 "margin_pct", "abc_revenue", "abc_profit")
+        digest["fulfillment"] = _fulfillment_compact(await _fulfillment(session, seller_id), limit=40)
         digest["finance_30d"] = {"period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
                                  "missing_cost": fin["missing_cost"],
                                  "products": [{k: p[k] for k in keep} for p in fin["products"][:150]]}

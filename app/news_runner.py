@@ -12,13 +12,13 @@ from . import advisor, wb_news
 from .config import settings
 from .crypto import decrypt
 from .db import Session
-from .models import (CommissionRate, Item, Measurement, SaleDay, Seller, TariffWarehouse, WbEvent)
+from .models import (CommissionRate, Item, Measurement, Product, SaleDay, Seller, TariffWarehouse, WbEvent)
 from .runner import MSK, msk_now
 from .wb_client import WBClient
 
 log = logging.getLogger("wbads.news")
 
-INTERVAL_H = {"news": 1, "notices": 1, "tariffs": 24, "commissions": 24, "measurements": 6}
+INTERVAL_H = {"news": 1, "notices": 1, "tariffs": 24, "commissions": 24, "measurements": 6, "volumes": 24}
 FIRST_NEWS_DAYS = 30        # при первом запуске — новости за 30 дней
 MEASURE_DAYS = 90           # замеры и штрафы за габариты — за 90 дней
 ANALYZE_BATCH, ANALYZE_MAX = 8, 40  # разбор ИИ: по 8 сообщений, не больше 40 за проход
@@ -189,6 +189,44 @@ async def sync_measurements(session, seller: Seller, client: WBClient) -> int:
     return await _add_events(session, seller.id, events)
 
 
+def volume_l(length, width, height) -> float | None:
+    try:
+        v = float(length) * float(width) * float(height) / 1000
+    except (TypeError, ValueError):
+        return None
+    return round(v, 3) if v > 0 else None
+
+
+async def sync_volumes(session, seller: Seller, client: WBClient) -> int:
+    """Объём упаковки каждого товара: последний замер склада WB, иначе габариты из карточки."""
+    measured: dict[int, float] = {}
+    for m in (await session.scalars(select(Measurement).where(
+            Measurement.seller_id == seller.id, Measurement.volume.is_not(None)).order_by(Measurement.dt))).all():
+        if m.kind == "warehouse" or m.is_valid is not False:
+            measured[m.nm_id] = m.volume
+    try:
+        cards = await client.cards_dimensions()
+    except Exception as e:  # нет категории «Контент» — обойдёмся замерами
+        log.warning("карточки, seller %s: %s", seller.id, e)
+        cards = {}
+    products = {p.nm_id: p for p in (await session.scalars(select(Product).where(Product.seller_id == seller.id))).all()}
+    known = set(products) | set(cards) | set(measured) | {nm for nm, in (await session.execute(
+        select(SaleDay.nm_id).where(SaleDay.seller_id == seller.id).distinct())).all()}
+    n = 0
+    for nm in known:
+        vol, src = (measured[nm], "замер WB") if nm in measured else (volume_l(**{k: (cards.get(nm) or {}).get(k)
+                                                                              for k in ("length", "width", "height")}), "карточка")
+        if vol is None:
+            continue
+        p = products.get(nm)
+        if p is None:
+            p = Product(seller_id=seller.id, nm_id=nm)
+            session.add(p)
+        p.volume_l, p.volume_source = vol, src
+        n += 1
+    return n
+
+
 async def shop_profile(session, seller_id: int) -> dict:
     """Что ИИ нужно знать о магазине, чтобы решить, касается ли его новость."""
     since = (date.today() - timedelta(days=30)).isoformat()
@@ -229,9 +267,9 @@ async def analyze(session, seller_id: int, limit: int = ANALYZE_MAX) -> int:
 
 
 SOURCES = (("news", sync_news), ("notices", sync_notices), ("tariffs", sync_tariffs),
-           ("commissions", sync_commissions), ("measurements", sync_measurements))
+           ("commissions", sync_commissions), ("measurements", sync_measurements), ("volumes", sync_volumes))
 SOURCE_NAMES = {"news": "новости", "notices": "уведомления", "tariffs": "тарифы", "commissions": "комиссии",
-                "measurements": "замеры", "analyze": "разбор ИИ"}
+                "measurements": "замеры", "volumes": "габариты товаров", "analyze": "разбор ИИ"}
 
 
 async def sync_seller(session, seller: Seller, force: bool = False) -> dict:

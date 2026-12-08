@@ -449,7 +449,7 @@ function renderDashboard(id) {
     { unit: m[1], digits: m[2] });
   const metricSeg = `<div class="seg wrap">${Object.entries(METRIC).filter(([k]) => k !== "profit" || (owner && !noProfit))
     .map(([k, v]) => `<button class="${k === dashMetric ? "on" : ""}" data-action="dash-metric" data-id="${id}" data-m="${k}">${v[0].split(",")[0]}</button>`).join("")}</div>`;
-  view.innerHTML = shopHead(o, "dashboard", seg) + sales + ads + money_ + stock
+  view.innerHTML = shopHead(o, "dashboard", seg) + sales + ads + money_ + stock + (owner ? '<div id="advice"></div>' : "")
     + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
         ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
     ${sppCard(d, labels)}
@@ -461,6 +461,7 @@ function renderDashboard(id) {
       ${d.products.length > PROD_LIMIT ? `<p style="margin:10px 0 0"><button class="plain small" data-action="dash-all" data-id="${id}">${dashAll ? "Свернуть" : `Показать все ${d.products.length}`}</button></p>` : ""}</section>
     ${owner ? `<div class="grid2">${attentionCard(id, d)}${supplyTeaser(id, d)}</div>` : supplyTeaser(id, d)}`;
   bindCharts();
+  if (owner) loadAdvice(id);
 }
 function sppCard(d, labels) {
   const rows = (d.spp_subjects || []).slice(0, 8);
@@ -943,6 +944,47 @@ async function viewBudgets(id) {
       ${logRows.join("") || '<tr><td class="mute" colspan="7">Пополнений ещё не было.</td></tr>'}</table></div></section>`;
 }
 
+/* ---------- советы менеджера на сводке ---------- */
+const VERDICT = { "на склад WB": "", "без разницы": "gray", "свой склад": "warn", "нет данных": "gray" };
+let advAll = false;
+async function loadAdvice(id) {
+  const box = $("#advice"); if (!box) return;
+  const [b, f] = await Promise.all([api(`/sellers/${id}/brief`), api(`/sellers/${id}/fulfillment`)]).catch((e) => [null, null]);
+  if (!b || !$("#advice")) return;
+  const sm = f.summary, pr = f.params;
+  const rows = f.rows.filter((r) => advAll || r.verdict !== "нет данных").slice(0, advAll ? undefined : 15).map((r) => `<tr>
+    <td><a href="#/shop/${id}/product/${r.nm_id}">${esc(r.article || r.nm_id)}</a><div class="mute" style="font-size:11.5px">${esc(r.subject || "")}</div></td>
+    <td class="num">${num(r.per_day, 1)}</td><td class="num">${r.fbs_share == null ? "—" : num(r.fbs_share) + "%"}</td>
+    <td class="num">${r.volume == null ? "—" : num(r.volume, 2)}<div class="mute" style="font-size:11px">${esc(r.volume_source || "")}</div></td>
+    <td class="num" title="${r.parts ? `комиссия ${num(r.parts.commission_fbs)} + логистика ${num(r.parts.logistics_fbs)} + сборка ${num(r.parts.own_fbs)}` : ""}">${num(r.fbs_unit)}${r.logistics_fact != null ? `<div class="mute" style="font-size:11px">факт логист. ${num(r.logistics_fact)}</div>` : ""}</td>
+    <td class="num" title="${r.parts ? `комиссия ${num(r.parts.commission_fbo)} + логистика ${num(r.parts.logistics_fbo)} + хранение ${num(r.parts.storage)} + доставка до WB ${num(r.parts.to_wb)}; дешевле всего — ${r.parts.best_warehouse}` : ""}">${num(r.fbo_unit)}</td>
+    <td class="num ${r.saving_unit > 0 ? "up" : r.saving_unit < 0 ? "down" : ""}">${r.saving_unit == null ? "—" : (r.saving_unit > 0 ? "+" : "") + num(r.saving_unit)}</td>
+    <td class="num">${r.saving_month ? num(Math.max(0, r.saving_month)) : "—"}</td>
+    <td><span class="chip ${VERDICT[r.verdict]}">${esc(r.verdict)}</span>${r.verdict === "на склад WB" && r.ship_to_wb ? `<div style="font-size:12px">везти ${num(r.ship_to_wb)} шт.${r.best_okrugs.length ? " · " + esc(r.best_okrugs.join(", ")) : ""}</div>` : ""}</td>
+    <td class="mute" style="font-size:12px;max-width:340px">${esc(r.why.join("; "))}</td></tr>`);
+  const gaps = [!f.has_tariffs && "тарифов WB (собираются раз в сутки)", !f.has_commissions && "комиссий по категориям",
+    sm.no_volume && `габаритов у ${sm.no_volume} товаров (из замеров WB или карточек — нужен «Контент» в токене)`].filter(Boolean);
+  box.innerHTML = `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">Советы менеджера</h2>
+      <div class="row">${b.created_at ? `<span class="mute" style="font-size:12.5px">${when(b.created_at)} · ${esc(b.model || "")}</span>` : ""}
+      ${b.ai ? `<button class="small ghost" data-action="brief-make" data-id="${id}">${b.text ? "Обновить" : "Получить советы"}</button>` : ""}</div></div>
+    ${b.text ? `<div class="md-text" style="margin-top:10px">${md(b.text)}</div>`
+      : `<p class="mute">${b.ai ? "Советы появляются каждое утро сами; можно получить сейчас." : "ИИ не подключён (LLM_API_KEY) — ниже расчёт без пояснений."}</p>`}
+    <h3 style="margin:20px 0 4px">Свой склад или склад WB</h3>
+    <p class="sub" style="margin:0 0 8px">Расходы на одну проданную штуку по тарифам складов и комиссиям WB по моделям. FBS — со своего склада, FBO — со складов WB (логистика по медианному складу, хранение при запасе ${pr.wb_cover_days} дн.).
+      Скорость доставки со склада WB и рост конверсии в цифрах не учтены — они в пользу FBO. Сейчас со своего склада ${f.fbs_share == null ? "—" : num(f.fbs_share) + "%"} заказов.
+      ${sm.to_wb ? `<b>На склады WB выгодно перенести ${sm.to_wb} товаров: ≈ ${money(sm.saving_month)} в месяц.</b>` : ""}</p>
+    ${gaps.length ? `<p class="note">Для расчёта не хватает: ${gaps.join("; ")}.</p>` : ""}
+    <div class="row" style="align-items:end;margin-bottom:8px">
+      <label>Сборка заказа FBS своими силами, ₽/шт.<input id="fpFbs" type="number" min="0" step="1" value="${pr.fbs_cost_unit}" style="width:120px"></label>
+      <label>Довезти до склада WB, ₽ за литр<input id="fpLiter" type="number" min="0" step="0.5" value="${pr.supply_cost_liter}" style="width:120px"></label>
+      <label>Запас на складах WB, дней<input id="fpCover" type="number" min="7" max="120" value="${pr.wb_cover_days}" style="width:100px"></label>
+      <button class="small plain" data-action="fp-save" data-id="${id}">Пересчитать</button></div>
+    <div class="scroll"><table><tr><th>Товар</th><th class="num">Продаж в день</th><th class="num">Со своего склада</th><th class="num">Объём, л</th>
+      <th class="num">FBS, ₽/шт.</th><th class="num">FBO, ₽/шт.</th><th class="num">Выгода FBO, ₽/шт.</th><th class="num">В месяц, ₽</th><th>Вывод</th><th>Почему</th></tr>
+      ${rows.join("") || '<tr><td colspan="10" class="mute">Нет данных для сравнения.</td></tr>'}</table></div>
+    <p style="margin:8px 0 0"><button class="plain small" data-action="adv-all" data-id="${id}">${advAll ? "Свернуть" : `Показать все ${f.rows.length}`}</button></p></section>`;
+}
+
 /* ---------- изменения WB ---------- */
 let wbTab = "feed", wbImportant = true, wbKind = "", wbFilter = "";
 const IMP_CHIP = { 0: "gray", 1: "gray", 2: "warn", 3: "bad" };
@@ -1352,6 +1394,13 @@ const actions = {
     const r = await api(`/sellers/${btn.dataset.id}/wb-events/sync`, "POST");
     toast(r.text);
   }); },
+  "brief-make"(btn) { busy(btn, async () => { toast("Менеджер готовит советы — до минуты"); await api(`/sellers/${btn.dataset.id}/brief`, "POST"); await loadAdvice(Number(btn.dataset.id)); }); },
+  "fp-save"(btn) { busy(btn, async () => {
+    await api(`/sellers/${btn.dataset.id}/fulfillment-params`, "PUT", { fbs_cost_unit: Number($("#fpFbs").value) || 0,
+      supply_cost_liter: Number($("#fpLiter").value) || 0, wb_cover_days: Number($("#fpCover").value) || 30 });
+    await loadAdvice(Number(btn.dataset.id));
+  }); },
+  async "adv-all"(btn) { advAll = !advAll; await loadAdvice(Number(btn.dataset.id)); },
   "mem-add"(btn) { busy(btn, async () => {
     const text = $("#memText").value.trim(); if (!text) return toast("Напишите, что запомнить");
     const nm = Number($("#memNm").value) || null;

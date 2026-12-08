@@ -41,6 +41,10 @@ class RuleRow(Base):
     min_views: Mapped[int] = mapped_column(Integer, default=3000)
     low_stock_days: Mapped[float] = mapped_column(Float, default=5.0)
     window_days: Mapped[int] = mapped_column(Integer, default=7)  # за сколько дней берём статистику
+    # сравнение своего склада и склада WB (fulfillment.py): свои расходы, которых нет в тарифах WB
+    fbs_cost_unit: Mapped[Optional[float]] = mapped_column(Float, default=0.0, nullable=True)      # сборка заказа FBS, ₽/шт.
+    supply_cost_liter: Mapped[Optional[float]] = mapped_column(Float, default=0.0, nullable=True)  # довезти до склада WB, ₽/л
+    wb_cover_days: Mapped[Optional[int]] = mapped_column(Integer, default=30, nullable=True)       # запас на складах WB, дней
 
 
 class TaxRate(Base):
@@ -94,6 +98,9 @@ class Product(Base):
     min_margin_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     max_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     pack_qty: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # штук в упаковке — для цены за штуку
+    # габариты для логистики: объём упаковки, л, и откуда он — «замер WB» или «карточка»
+    volume_l: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    volume_source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
 
 class Competitor(Base):
