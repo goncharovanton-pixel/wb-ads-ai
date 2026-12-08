@@ -159,6 +159,35 @@ class BidChange(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class BudgetRule(Base):
+    """Автопополнение бюджета кампании: когда остаток ниже порога — пополнить порцией, не больше лимита в сутки."""
+    __tablename__ = "budget_rules"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    threshold: Mapped[float] = mapped_column(Float, default=500.0)   # пополнить, когда бюджет ниже, ₽
+    amount: Mapped[float] = mapped_column(Float, default=1000.0)     # порция, ₽ (минимум WB — 1000)
+    daily_cap: Mapped[float] = mapped_column(Float, default=3000.0)  # не больше за сутки МСК, ₽
+    source: Mapped[int] = mapped_column(Integer, default=1)          # 0 — счёт, 1 — баланс, 3 — бонусы
+    start_after: Mapped[bool] = mapped_column(Boolean, default=False)  # запустить кампанию с паузы после пополнения
+
+
+class BudgetTopup(Base):
+    """Журнал пополнений: сделанные, пробные (DRY_RUN) и неудачные."""
+    __tablename__ = "budget_topups"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    source: Mapped[int] = mapped_column(Integer)
+    budget_before: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    budget_after: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(10))  # done / dry_run / failed
+    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Decision(Base):
     """Журнал: что движок предложил или сделал и почему."""
     __tablename__ = "decisions"
@@ -280,10 +309,23 @@ class FinanceDay(Base):
     rebill: Mapped[float] = mapped_column(Float, default=0.0)  # возмещение издержек по перевозке
     storage: Mapped[float] = mapped_column(Float, default=0.0)
     penalty: Mapped[float] = mapped_column(Float, default=0.0)
-    deduction: Mapped[float] = mapped_column(Float, default=0.0)
+    deduction: Mapped[float] = mapped_column(Float, default=0.0)  # прочие удержания (входят в прибыль)
+    deduction_ads: Mapped[float] = mapped_column(Float, default=0.0)  # оплата рекламы с баланса (уже в AdDay)
+    deduction_loan: Mapped[float] = mapped_column(Float, default=0.0)  # погашение кредита/займа WB
     acceptance: Mapped[float] = mapped_column(Float, default=0.0)
     commission_pct_sum: Mapped[float] = mapped_column(Float, default=0.0)
     commission_pct_n: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class DeductionDay(Base):
+    """Удержания WB по дням и названиям из отчёта о реализации (bonusTypeName) и вид: реклама, кредит, прочее."""
+    __tablename__ = "deduction_days"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    day: Mapped[str] = mapped_column(String(10))
+    name: Mapped[str] = mapped_column(String(300))
+    kind: Mapped[str] = mapped_column(String(20))
+    amount: Mapped[float] = mapped_column(Float, default=0.0)
 
 
 class AdDay(Base):

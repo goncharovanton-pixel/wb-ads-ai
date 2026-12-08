@@ -14,14 +14,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, cluster_runner, costs, dashboard, finance, finance_runner, manager, market, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, budget, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, manager, market, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
 from .crypto import decrypt, encrypt
 from .db import engine, get_session
-from .models import (AdDay, Base, BidChange, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .models import (AdDay, Base, BidChange, BudgetRule, BudgetTopup, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -73,7 +73,7 @@ def _ensure_columns(conn):
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
         "items": {"spend_today": "FLOAT DEFAULT 0", "z_views": "INTEGER", "z_clicks": "INTEGER",
                   "z_orders": "INTEGER", "z_spend": "FLOAT"},
-        "finance_days": {"rebill": "FLOAT DEFAULT 0"},
+        "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0"},
     }
     insp = inspect(conn)
     for table, columns in wanted.items():
@@ -506,6 +506,69 @@ async def items(seller_id: int, session: AsyncSession = Depends(get_session)):
         d["drr"] = round(it.spend / it.revenue * 100, 1) if it.revenue else None
         out.append(d)
     return out
+
+
+# ---- автопополнение бюджета кампаний (только руководитель: это деньги) ----
+
+@app.get("/api/sellers/{seller_id}/budgets", dependencies=[Depends(owner)])
+async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Кампании с остатком бюджета (живой запрос к WB), правила пополнения, деньги на счёте и журнал."""
+    seller = await seller_or_404(seller_id, session)
+    camps: dict[int, dict] = {}
+    for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
+        c = camps.setdefault(int(it.advert_id), {"advert_id": int(it.advert_id), "name": it.name, "status": it.status,
+                                                 "spend_today": 0.0, "nm_ids": []})
+        c["spend_today"] += it.spend_today or 0
+        if it.nm_id not in c["nm_ids"]:
+            c["nm_ids"].append(it.nm_id)
+    rules = {int(r.advert_id): as_dict(r) for r in (await session.scalars(
+        select(BudgetRule).where(BudgetRule.seller_id == seller_id))).all()}
+    error, balance, totals = None, {}, {}
+    ids = [a for a, c in camps.items() if c["status"] in budget.TOPUP_STATUSES]
+    try:
+        client = wb_client.WBClient(decrypt(seller.token_enc), seller.id)
+        balance = await client.balance()
+        totals = await client.budgets(ids) if ids else {}
+    except wb_client.WBError as e:
+        error = f"WB не ответил: {e}"
+    for a, c in camps.items():
+        c["budget"] = totals.get(a)
+        c["spend_today"] = round(c["spend_today"], 2)
+        c["rule"] = rules.get(a) or {"advert_id": a, "enabled": False, "threshold": 500.0, "amount": 1000.0,
+                                     "daily_cap": 3000.0, "source": 1, "start_after": False}
+        c["topped_today"] = await budget_runner.topped_today(session, seller_id, a)
+    log_rows = (await session.scalars(select(BudgetTopup).where(BudgetTopup.seller_id == seller_id)
+                                      .order_by(BudgetTopup.id.desc()).limit(100))).all()
+    return {"campaigns": sorted(camps.values(), key=lambda c: (c["status"] not in budget.TOPUP_STATUSES, -c["spend_today"])),
+            "balance": {k: balance.get(k) for k in ("balance", "net", "bonus")}, "error": error,
+            "sources": {k: v[0] for k, v in budget.SOURCES.items()}, "min_deposit": budget.MIN_DEPOSIT,
+            "dry_run": settings.dry_run, "log": [as_dict(r) for r in log_rows]}
+
+
+class BudgetRuleIn(BaseModel):
+    enabled: bool = False
+    threshold: float = Field(500.0, ge=0)
+    amount: float = Field(1000.0, ge=0)
+    daily_cap: float = Field(3000.0, ge=0)
+    source: int = 1
+    start_after: bool = False
+
+
+@app.put("/api/sellers/{seller_id}/budgets/{advert_id}", dependencies=[Depends(owner)])
+async def put_budget_rule(seller_id: int, advert_id: int, body: BudgetRuleIn, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    data = body.model_dump()
+    err = budget.check_rule(data)
+    if err:
+        raise HTTPException(400, err)
+    rule = await session.get(BudgetRule, (seller_id, advert_id))
+    if rule is None:
+        rule = BudgetRule(seller_id=seller_id, advert_id=advert_id)
+        session.add(rule)
+    for k, v in data.items():
+        setattr(rule, k, v)
+    await session.commit()
+    return as_dict(rule)
 
 
 @app.get("/api/sellers/{seller_id}/rule", dependencies=[Depends(auth)])

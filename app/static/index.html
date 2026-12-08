@@ -200,13 +200,14 @@ const ICON = {
   supply: '<path d="M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10"/>',
   pricing: '<path d="M3 12V4h8l10 10-8 8zM7.5 7.5h.01"/>',
   feed: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  budgets: '<path d="M3 7h18v12H3zM3 7l3-3h12l3 3M16 13h2"/>',
   settings: '<path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 3l2-1-2-4-2 1-2-1-1-2h-4l-1 2-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4z"/>',
 };
 const NAV = [["dashboard", "Сводка", ""], ["sales", "Продажи и остатки", "/sales"], ["economics", "Себестоимость и ДРР", "/economics", true],
-  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["supply", "Поставки", "/supply"], ["pricing", "Цены и конкуренты", "/pricing"], ["manager", "ИИ-менеджер", "/manager"],
+  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["budgets", "Бюджеты кампаний", "/budgets", true], ["supply", "Поставки", "/supply"], ["pricing", "Цены и конкуренты", "/pricing"], ["manager", "ИИ-менеджер", "/manager"],
   ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
 const TITLE = { dashboard: "Сводка", sales: "Продажи и остатки", economics: "Себестоимость и ДРР", finance: "Финансы",
-  products: "Реклама и ставки", supply: "Поставки", pricing: "Цены и конкуренты", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
+  products: "Реклама и ставки", budgets: "Бюджеты кампаний", supply: "Поставки", pricing: "Цены и конкуренты", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
 function sideNav(o, active) {
   const id = o.seller.id, side = $("#side");
   side.classList.remove("hidden");
@@ -382,7 +383,8 @@ function structureCard(st, fp, id, missing) {
       <span>${r.k === "profit" && r.value < 0 ? "Убыток" : esc(r.label)}</span><span class="val ${r.k === "profit" ? (r.value < 0 ? "down" : "up") : ""}">${num(r.value)} ₽</span>
       <span class="pc">${num(r.value / st.revenue * 100, 1)}%</span></div>`).join("")}</div>
     ${missing ? `<p class="note" style="margin-top:10px">Себестоимость не указана у ${missing} товаров, поэтому прибыль здесь завышена. <a href="#/shop/${id}/economics">Заполнить</a></p>` : ""}
-    ${v.deduction ? `<p class="sub" style="margin-top:10px">В том числе удержания WB ${num(v.deduction)} ₽. Если реклама оплачивается с баланса, часть удержаний — это она же, и прибыль занижена (сверка — в плане работ).</p>` : ""}</section>`;
+    ${v.deduction ? `<p class="sub" style="margin-top:10px">В том числе прочие удержания WB ${num(v.deduction)} ₽.</p>` : ""}
+    ${st.deduction_ads || st.deduction_loan ? `<p class="sub" style="margin-top:6px">Не входят в расходы: ${st.deduction_ads ? `реклама, оплаченная с баланса, ${num(st.deduction_ads)} ₽ (уже учтена в «Рекламе»)` : ""}${st.deduction_ads && st.deduction_loan ? "; " : ""}${st.deduction_loan ? `погашение кредита WB ${num(st.deduction_loan)} ₽ (возврат долга, не расход)` : ""}.</p>` : ""}</section>`;
 }
 let dashMetric = "orders_sum", dashSort = { k: "orders_sum", dir: -1 }, dashData = null;
 const METRIC = {
@@ -903,6 +905,42 @@ async function viewSales(id) {
       <p class="mute" style="font-size:13px;margin-bottom:0">Выкуп за 30 дней — грубая оценка: выкупы приходят позже заказов. «Хватит, дн.» — при темпе заказов последних 14 дней.</p></section>`;
 }
 
+/* ---------- бюджеты кампаний ---------- */
+const CAMP_STATUS = { 4: ["готова", "gray"], 9: ["активна", ""], 11: ["пауза", "warn"], 7: ["завершена", "gray"], 8: ["отменена", "gray"] };
+const TOPUP_STATUS = { done: ["пополнено", ""], dry_run: ["режим советов", "gray"], failed: ["ошибка", "warn"] };
+async function viewBudgets(id) {
+  const [o, b] = await Promise.all([loadOverview(id), api(`/sellers/${id}/budgets`)]);
+  const src = (sel) => Object.entries(b.sources).map(([k, v]) => `<option value="${k}" ${Number(k) === sel ? "selected" : ""}>${esc(v)}</option>`).join("");
+  const rows = b.campaigns.map((c) => {
+    const r = c.rule, st = CAMP_STATUS[c.status] || [String(c.status ?? "—"), "gray"], can = [4, 9, 11].includes(c.status);
+    const inp = (k, w = 80) => `<input type="number" min="0" step="100" data-b="${k}" value="${r[k]}" style="width:${w}px" ${can ? "" : "disabled"}>`;
+    return `<tr data-advert="${c.advert_id}"><td><b>${esc(c.name || c.advert_id)}</b><div class="mute" style="font-size:11.5px">${c.advert_id} · товаров ${c.nm_ids.length}</div></td>
+      <td><span class="chip ${st[1]}">${st[0]}</span></td><td class="num">${c.budget == null ? "—" : num(c.budget)}</td><td class="num">${num(c.spend_today)}</td><td class="num">${num(c.topped_today)}</td>
+      <td><label class="switch"><input type="checkbox" data-b="enabled" ${r.enabled ? "checked" : ""} ${can ? "" : "disabled"}><i></i></label></td>
+      <td>${inp("threshold")}</td><td>${inp("amount")}</td><td>${inp("daily_cap")}</td>
+      <td><select data-b="source" ${can ? "" : "disabled"}>${src(r.source)}</select></td>
+      <td><label title="Если кампания на паузе (часто — из-за пустого бюджета), запустить её после пополнения"><input type="checkbox" data-b="start_after" ${r.start_after ? "checked" : ""} ${can ? "" : "disabled"}> запустить</label></td>
+      <td>${can ? `<button class="small" data-action="budget-save" data-id="${id}" data-advert="${c.advert_id}">Сохранить</button>` : ""}</td></tr>`;
+  });
+  const bal = b.balance || {};
+  const logRows = b.log.map((l) => `<tr><td>${when(l.created_at)}</td><td>${l.advert_id}</td><td class="num">${num(l.amount)}</td><td>${esc(b.sources[l.source] || l.source)}</td>
+    <td class="num">${l.budget_before == null ? "—" : num(l.budget_before)} → ${l.budget_after == null ? "—" : num(l.budget_after)}</td>
+    <td><span class="chip ${(TOPUP_STATUS[l.status] || ["", "gray"])[1]}">${(TOPUP_STATUS[l.status] || [l.status])[0]}</span></td><td class="mute" style="font-size:12.5px">${esc(l.error || l.reason || "")}</td></tr>`);
+  view.innerHTML = shopHead(o, "budgets") + `<div class="kpis">${kpi("Счёт", bal.balance == null ? "—" : money(bal.balance), null, null, "пополняете вы")}
+      ${kpi("Баланс", bal.net == null ? "—" : money(bal.net), null, null, "взаиморасчёт из будущих продаж")}${kpi("Бонусы", bal.bonus == null ? "—" : money(bal.bonus))}</div>
+    ${b.error ? `<p class="down">${esc(b.error)}</p>` : ""}
+    <section><h2>Автопополнение</h2>
+      <p class="sub" style="margin:-8px 0 10px">Раз в цикл ставок (около 10 минут) сервис смотрит остаток бюджета кампании. Если он ниже порога — пополняет на порцию, но не больше лимита за сутки (по Москве).
+        Минимальное пополнение WB — ${num(b.min_deposit)} ₽. Оплата с «Баланса» потом приходит в финотчёт как удержание за продвижение — в прибыли она не задваивается.
+        ${b.dry_run ? '<b>Сейчас режим советов (DRY_RUN): деньги не списываются, в журнал пишется, что было бы сделано.</b>' : ""}</p>
+      <div class="scroll"><table><tr><th>Кампания</th><th>Статус</th><th class="num">Бюджет ₽</th><th class="num">Расход сегодня ₽</th><th class="num">Пополнено сегодня ₽</th>
+        <th>Вкл.</th><th>Порог ₽</th><th>Порция ₽</th><th>Лимит в сутки ₽</th><th>Источник</th><th>После пополнения</th><th></th></tr>
+        ${rows.join("") || '<tr><td class="mute" colspan="12">Кампаний нет. Нажмите «Обновить данные».</td></tr>'}</table></div>
+      <p class="mute" style="font-size:13px;margin-bottom:0">Если бюджет пополняет и XWAY, не включайте автопополнение на тех же кампаниях — будут списания с двух сторон.</p></section>
+    <section><h2>Журнал пополнений</h2><div class="scroll"><table><tr><th>Когда</th><th>Кампания</th><th class="num">Сумма ₽</th><th>Источник</th><th class="num">Бюджет до → после</th><th>Итог</th><th>Почему</th></tr>
+      ${logRows.join("") || '<tr><td class="mute" colspan="7">Пополнений ещё не было.</td></tr>'}</table></div></section>`;
+}
+
 let finDays = 30;
 async function viewFinance(id) {
   const [o, r] = await Promise.all([loadOverview(id), api(`/sellers/${id}/finance?days=${finDays}`)]);
@@ -926,11 +964,24 @@ async function viewFinance(id) {
         ${tile("Логистика, ₽", num(t.logistics + (t.rebill || 0) + (sc.logistics || 0) + (sc.rebill || 0)))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}
         ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
       ${r.missing_cost.length ? `<p class="down" style="margin-bottom:0">Не указана себестоимость у ${r.missing_cost.length} товаров — их прибыль не посчитана. Нажмите «указать» в таблице.</p>` : ""}
-      ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
+      ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, прочие удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
+    ${deductionsSection(r)}
     ${taxSection(id, r)}
     <section><h2>Товары · ABC по выручке: A ${r.abc_counts.A}, B ${r.abc_counts.B}, C ${r.abc_counts.C}</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
       : '<tr><td class="mute">Отчёта нет. Нажмите «Обновить данные». Нужна категория «Финансы» в токене WB.</td></tr>'}</table></div>
       <p class="mute" style="font-size:13px;margin-bottom:0">A — товары, дающие первые 80 % выручки (прибыли), B — следующие 15 %, C — остальные и убыточные. «Доля WB» — разница между ценой продажи и суммой к перечислению: комиссия вместе с эквайрингом.</p></section>`;
+}
+
+const DED_KIND = { deduction_ads: ["реклама с баланса", "не вычитается: реклама уже взята из статистики кампаний"],
+  deduction_loan: ["кредит / займ WB", "не вычитается: возврат долга, а не расход"], deduction: ["прочее", "вычитается из прибыли"] };
+function deductionsSection(r) {
+  const list = r.deductions || [], t = r.totals;
+  if (!list.length) return "";
+  return `<section><h2>Удержания WB за ${r.period.days} дней</h2>
+    <p class="sub" style="margin:-8px 0 8px">WB складывает в «удержания» и оплату рекламы с баланса, и погашение кредитов, и прочее. Сервис разносит их по названию операции из отчёта.
+      Реклама с баланса ${num(t.deduction_ads || 0)} ₽ и кредит ${num(t.deduction_loan || 0)} ₽ в прибыль не вычитаются. Если вид определён неверно — напишите, поправим правило.</p>
+    <div class="scroll"><table><tr><th>Операция в отчёте WB</th><th>Как учтено</th><th class="num">Сумма, ₽</th></tr>
+    ${list.map((d) => `<tr><td>${esc(d.name)}</td><td title="${esc(DED_KIND[d.kind][1])}"><span class="chip ${d.kind === "deduction" ? "" : "gray"}">${DED_KIND[d.kind][0]}</span></td><td class="num">${num(d.amount)}</td></tr>`).join("")}</table></div></section>`;
 }
 
 function taxSection(id, r) {
@@ -1188,6 +1239,14 @@ const actions = {
     try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-bottom:14px">${md((await api(`/sellers/${btn.dataset.id}/drr-advice`, "POST")).text)}</div>`; }
     catch (e) { box.innerHTML = ""; throw e; }
   }); },
+  "budget-save"(btn) { busy(btn, async () => {
+    const tr = btn.closest("tr"), v = (k) => tr.querySelector(`[data-b="${k}"]`);
+    await api(`/sellers/${btn.dataset.id}/budgets/${btn.dataset.advert}`, "PUT", {
+      enabled: v("enabled").checked, threshold: Number(v("threshold").value), amount: Number(v("amount").value),
+      daily_cap: Number(v("daily_cap").value), source: Number(v("source").value), start_after: v("start_after").checked });
+    toast(v("enabled").checked ? "Автопополнение включено" : "Сохранено, автопополнение выключено");
+    await viewBudgets(Number(btn.dataset.id));
+  }); },
   async "fin-days"(btn) { finDays = Number(btn.dataset.d); await viewFinance(Number(btn.dataset.id)); },
   async "add-user"(btn) { await busy(btn, async () => {
     await api("/users", "POST", { login: $("#uLogin").value.trim(), name: $("#uName").value.trim(), role: $("#uRole").value, password: $("#uPass").value });
@@ -1366,6 +1425,7 @@ async function render() {
       if (parts[2] === "manager") return await viewManager(id);
       if (parts[2] === "settings" && isOwner()) return await viewSettings(id);
       if (parts[2] === "finance" && isOwner()) return await viewFinance(id);
+      if (parts[2] === "budgets" && isOwner()) return await viewBudgets(id);
       if (parts[2] === "economics" && isOwner()) return await viewEconomics(id);
       if (parts[2] === "ads") return await viewShop(id);
       if (parts[2] === "supply") return await viewSupply(id);

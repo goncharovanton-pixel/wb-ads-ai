@@ -115,7 +115,21 @@ async def main():
         print(f"         строк: {len(fin)}; поля: {sorted(fin[0]) if fin else '—'}")
         days = finance.report_days(fin)
         print("         разобрано, ₽: " + ", ".join(
-            f"{k} {sum(d[k] for d in days):.0f}" for k in ("retail", "for_pay", *finance.EXPENSE_FIELDS)))
+            f"{k} {sum(d[k] for d in days):.0f}" for k in ("retail", "for_pay", *finance.EXPENSE_FIELDS, *finance.INFO_FIELDS)))
+        kinds = {}
+        for t in finance.deduction_types(fin):
+            kinds[(t["name"], t["kind"])] = kinds.get((t["name"], t["kind"]), 0) + t["amount"]
+        for (name, kind), amount in sorted(kinds.items(), key=lambda kv: -abs(kv[1])):
+            print(f"         удержание «{name}»: {amount:.0f} ₽ -> {kind}")
+
+    print("\nБюджеты рекламы (только чтение, ничего не пополняется):")
+    bal = await step("Счёт, баланс и бонусы", client.balance())
+    if bal is not None:
+        print(f"         поля: {shape(bal)}")
+    if ids:
+        b = await step("Остатки бюджетов кампаний", client.budgets(ids[:50]))
+        if b is not None:
+            print(f"         кампаний с бюджетом: {len(b)}; пример: {list(b.items())[:3]}")
 
     print("\nИтог:", "всё читается, можно подключать кабинет в панели." if ok
           else "есть расхождения — пришлите этот вывод, поправлю клиент.")

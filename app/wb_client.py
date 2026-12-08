@@ -21,6 +21,12 @@ ENDPOINTS = {
     "fullstats": ("GET",   "/adv/v3/fullstats",         21.0),
     "min_bids":  ("POST",  "/api/advert/v1/bids/min",   3.5),
     "set_bids":  ("PATCH", "/api/advert/v1/bids",       0.25),
+    # финансы рекламы (спецификация WB 08-promotion, 12.2026). Старый GET /adv/v1/budget убран (404),
+    # остатки бюджетов теперь POST /api/advert/v2/budget, до 50 кампаний, 20 запросов в минуту
+    "balance":   ("GET",   "/adv/v1/balance",           1.0),
+    "budgets":   ("POST",  "/api/advert/v2/budget",     3.0),
+    "deposit":   ("POST",  "/adv/v1/budget/deposit",    1.0),
+    "start":     ("GET",   "/adv/v0/start",             0.25),
     # продажи: API «Статистика», 1 запрос в минуту на метод
     "st_orders": ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/orders", 61.0),
     "st_sales":  ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/sales",  61.0),
@@ -133,6 +139,32 @@ class WBClient:
             "advert_id": advert_id,
             "nm_bids": [{"nm_id": nm_id, "bid_kopecks": int(round(rub * 100)),
                          "placement": placement}]}]})
+
+    # ---- бюджеты кампаний ----
+
+    async def balance(self) -> dict:
+        """{"balance": счёт, "net": баланс (взаиморасчёт из будущих продаж), "bonus": бонусы, "cashbacks": [...]}, ₽."""
+        return await self._call("balance") or {}
+
+    async def budgets(self, ids: list[int]) -> dict[int, float]:
+        """Остаток бюджета кампаний в ₽ (только статусы 4, 9, 11)."""
+        out = {}
+        for part in _chunks(ids, 50):
+            data = await self._call("budgets", json={"advertIds": part}) or {}
+            for a in data.get("adverts") or []:
+                out[int(a["advertId"])] = float(a.get("total") or 0)
+        return out
+
+    async def deposit(self, advert_id: int, rub: int, source: int) -> Optional[float]:
+        """Пополняет бюджет кампании. source: 0 — счёт, 1 — баланс, 3 — бонусы. Минимум WB — 1000 ₽.
+        Возвращает новый бюджет кампании."""
+        data = await self._call("deposit", params={"id": advert_id},
+                                json={"sum": int(rub), "type": int(source), "return": True}) or {}
+        return float(data["total"]) if data.get("total") is not None else None
+
+    async def start(self, advert_id: int):
+        """Запуск кампании в статусе 4 (готова) или 11 (пауза)."""
+        await self._call("start", params={"id": advert_id})
 
     # ---- продажи и остатки (нужна категория «Статистика» в том же токене) ----
 
