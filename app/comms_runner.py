@@ -3,6 +3,7 @@
 Отправка в WB — только если сервис не в DRY_RUN. В режиме auto отправляется то, что проходит comms.auto_ok;
 остальное ждёт утверждения в панели. Лимиты WB строгие: за цикл — немного запросов и немного ответов.
 """
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -153,6 +154,9 @@ async def send_chat(session, client: CommClient, ch: Chat, who: str) -> None:
     ch.status, ch.note = "sent", f"отправил: {who}"
 
 
+SEND_GAP = {"sec": 60.0}  # пауза между ответами в очереди (раз в минуту); после 429 удваивается (до 10 мин) — WB наказывает частые ответы
+
+
 async def send_queue(session, seller: Seller, client: CommClient, limit: int = SENDS_PER_CYCLE) -> int:
     """Очередь, поставленная кнопкой «Ответить на все 4–5★»: черновик (если нет) и отправка по одному.
     Что ИИ пометил «нужен человек» — возвращается в черновики. Лимит WB — останавливаемся, продолжим в цикле."""
@@ -169,10 +173,13 @@ async def send_queue(session, seller: Seller, client: CommClient, limit: int = S
         if row.needs_human:
             row.status = "draft"
             continue
+        if sent:
+            await asyncio.sleep(SEND_GAP["sec"])
         try:
             await send_review(session, client, row, "кнопка 4–5★")
             sent += 1
         except RateLimited:
+            SEND_GAP["sec"] = min(SEND_GAP["sec"] * 2, 600)
             row.status = "queued"
             await session.commit()
             raise

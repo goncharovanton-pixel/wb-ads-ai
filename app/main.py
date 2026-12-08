@@ -2,6 +2,7 @@
 import json
 import asyncio
 import hmac
+import time
 import logging
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -1581,16 +1582,26 @@ async def answer_positive(seller_id: int, body: BulkIn, session: AsyncSession = 
     for r in rows:
         r.status, r.note = "queued", None
     await session.commit()
-    if not settings.dry_run and rows and not (_bulk_tasks.get(seller_id) and not _bulk_tasks[seller_id].done()):
+    queued = (await session.execute(select(func.count()).where(Review.seller_id == seller_id, Review.status == "queued"))).scalar()
+    if not settings.dry_run and queued and not (_bulk_tasks.get(seller_id) and not _bulk_tasks[seller_id].done()):
         async def go():
-            async with comms_runner.LOCK, SessionMaker() as s:
-                sel = await s.get(Seller, seller_id)
+            # до опустошения очереди: при запрете WB ждём его окончания и продолжаем (не дольше суток)
+            deadline = time.time() + 86400
+            while time.time() < deadline:
                 try:
-                    await comms_runner.send_queue(s, sel, comms_runner.CommClient(decrypt(sel.token_enc)), limit=len(rows))
+                    async with comms_runner.LOCK, SessionMaker() as s:
+                        sel = await s.get(Seller, seller_id)
+                        await comms_runner.send_queue(s, sel, comms_runner.CommClient(decrypt(sel.token_enc)), limit=500)
+                    return
+                except comms_runner.RateLimited as e:
+                    log.warning("очередь ответов, seller %s: %s", seller_id, e)
+                    k = (comms_runner.CommClient(decrypt(sel.token_enc))._key, "feedbacks")
+                    await asyncio.sleep(max(wb_client._blocked.get(k, 0) - time.time(), 0) + 15)
                 except Exception:
                     log.exception("очередь ответов, seller %s", seller_id)
+                    return
         _bulk_tasks[seller_id] = asyncio.create_task(go())
-    return {"queued": len(rows), "dry_run": settings.dry_run}
+    return {"queued": queued, "dry_run": settings.dry_run}
 
 
 class DraftIn(BaseModel):
