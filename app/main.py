@@ -3,7 +3,7 @@ import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -14,14 +14,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, cluster_runner, costs, dashboard, finance, finance_runner, manager, market, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, cluster_runner, comms, comms_runner, costs, dashboard, finance, finance_runner, manager, market, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
 from .crypto import decrypt, encrypt
 from .db import engine, get_session
-from .models import (AdDay, Base, BidChange, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .models import (AdDay, Base, BidChange, Chat, ChatMessage, Review, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -74,6 +74,9 @@ def _ensure_columns(conn):
         "items": {"spend_today": "FLOAT DEFAULT 0", "z_views": "INTEGER", "z_clicks": "INTEGER",
                   "z_orders": "INTEGER", "z_spend": "FLOAT"},
         "finance_days": {"rebill": "FLOAT DEFAULT 0"},
+        "sellers": {"reviews_mode": "VARCHAR(10) DEFAULT 'draft'", "reviews_auto_min": "INTEGER DEFAULT 4",
+                    "reviews_days": "INTEGER DEFAULT 30", "reply_style": "TEXT", "chat_mode": "VARCHAR(10) DEFAULT 'draft'",
+                    "chat_next": "BIGINT"},
     }
     insp = inspect(conn)
     for table, columns in wanted.items():
@@ -93,7 +96,8 @@ async def lifespan(app: FastAPI):
     await _migrate_costs()
     tasks = [asyncio.create_task(_loop(settings.cycle_minutes, runner.run_all, "плановый цикл")),
              asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок")),
-             asyncio.create_task(_loop(24 * 60, _backup, "резервная копия"))]
+             asyncio.create_task(_loop(24 * 60, _backup, "резервная копия")),
+             asyncio.create_task(_loop(settings.comms_minutes, comms_runner.run_all, "отзывы и чаты"))]
     await _backup()  # копия при каждом запуске: перед обновлением версии она особенно нужна
     yield
     for t in tasks:
@@ -146,7 +150,12 @@ class SellerIn(BaseModel):
 
 
 class SellerPatch(BaseModel):
-    autopilot: bool
+    autopilot: Optional[bool] = None  # управление рекламой отдано сервису
+    reviews_mode: Optional[str] = Field(default=None, pattern="^(off|draft|auto)$")
+    reviews_auto_min: Optional[int] = Field(default=None, ge=1, le=5)
+    reviews_days: Optional[int] = Field(default=None, ge=1, le=365)
+    reply_style: Optional[str] = Field(default=None, max_length=2000)
+    chat_mode: Optional[str] = Field(default=None, pattern="^(off|draft|auto)$")
 
 
 class RuleIO(BaseModel):
@@ -382,7 +391,8 @@ async def add_seller(body: SellerIn, session: AsyncSession = Depends(get_session
 @app.patch("/api/sellers/{seller_id}", dependencies=[Depends(owner)])
 async def patch_seller(seller_id: int, body: SellerPatch, session: AsyncSession = Depends(get_session)):
     seller = await seller_or_404(seller_id, session)
-    seller.autopilot = body.autopilot
+    for k, v in body.model_dump(exclude_none=True).items():
+        setattr(seller, k, v)
     await session.commit()
     return as_dict(seller)
 
@@ -1114,6 +1124,128 @@ async def put_price_rule(seller_id: int, body: PriceRuleIn, session: AsyncSessio
     p.min_margin_pct, p.max_price = body.min_margin_pct, body.max_price
     await session.commit()
     return {"ok": True}
+
+
+# ---------- отзывы, вопросы, чаты ----------
+
+COMM_FIELDS = ("reviews_mode", "reviews_auto_min", "reviews_days", "reply_style", "chat_mode", "autopilot")
+
+
+@app.get("/api/sellers/{seller_id}/comms", dependencies=[Depends(auth)])
+async def comms_view(seller_id: int, status: str = "draft", session: AsyncSession = Depends(get_session)):
+    seller = await seller_or_404(seller_id, session)
+    from sqlalchemy import func
+    counts = dict((await session.execute(select(Review.status, func.count()).where(Review.seller_id == seller_id)
+                                         .group_by(Review.status))).all())
+    chat_counts = dict((await session.execute(select(Chat.status, func.count()).where(Chat.seller_id == seller_id)
+                                              .group_by(Chat.status))).all())
+    q = select(Review).where(Review.seller_id == seller_id)
+    if status != "all":
+        q = q.where(Review.status == status)
+    reviews = (await session.scalars(q.order_by(Review.needs_human.desc(), Review.created.desc()).limit(100))).all()
+    fresh = int((datetime.now(timezone.utc).timestamp() - 14 * 86400) * 1000)
+    cq = select(Chat).where(Chat.seller_id == seller_id, Chat.last_ts >= fresh)
+    if status != "all":
+        cq = cq.where(Chat.status == status)
+    chats = (await session.scalars(cq.order_by(Chat.last_ts.desc()).limit(60))).all()
+    out_chats = []
+    for c in chats:
+        msgs = (await session.scalars(select(ChatMessage).where(ChatMessage.seller_id == seller_id, ChatMessage.chat_id == c.chat_id)
+                                      .order_by(ChatMessage.ts.desc()).limit(6))).all()[::-1]
+        out_chats.append({**as_dict(c, skip=("reply_sign",)), "messages": [as_dict(m) for m in msgs]})
+    return {"settings": {k: getattr(seller, k) for k in COMM_FIELDS}, "modes": comms.MODES, "dry_run": settings.dry_run,
+            "counts": counts, "chat_counts": chat_counts, "reviews": [as_dict(r) for r in reviews], "chats": out_chats}
+
+
+@app.post("/api/sellers/{seller_id}/comms/sync", dependencies=[Depends(auth)])
+async def comms_sync(seller_id: int, session: AsyncSession = Depends(get_session)):
+    seller = await seller_or_404(seller_id, session)
+    if comms_runner.LOCK.locked():
+        raise HTTPException(409, "Обработка отзывов и чатов уже идёт — подождите пару минут")
+    async with comms_runner.LOCK:
+        return await comms_runner.run(session, seller)
+
+
+class DraftIn(BaseModel):
+    draft: str = Field(min_length=2, max_length=5000)
+
+
+async def _review(rid: int, session) -> Review:
+    r = await session.get(Review, rid)
+    if r is None:
+        raise HTTPException(404, "Отзыв не найден")
+    return r
+
+
+async def _chat_row(cid: int, session) -> Chat:
+    c = await session.get(Chat, cid)
+    if c is None:
+        raise HTTPException(404, "Чат не найден")
+    return c
+
+
+def _who(user: Principal) -> str:
+    return (user.login or "пользователь")[:20]
+
+
+@app.put("/api/reviews/{rid}", dependencies=[Depends(auth)])
+async def edit_review(rid: int, body: DraftIn, session: AsyncSession = Depends(get_session)):
+    r = await _review(rid, session)
+    r.draft, r.status = body.draft.strip(), "draft" if r.status != "sent" else r.status
+    await session.commit()
+    return as_dict(r)
+
+
+@app.post("/api/reviews/{rid}/{action}")
+async def review_action(rid: int, action: str, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    r = await _review(rid, session)
+    seller = await seller_or_404(r.seller_id, session)
+    if action == "skip":
+        r.status = "skipped"
+    elif action == "redraft":
+        await comms_runner.draft_review(session, seller, r)
+    elif action == "send":
+        try:
+            await comms_runner.send_review(session, comms_runner.CommClient(decrypt(seller.token_enc)), r, _who(user))
+        except PermissionError as e:
+            raise HTTPException(409, str(e))
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(422 if isinstance(e, ValueError) else 502, str(e))
+    else:
+        raise HTTPException(404, "Неизвестное действие")
+    await session.commit()
+    return as_dict(r)
+
+
+@app.put("/api/chats/{cid}", dependencies=[Depends(auth)])
+async def edit_chat(cid: int, body: DraftIn, session: AsyncSession = Depends(get_session)):
+    c = await _chat_row(cid, session)
+    if len(body.draft) > comms.CHAT_MAX:
+        raise HTTPException(422, f"Сообщение в чат — до {comms.CHAT_MAX} символов")
+    c.draft, c.status, c.draft_for_ts = body.draft.strip(), "draft", c.last_ts
+    await session.commit()
+    return as_dict(c, skip=("reply_sign",))
+
+
+@app.post("/api/chats/{cid}/{action}")
+async def chat_action(cid: int, action: str, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    c = await _chat_row(cid, session)
+    seller = await seller_or_404(c.seller_id, session)
+    if action == "skip":
+        c.status = "skipped"
+    elif action == "redraft":
+        await comms_runner.draft_chat(session, seller, c)
+    elif action == "send":
+        try:
+            await comms_runner.send_chat(session, comms_runner.CommClient(decrypt(seller.token_enc)), c, _who(user))
+        except PermissionError as e:
+            raise HTTPException(409, str(e))
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(422 if isinstance(e, ValueError) else 502, str(e))
+    else:
+        raise HTTPException(404, "Неизвестное действие")
+    await session.commit()
+    return as_dict(c, skip=("reply_sign",))
 
 
 # ---------- подбор конкурентов ИИ по выдаче WB из браузера владельца ----------

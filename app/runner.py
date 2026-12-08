@@ -219,7 +219,8 @@ async def decide_seller(session, seller: Seller) -> int:
         created.append(d)
     await session.flush()
 
-    if not settings.dry_run:  # автоприменение — только для товаров с включённым ИИ
+    # автоприменение: сервис не в DRY_RUN, владелец отдал управление рекламой (кабинет) и включил ИИ у товара
+    if not settings.dry_run and seller.autopilot:
         for d in created:
             p = products.get(d.nm_id)
             if p and p.ai_enabled:

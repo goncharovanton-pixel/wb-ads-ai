@@ -23,6 +23,9 @@ class Settings:
     # ИИ-советник через OpenRouter (необязательно). Название модели — как на openrouter.ai/models
     llm_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
     llm_model: str = os.getenv("LLM_MODEL", "anthropic/claude-opus-5.5")
+    # ответы покупателям — их много, модель можно взять дешевле (REPLY_MODEL), по умолчанию та же
+    reply_model: str = os.getenv("REPLY_MODEL", "")
+    comms_minutes: int = int(os.getenv("COMMS_MINUTES", "30"))  # цикл отзывов и чатов
 
 
 settings = Settings()

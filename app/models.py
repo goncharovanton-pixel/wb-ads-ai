@@ -21,10 +21,76 @@ class Seller(Base):
     account_id: Mapped[int] = mapped_column(Integer, default=1, index=True)  # владелец в будущем SaaS
     name: Mapped[str] = mapped_column(String(200))
     token_enc: Mapped[str] = mapped_column(Text)
-    autopilot: Mapped[bool] = mapped_column(Boolean, default=False)  # False — только советы
+    autopilot: Mapped[bool] = mapped_column(Boolean, default=False)  # управление рекламой отдано сервису
+    # отзывы, вопросы и чаты: off — не трогать, draft — черновики ИИ на утверждение, auto — отправлять сразу
+    reviews_mode: Mapped[str] = mapped_column(String(10), default="draft")
+    reviews_auto_min: Mapped[int] = mapped_column(Integer, default=4)  # автоответ только на отзывы с оценкой от N
+    reviews_days: Mapped[int] = mapped_column(Integer, default=30)  # не отвечать на отзывы старше N дней
+    reply_style: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # тон, подпись, что важно сказать
+    chat_mode: Mapped[str] = mapped_column(String(10), default="draft")
+    chat_next: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # курсор событий чатов WB
     last_sync: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Review(Base):
+    """Отзыв или вопрос покупателя и наш ответ (черновик ИИ -> отправлен)."""
+    __tablename__ = "reviews"
+    __table_args__ = (UniqueConstraint("seller_id", "wb_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    wb_id: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(10), default="review")  # review / question
+    nm_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    product: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    article: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    author: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pros: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    cons: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    has_media: Mapped[bool] = mapped_column(Boolean, default=False)
+    created: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(12), default="new")  # new / draft / sent / skipped / error
+    draft: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    needs_human: Mapped[bool] = mapped_column(Boolean, default=False)
+    note: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)  # почему не автоответ / ошибка
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_by: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # auto / логин
+
+
+class ChatMessage(Base):
+    """Сообщение в чате с покупателем (события WB)."""
+    __tablename__ = "chat_messages"
+    __table_args__ = (UniqueConstraint("seller_id", "event_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    chat_id: Mapped[str] = mapped_column(String(100), index=True)
+    event_id: Mapped[str] = mapped_column(String(100))
+    sender: Mapped[str] = mapped_column(String(10))  # client / seller
+    text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    has_files: Mapped[bool] = mapped_column(Boolean, default=False)
+    ts: Mapped[int] = mapped_column(BigInteger)  # мс
+
+
+class Chat(Base):
+    """Чат с покупателем: подпись для ответа, товар, черновик ИИ."""
+    __tablename__ = "chats"
+    __table_args__ = (UniqueConstraint("seller_id", "chat_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    chat_id: Mapped[str] = mapped_column(String(100))
+    reply_sign: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    client: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    nm_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    last_ts: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    last_sender: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    status: Mapped[str] = mapped_column(String(12), default="new")  # new / draft / sent / skipped / error / done
+    draft: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    draft_for_ts: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # на какое сообщение черновик
+    needs_human: Mapped[bool] = mapped_column(Boolean, default=False)
+    note: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
 
 class RuleRow(Base):

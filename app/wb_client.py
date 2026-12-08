@@ -226,6 +226,13 @@ SCOPES = {
     "finance": ("Финансы", "https://finance-api.wildberries.ru/ping", "отчёт о реализации, прибыль", True),
     "content": ("Контент", "https://content-api.wildberries.ru/ping", "характеристики карточек для подбора конкурентов", False),
     "prices": ("Цены и скидки", "https://discounts-prices-api.wildberries.ru/ping", "видеть и менять цену", False),
+    "feedbacks": ("Вопросы и отзывы", "https://feedbacks-api.wildberries.ru/ping", "ответы ИИ на отзывы и вопросы", False),
+    "chat": ("Чат с покупателями", "https://buyer-chat-api.wildberries.ru/ping", "ответы ИИ в чатах", False),
+    "marketplace": ("Маркетплейс", "https://marketplace-api.wildberries.ru/ping", "сборочные задания FBS, остатки своего склада", False),
+    "supplies": ("Поставки", "https://supplies-api.wildberries.ru/ping", "поставки на склады WB, коэффициенты приёмки", False),
+    "returns": ("Возвраты покупателями", "https://returns-api.wildberries.ru/ping", "заявки на возврат", False),
+    "documents": ("Документы", "https://documents-api.wildberries.ru/ping", "акты и документы", False),
+    "tariffs": ("Тарифы", "https://common-api.wildberries.ru/ping", "комиссии, логистика, хранение", False),
 }
 
 
@@ -258,3 +265,80 @@ async def card(token: str, nm_id: int) -> Optional[dict]:
                     "description": (c.get("description") or "")[:800], "dimensions": c.get("dimensions"),
                     "characteristics": {x.get("name"): x.get("value") for x in c.get("characteristics") or []}}
     return None
+
+
+class RateLimited(RuntimeError):
+    pass
+
+
+_blocked: dict[tuple, float] = {}  # (токен-хеш, группа) -> до какого времени WB запретил запросы
+_last: dict[tuple, float] = {}
+COMM_INTERVAL = 1.5  # с между запросами одной группы: лимиты «Вопросов и отзывов» и чатов жёсткие
+seen: dict[str, dict] = {}  # последние заголовки лимита по группам — для диагностики
+
+
+class CommClient:
+    """Отзывы, вопросы, чаты. Ответ 429 — уважаем X-Ratelimit-Retry и не стучимся до этого времени."""
+    FEED = "https://feedbacks-api.wildberries.ru"
+    CHAT = "https://buyer-chat-api.wildberries.ru"
+
+    def __init__(self, token: str):
+        import hashlib
+        self._token = token
+        self._key = hashlib.sha256(token.encode()).hexdigest()[:16]
+
+    async def _req(self, group: str, method: str, url: str, **kw):
+        import asyncio, time
+        k = (self._key, group)
+        if _blocked.get(k, 0) > time.time():
+            raise RateLimited(f"WB ограничил запросы ({group}) ещё на {int(_blocked[k] - time.time())} с")
+        wait = _last.get(k, 0) + COMM_INTERVAL - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        async with httpx.AsyncClient(timeout=40) as http:
+            r = await http.request(method, url, headers={"Authorization": self._token}, **kw)
+        _last[k] = time.time()
+        # WB сообщает остаток и время до обнуления — если запросов не осталось, ждём сами, не дожидаясь 429
+        seen[group] = {h: r.headers.get(h) for h in ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset")}
+        if r.status_code < 400 and r.headers.get("x-ratelimit-remaining") == "0":
+            try:
+                _blocked[k] = time.time() + float(r.headers.get("x-ratelimit-reset") or 0)
+            except ValueError:
+                pass
+        if r.status_code == 429:
+            retry = r.headers.get("x-ratelimit-retry") or r.headers.get("retry-after") or "60"
+            try:
+                sec = float(retry)
+            except ValueError:
+                sec = 60.0
+            _blocked[k] = time.time() + max(sec, 5)
+            raise RateLimited(f"WB ограничил запросы ({group}) на {int(sec)} с")
+        if r.status_code >= 400:
+            raise RuntimeError(f"WB {r.status_code}: {r.text[:300]}")
+        return r.json() if r.content else {}
+
+    async def feedbacks(self, answered: bool = False, take: int = 100, skip: int = 0) -> dict:
+        return (await self._req("feedbacks", "GET", self.FEED + "/api/v1/feedbacks",
+                                params={"isAnswered": str(answered).lower(), "take": take, "skip": skip, "order": "dateDesc"})).get("data") or {}
+
+    async def questions(self, answered: bool = False, take: int = 100, skip: int = 0) -> dict:
+        return (await self._req("feedbacks", "GET", self.FEED + "/api/v1/questions",
+                                params={"isAnswered": str(answered).lower(), "take": take, "skip": skip, "order": "dateDesc"})).get("data") or {}
+
+    async def answer_feedback(self, wb_id: str, text: str):
+        return await self._req("feedbacks", "POST", self.FEED + "/api/v1/feedbacks/answer", json={"id": wb_id, "text": text})
+
+    async def answer_question(self, wb_id: str, text: str):
+        return await self._req("feedbacks", "PATCH", self.FEED + "/api/v1/questions",
+                               json={"id": wb_id, "answer": {"text": text}, "state": "wbRu"})
+
+    async def chats(self) -> list:
+        return (await self._req("chat", "GET", self.CHAT + "/api/v1/seller/chats")).get("result") or []
+
+    async def events(self, next_: Optional[int] = None) -> dict:
+        return (await self._req("chat", "GET", self.CHAT + "/api/v1/seller/events",
+                                params={"next": next_} if next_ else None)).get("result") or {}
+
+    async def send_chat(self, reply_sign: str, text: str):
+        return await self._req("chat", "POST", self.CHAT + "/api/v1/seller/message",
+                               files={"replySign": (None, reply_sign), "message": (None, text)})
