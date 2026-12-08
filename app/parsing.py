@@ -129,7 +129,7 @@ def sales_days(orders: Any, sales: Any) -> list[dict]:
         if nm is None or len(day) != 10:
             return None
         return out.setdefault((nm, day), {
-            "nm_id": nm, "day": day, "article": r.get("supplierArticle"), "orders_qty": 0,
+            "nm_id": nm, "day": day, "article": r.get("supplierArticle"), "subject": r.get("subject"), "orders_qty": 0,
             "orders_sum": 0.0, "cancels": 0, "sales_qty": 0, "sales_sum": 0.0, "returns_qty": 0,
             "buyer_sum": 0.0, "fbs_qty": 0})
 
@@ -137,6 +137,7 @@ def sales_days(orders: Any, sales: Any) -> list[dict]:
         x = row(r)
         if x is None:
             continue
+        x["subject"] = x["subject"] or r.get("subject")
         x["orders_qty"] += 1
         x["orders_sum"] += r.get("priceWithDisc") or 0
         x["buyer_sum"] += r.get("finishedPrice") or 0  # цена для покупателя после СПП

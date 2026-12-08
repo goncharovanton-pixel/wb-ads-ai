@@ -43,6 +43,19 @@ class RuleRow(Base):
     window_days: Mapped[int] = mapped_column(Integer, default=7)  # за сколько дней берём статистику
 
 
+class TaxRate(Base):
+    """Налоговый режим и ставки магазина, действующие с даты valid_from (см. taxes.py)."""
+    __tablename__ = "tax_rates"
+    __table_args__ = (UniqueConstraint("seller_id", "valid_from"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    valid_from: Mapped[str] = mapped_column(String(10))
+    mode: Mapped[str] = mapped_column(String(10), default="usn6")
+    rate: Mapped[float] = mapped_column(Float, default=6.0)
+    vat_rate: Mapped[float] = mapped_column(Float, default=0.0)
+    base: Mapped[str] = mapped_column(String(10), default="revenue")
+
+
 class CostPrice(Base):
     """Себестоимость единицы товара, действующая с даты valid_from до следующей записи."""
     __tablename__ = "cost_prices"
@@ -74,6 +87,27 @@ class Product(Base):
     target_drr: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # своя цель ДРР, %; None — от себестоимости
     breakeven_drr: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     recommended_drr: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # цена от конкурентов (pricing.py)
+    price_strategy: Mapped[str] = mapped_column(String(20), default="monitor")
+    price_offset_rub: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    price_offset_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    min_margin_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    max_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+
+class Competitor(Base):
+    """Конкурент нашего товара: артикул WB и его цена на сайте (уже со СПП), внесённая вручную."""
+    __tablename__ = "competitors"
+    __table_args__ = (UniqueConstraint("seller_id", "nm_id", "comp_nm_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)  # наш товар
+    comp_nm_id: Mapped[int] = mapped_column(BigInteger)
+    title: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    site_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    price_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    note: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class Item(Base):
@@ -197,6 +231,7 @@ class SaleDay(Base):
     returns_qty: Mapped[int] = mapped_column(Integer, default=0)
     buyer_sum: Mapped[float] = mapped_column(Float, default=0.0)  # заплатили покупатели (после СПП), finishedPrice
     fbs_qty: Mapped[int] = mapped_column(Integer, default=0)  # заказы со склада продавца
+    subject: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)  # предмет WB: у каждого своя СПП
 
 
 class Stock(Base):

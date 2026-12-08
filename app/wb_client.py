@@ -213,3 +213,31 @@ class WBClient:
         WB из минусов убирает, поэтому сюда передаётся старый список плюс новые фразы."""
         await self._call("nq_set_minus", json={
             "advert_id": advert_id, "nm_id": nm_id, "norm_queries": norm_queries})
+
+
+# Категории токена: официальная проверка подключения GET /ping на домене каждой категории.
+# 200 — доступ есть, 401/403 — нет. «Нужна» — без неё не работает часть сервиса.
+SCOPES = {
+    "promotion": ("Продвижение", "https://advert-api.wildberries.ru/ping", "реклама и ставки", True),
+    "statistics": ("Статистика", "https://statistics-api.wildberries.ru/ping", "заказы, продажи, СПП", True),
+    "analytics": ("Аналитика", "https://seller-analytics-api.wildberries.ru/ping", "воронка, остатки своего склада", True),
+    "finance": ("Финансы", "https://finance-api.wildberries.ru/ping", "отчёт о реализации, прибыль", True),
+    "content": ("Контент", "https://content-api.wildberries.ru/ping", "характеристики карточек для подбора конкурентов", False),
+    "prices": ("Цены и скидки", "https://discounts-prices-api.wildberries.ru/ping", "видеть и менять цену", False),
+}
+
+
+async def check_scopes(token: str) -> dict:
+    """{ключ: True/False/None} — None, если WB не ответил (сеть, лимит)."""
+    import asyncio
+
+    async def one(url):
+        try:
+            async with httpx.AsyncClient(timeout=15) as http:
+                r = await http.get(url, headers={"Authorization": token})
+            return True if r.status_code == 200 else False if r.status_code in (401, 403) else None
+        except httpx.HTTPError:
+            return None
+    keys = list(SCOPES)
+    res = await asyncio.gather(*(one(SCOPES[k][1]) for k in keys))
+    return dict(zip(keys, res))

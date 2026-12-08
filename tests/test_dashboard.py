@@ -53,3 +53,16 @@ def test_profit_by_day_uses_cost_of_that_day():
     margin = lambda day: 300.0 if day < "2026-12-05" else 210.0  # себестоимость выросла на 90 ₽ с 05.12
     r = build(sales, [], {1: margin}, 7, TODAY, None)
     assert r["current"][0]["profit"] == 300 and r["current"][-1]["profit"] == 210
+
+
+def test_spp_by_subject_and_alerts():
+    from app.dashboard import spp_alerts, spp_by_subject
+    s = lambda subj, day, price, paid: {"nm_id": 1, "day": day, "subject": subj, "orders_qty": 1, "orders_sum": price, "buyer_sum": paid}
+    sales = [s("Свечи", "2026-12-08", 1000, 800), s("Свечи", "2026-12-01", 1000, 750),
+             s("Коробки", "2026-12-08", 500, 400), s("Коробки", "2026-12-01", 500, 400)]
+    cur = ["2026-12-0%d" % i for i in range(2, 9)]
+    rows = {r["subject"]: r for r in spp_by_subject(sales, cur, ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01"])}
+    assert rows["Свечи"]["spp"] == 20.0 and rows["Свечи"]["spp_prev"] == 25.0 and rows["Свечи"]["delta"] == -5.0
+    assert rows["Коробки"]["delta"] == 0.0 and rows["Свечи"]["series"][-1] == 20.0
+    alerts = spp_alerts(list(rows.values()))
+    assert len(alerts) == 1 and "Свечи" in alerts[0] and "упала на 5" in alerts[0]

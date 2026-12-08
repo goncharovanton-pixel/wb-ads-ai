@@ -14,14 +14,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, cluster_runner, costs, dashboard, finance, finance_runner, manager, runner, sales_runner, supply
+from . import advisor, backup, cluster_runner, costs, dashboard, finance, finance_runner, manager, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
-from .crypto import encrypt
+from .crypto import decrypt, encrypt
 from .db import engine, get_session
-from .models import (AdDay, Base, BidChange, Cluster, ClusterAction, ClusterConfig, CostPrice, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .models import (AdDay, Base, BidChange, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -64,8 +64,9 @@ def _ensure_columns(conn):
         "products": {"ai_enabled": f"BOOLEAN DEFAULT {false}",
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
                      "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
-                     "recommended_drr": "FLOAT"},
-        "sale_days": {"buyer_sum": "FLOAT DEFAULT 0", "fbs_qty": "INTEGER DEFAULT 0"},
+                     "recommended_drr": "FLOAT", "price_strategy": "VARCHAR(20) DEFAULT 'monitor'",
+                     "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT"},
+        "sale_days": {"buyer_sum": "FLOAT DEFAULT 0", "fbs_qty": "INTEGER DEFAULT 0", "subject": "VARCHAR(200)"},
         "stocks": {"wb_quantity": "INTEGER", "mp_quantity": "INTEGER", "balance_sum": "FLOAT"},
         "ad_days": {"views": "INTEGER DEFAULT 0", "clicks": "INTEGER DEFAULT 0", "orders": "INTEGER DEFAULT 0",
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
@@ -385,6 +386,37 @@ async def patch_seller(seller_id: int, body: SellerPatch, session: AsyncSession 
     return as_dict(seller)
 
 
+class TokenIn(BaseModel):
+    token: str = Field(min_length=20, max_length=2000)
+
+
+def _scopes_out(res: dict) -> list[dict]:
+    return [{"key": k, "name": v[0], "for": v[2], "required": v[3], "ok": res.get(k)} for k, v in wb_client.SCOPES.items()]
+
+
+@app.get("/api/sellers/{seller_id}/token", dependencies=[Depends(owner)])
+async def token_scopes(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Какие категории доступа есть у сохранённого токена. Сам токен не отдаётся."""
+    seller = await seller_or_404(seller_id, session)
+    return {"scopes": _scopes_out(await wb_client.check_scopes(decrypt(seller.token_enc)))}
+
+
+@app.put("/api/sellers/{seller_id}/token", dependencies=[Depends(owner)])
+async def replace_token(seller_id: int, body: TokenIn, session: AsyncSession = Depends(get_session)):
+    """Заменить токен WB. Сначала проверяем доступы нового: без обязательных категорий не сохраняем."""
+    seller = await seller_or_404(seller_id, session)
+    tok = body.token.strip()
+    res = await wb_client.check_scopes(tok)
+    missing = [wb_client.SCOPES[k][0] for k, v in res.items() if wb_client.SCOPES[k][3] and v is False]
+    if all(v is False for v in res.values()):
+        raise HTTPException(422, "WB не принял токен ни для одной категории — проверьте, что скопирован весь токен")
+    if missing:
+        raise HTTPException(422, "В новом токене нет обязательных категорий: " + ", ".join(missing) + ". Токен не сохранён.")
+    seller.token_enc = encrypt(tok)
+    await session.commit()
+    return {"ok": True, "scopes": _scopes_out(res)}
+
+
 @app.delete("/api/sellers/{seller_id}", dependencies=[Depends(owner)])
 async def delete_seller(seller_id: int, session: AsyncSession = Depends(get_session)):
     seller = await seller_or_404(seller_id, session)
@@ -534,7 +566,8 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
     sale_rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()
     sales = [{"nm_id": r.nm_id, "day": r.day, "orders_qty": r.orders_qty, "orders_sum": r.orders_sum,
               "sales_qty": r.sales_qty, "sales_sum": r.sales_sum, "returns_qty": r.returns_qty,
-              "buyer_sum": r.buyer_sum or 0, "fbs_qty": r.fbs_qty or 0, "cancels": r.cancels} for r in sale_rows]
+              "buyer_sum": r.buyer_sum or 0, "fbs_qty": r.fbs_qty or 0, "cancels": r.cancels, "subject": r.subject}
+             for r in sale_rows]
     ad_rows = (await session.scalars(select(AdDay).where(AdDay.seller_id == seller_id))).all()
     ads = [{"nm_id": a.nm_id, "day": a.day, "spend": a.spend, "views": a.views or 0, "clicks": a.clicks or 0,
             "orders": a.orders or 0} for a in ad_rows]
@@ -561,6 +594,10 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
         if p["nm_id"] in info and (p.get("orders_qty_30") or 0) >= sales_runner.BUYOUT_MIN_ORDERS:
             info[p["nm_id"]]["buyout_pct"] = p.get("buyout_pct_30")
     out["products"] = dashboard.products_table(sales, ads, funnel, margins, stocks, info, cur, prev)
+    out["spp_subjects"] = dashboard.spp_by_subject(sales, [r["day"] for r in out["current"]], [r["day"] for r in out["previous"]])
+    week = [(runner.msk_now().date() - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+    prev_week = [(runner.msk_now().date() - timedelta(days=i)).isoformat() for i in range(13, 6, -1)]
+    spp_week = dashboard.spp_by_subject(sales, week, prev_week)
     out["heatmap"] = dashboard.heatmap(sales, [r["day"] for r in out["current"]], 20, info)
     out["regions"] = dashboard.regions([{"day": r.day, "okrug": r.okrug, "region": r.region, "orders_qty": r.orders_qty,
                                           "orders_sum": r.orders_sum, "fbs_qty": r.fbs_qty} for r in (await session.scalars(
@@ -576,7 +613,7 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
         if priced:
             out["stock"]["cost_value"] = round(sum((stocks.get(nm, {}).get("quantity") or 0) * c for nm, c in priced.items()), 2)
             out["stock"]["cost_covered"] = sum(1 for nm in priced if stocks.get(nm, {}).get("quantity"))
-    out["alerts"] = digest["alerts"]
+    out["alerts"] = dashboard.spp_alerts(spp_week) + digest["alerts"]
     out["stock_total"] = digest["stock_total"]
     out["out_of_stock"] = sum(1 for p in digest["products"] if (p.get("stock") or 0) == 0 and (p.get("orders_qty_30") or 0) > 0)
     out["low_stock"] = sorted(
@@ -605,7 +642,8 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
         # хранение и штрафы WB часто начисляет на магазин целиком (без товара) — их тоже считаем
         "storage": round((t.get("storage") or 0) + (fin["shop_costs"].get("storage") or 0), 2),
         "penalty": round((t.get("penalty") or 0) + (fin["shop_costs"].get("penalty") or 0), 2), "cogs": t.get("cogs"), "profit": t.get("profit"),
-        "margin_pct": t.get("margin_pct"),
+        "margin_pct": t.get("margin_pct"), "tax": t.get("tax"), "tax_label": t.get("tax_label"),
+        "tax_pct_profit": t.get("tax_pct_profit"), "tax_pct_revenue": t.get("tax_pct_revenue"),
         "roi": round(t["profit"] / t["cogs"] * 100, 1) if t.get("cogs") and not fin["missing_cost"] else None,
         "net_qty": net}
     out["missing_cost"] = len(fin["missing_cost"])
@@ -634,10 +672,25 @@ async def economics_view(seller_id: int, session: AsyncSession = Depends(get_ses
         h["n"] += 1
         if c.valid_from <= today and (h["from"] is None or c.valid_from > h["from"]):
             h["from"] = c.valid_from
+    spp_map, subjects = await _spp_now(session, seller_id)
     for r in rows:
         h = hist.get(r["nm_id"], {})
         r["cost_from"], r["cost_versions"] = h.get("from"), h.get("n", 0)
-    return {**meta, "products": rows}
+        r["subject"] = subjects.get(r["nm_id"])
+        r["spp"] = spp_map.get(r["subject"])
+        r["buyer_price"] = round(r["price"] * (1 - r["spp"] / 100)) if r.get("price") and r["spp"] is not None else None
+    return {**meta, "products": rows, "spp_subjects": spp_map}
+
+
+async def _spp_now(session, seller_id: int) -> tuple[dict[str, float], dict[int, str]]:
+    """СПП по категориям за последние 7 дней и категория каждого товара."""
+    today = runner.msk_now().date()
+    week = [(today - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+    rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()
+    subjects = {r.nm_id: r.subject for r in rows if r.subject}
+    sales = [{"nm_id": r.nm_id, "day": r.day, "subject": r.subject, "orders_qty": r.orders_qty,
+              "orders_sum": r.orders_sum, "buyer_sum": r.buyer_sum or 0} for r in rows if r.day >= week[0]]
+    return {x["subject"]: x["spp"] for x in dashboard.spp_by_subject(sales, week, []) if x["spp"] is not None}, subjects
 
 
 async def _all_products(session, seller_id: int) -> list[dict]:
@@ -733,6 +786,59 @@ async def put_costs(seller_id: int, body: CostsIn, session: AsyncSession = Depen
     await seller_or_404(seller_id, session)
     await _save_costs(session, seller_id, body.costs, body.targets, _cost_day(body.valid_from))
     return {"updated": len(set(body.costs) | set(body.targets))}
+
+
+class TaxIn(BaseModel):
+    valid_from: date
+    mode: str = Field(pattern="^(none|usn6|usn15|ausn8|ausn20|osno)$")
+    rate: float = Field(ge=0, le=50)
+    vat_rate: float = Field(default=0, ge=0, le=30)
+    base: str = Field(default="revenue", pattern="^(revenue|for_pay)$")
+
+
+@app.get("/api/sellers/{seller_id}/taxes", dependencies=[Depends(owner)])
+async def get_taxes(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    rows = (await session.scalars(select(TaxRate).where(TaxRate.seller_id == seller_id)
+                                  .order_by(TaxRate.valid_from.desc()))).all()
+    today = runner.msk_now().date().isoformat()
+    current = next((r for r in rows if r.valid_from <= today), None)
+    return {"modes": taxes.MODES, "defaults": taxes.DEFAULT_RATE, "bases": taxes.BASES, "vat_rates": taxes.VAT_RATES,
+            "hints": taxes.HINTS, "no_vat": taxes.NO_VAT, "on_turnover": taxes.ON_TURNOVER,
+            "current": as_dict(current) if current else None,
+            "history": [as_dict(r) for r in rows]}
+
+
+@app.put("/api/sellers/{seller_id}/taxes", dependencies=[Depends(owner)])
+async def put_tax(seller_id: int, body: TaxIn, session: AsyncSession = Depends(get_session)):
+    """Режим и ставки с даты valid_from. Та же дата — запись заменяется; прошлые периоды не меняются."""
+    await seller_or_404(seller_id, session)
+    if body.valid_from.year < 2015 or body.valid_from > runner.msk_now().date() + timedelta(days=366):
+        raise HTTPException(422, "Дата вне допустимого диапазона")
+    err = taxes.check(body.model_dump())
+    if err:
+        raise HTTPException(422, err)
+    day = body.valid_from.isoformat()
+    row = await session.scalar(select(TaxRate).where(TaxRate.seller_id == seller_id, TaxRate.valid_from == day))
+    if row is None:
+        row = TaxRate(seller_id=seller_id, valid_from=day)
+        session.add(row)
+    row.mode, row.rate, row.vat_rate, row.base = body.mode, body.rate, body.vat_rate, body.base
+    await session.commit()
+    await finance_runner.update_economics(session, seller_id)
+    return as_dict(row)
+
+
+@app.delete("/api/sellers/{seller_id}/taxes/{entry_id}", dependencies=[Depends(owner)])
+async def delete_tax(seller_id: int, entry_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    row = await session.get(TaxRate, entry_id)
+    if row is None or row.seller_id != seller_id:
+        raise HTTPException(404, "Запись не найдена")
+    await session.delete(row)
+    await session.commit()
+    await finance_runner.update_economics(session, seller_id)
+    return {"ok": True}
 
 
 @app.get("/api/sellers/{seller_id}/costs/history", dependencies=[Depends(owner)])
@@ -849,11 +955,171 @@ async def supply_advice(seller_id: int, cover: int = 30, session: AsyncSession =
         raise HTTPException(502, str(e))
 
 
+# ---------- цены и конкуренты ----------
+
+PRICE_OWNER_ONLY = ("floor", "margin", "margin_now")
+
+
+async def _pricing(session, seller_id: int) -> dict:
+    """Наша цена и СПП за 7 дней, конкуренты, экономика и рекомендация цены по каждому товару."""
+    today = runner.msk_now().date()
+    since = (today - timedelta(days=6)).isoformat()
+    sale_rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()
+    stock_rows = (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all()
+    info = _product_info(sale_rows, stock_rows)
+    price: dict[int, list] = {}
+    for r in sale_rows:
+        if r.day >= since and r.orders_qty:
+            x = price.setdefault(r.nm_id, [0, 0.0])
+            x[0] += r.orders_qty
+            x[1] += r.orders_sum
+    spp_map, subjects = await _spp_now(session, seller_id)
+    _, econ_rows = await finance_runner.economics_rows(session, seller_id)
+    econ = {r["nm_id"]: r for r in econ_rows}
+    tax = (await finance_runner.tax_book(session, seller_id)).at(today.isoformat())
+    rule = await runner.get_rule(session, seller_id)
+    products = {p.nm_id: p for p in (await session.scalars(select(Product).where(Product.seller_id == seller_id))).all()}
+    comps: dict[int, list] = {}
+    for c in (await session.scalars(select(Competitor).where(Competitor.seller_id == seller_id)
+                                    .order_by(Competitor.site_price))).all():
+        comps.setdefault(c.nm_id, []).append({"id": c.id, "comp_nm_id": c.comp_nm_id, "title": c.title,
+                                              "site_price": c.site_price, "price_at": c.price_at, "note": c.note})
+    out = []
+    for nm in sorted(set(price) | set(comps), key=lambda n: -(price.get(n, [0, 0])[1])):
+        p, e = products.get(nm), econ.get(nm) or {}
+        our = round(price[nm][1] / price[nm][0]) if nm in price else None
+        subject = subjects.get(nm)
+        econ_in = {"pay_ratio": (e["for_pay_unit"] / e["price"]) if e.get("price") and e.get("for_pay_unit") else None,
+                   "wb_costs_unit": e.get("wb_costs_unit"), "cost": p.cost_price if p else None}
+        drr = (p.target_drr if p and p.target_drr is not None else e.get("recommended_drr")) or rule.target_drr
+        prule = {"strategy": p.price_strategy if p and p.price_strategy else "monitor",
+                 "offset_rub": p.price_offset_rub if p else None, "offset_pct": p.price_offset_pct if p else None,
+                 "min_margin_pct": p.min_margin_pct if p and p.min_margin_pct is not None else 10.0,
+                 "max_price": p.max_price if p else None}
+        rec = pricing.recommend(our, spp_map.get(subject), comps.get(nm, []), prule, econ_in, tax, drr)
+        out.append({"nm_id": nm, "article": (info.get(nm) or {}).get("article"), "abc": (info.get(nm) or {}).get("abc"),
+                    "subject": subject, "spp": spp_map.get(subject), "orders_7": price.get(nm, [0])[0],
+                    "rule": prule, "drr_target": drr, "competitors": comps.get(nm, []), **rec})
+    return {"strategies": pricing.STRATEGIES, "tax_label": taxes.label(tax), "spp": spp_map, "products": out}
+
+
+@app.get("/api/sellers/{seller_id}/pricing")
+async def pricing_view(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    out = await _pricing(session, seller_id)
+    if not user.is_owner:  # менеджер видит цены и конкурентов, но не маржу и экономическую границу
+        for p in out["products"]:
+            for k in PRICE_OWNER_ONLY:
+                p[k] = None
+    return out
+
+
+class CompetitorIn(BaseModel):
+    nm_id: int  # наш товар
+    comp: str = Field(min_length=3, max_length=500)  # артикул WB конкурента или ссылка на карточку
+    site_price: Optional[float] = Field(default=None, gt=0, le=10_000_000)
+    title: Optional[str] = Field(default=None, max_length=300)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+def _comp_nm(text_: str) -> int:
+    import re
+    m = re.search(r"/catalog/(\d{5,12})", text_) or re.fullmatch(r"\s*(\d{5,12})\s*", text_)
+    if not m:
+        raise HTTPException(422, "Нужен артикул WB (5–12 цифр) или ссылка вида wildberries.ru/catalog/123456/detail.aspx")
+    return int(m.group(1))
+
+
+@app.post("/api/sellers/{seller_id}/competitors", dependencies=[Depends(auth)])
+async def add_competitor(seller_id: int, body: CompetitorIn, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    comp = _comp_nm(body.comp)
+    if comp == body.nm_id:
+        raise HTTPException(422, "Это ваш же товар")
+    row = await session.scalar(select(Competitor).where(Competitor.seller_id == seller_id, Competitor.nm_id == body.nm_id,
+                                                        Competitor.comp_nm_id == comp))
+    if row is None:
+        row = Competitor(seller_id=seller_id, nm_id=body.nm_id, comp_nm_id=comp)
+        session.add(row)
+    if body.site_price is not None:
+        row.site_price, row.price_at = body.site_price, now()
+    row.title = body.title or row.title
+    row.note = body.note or row.note
+    await session.commit()
+    return as_dict(row)
+
+
+class CompetitorPatch(BaseModel):
+    site_price: Optional[float] = Field(default=None, gt=0, le=10_000_000)
+    title: Optional[str] = Field(default=None, max_length=300)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+@app.put("/api/sellers/{seller_id}/competitors/{cid}", dependencies=[Depends(auth)])
+async def patch_competitor(seller_id: int, cid: int, body: CompetitorPatch, session: AsyncSession = Depends(get_session)):
+    row = await session.get(Competitor, cid)
+    if row is None or row.seller_id != seller_id:
+        raise HTTPException(404, "Конкурент не найден")
+    if body.site_price is not None and body.site_price != row.site_price:
+        row.site_price, row.price_at = body.site_price, now()
+    if body.title is not None:
+        row.title = body.title
+    if body.note is not None:
+        row.note = body.note
+    await session.commit()
+    return as_dict(row)
+
+
+@app.delete("/api/sellers/{seller_id}/competitors/{cid}", dependencies=[Depends(auth)])
+async def delete_competitor(seller_id: int, cid: int, session: AsyncSession = Depends(get_session)):
+    row = await session.get(Competitor, cid)
+    if row is None or row.seller_id != seller_id:
+        raise HTTPException(404, "Конкурент не найден")
+    await session.delete(row)
+    await session.commit()
+    return {"ok": True}
+
+
+class PriceRuleIn(BaseModel):
+    nm_id: int
+    strategy: str = Field(pattern="^(monitor|below_min|below_avg|match_min)$")
+    offset_rub: Optional[float] = Field(default=None, ge=0, le=100000)
+    offset_pct: Optional[float] = Field(default=None, ge=0, le=50)
+    min_margin_pct: Optional[float] = Field(default=None, ge=0, le=90)
+    max_price: Optional[float] = Field(default=None, gt=0)
+
+
+@app.put("/api/sellers/{seller_id}/price-rule", dependencies=[Depends(owner)])
+async def put_price_rule(seller_id: int, body: PriceRuleIn, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    p = await session.scalar(select(Product).where(Product.seller_id == seller_id, Product.nm_id == body.nm_id))
+    if p is None:
+        p = Product(seller_id=seller_id, nm_id=body.nm_id)
+        session.add(p)
+    p.price_strategy, p.price_offset_rub, p.price_offset_pct = body.strategy, body.offset_rub, body.offset_pct
+    p.min_margin_pct, p.max_price = body.min_margin_pct, body.max_price
+    await session.commit()
+    return {"ok": True}
+
+
+@app.post("/api/sellers/{seller_id}/pricing-advice", dependencies=[Depends(owner)])
+async def pricing_advice(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    try:
+        return {"text": await advisor.pricing_advice(await _pricing(session, seller_id))}
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
 @app.post("/api/sellers/{seller_id}/drr-advice", dependencies=[Depends(owner)])
 async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session)):
     """ИИ-менеджер предлагает цели ДРР по товарам на основе посчитанной юнит-экономики."""
     await seller_or_404(seller_id, session)
     meta, rows = await finance_runner.economics_rows(session, seller_id)
+    spp_map, subjects = await _spp_now(session, seller_id)
+    for r in rows:
+        r["subject"] = subjects.get(r["nm_id"])
+        r["spp"] = spp_map.get(r["subject"])
     try:
         return {"text": await advisor.drr_advice(rows, meta["profit_share"])}
     except Exception as e:
@@ -999,6 +1265,8 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
     await seller_or_404(seller_id, session)
     digest = await sales_runner.get_digest(session, seller_id)
     plan = await _supply_plan(session, seller_id, 30)
+    spp_map, _ = await _spp_now(session, seller_id)
+    digest["spp_by_category_7d"] = spp_map
     digest["supply_30d"] = {"fbs_share": plan["fbs_share"], "shop_okrugs": plan["shop_okrugs"], "totals": plan["totals"],
                             "products": [{k: r[k] for k in ("nm_id", "article", "abc", "per_day", "stock_wb", "stock_mp",
                                                             "days_left", "ship_to_wb", "lack", "split")}

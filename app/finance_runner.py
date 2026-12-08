@@ -3,10 +3,10 @@ from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from . import economics, finance
+from . import economics, finance, taxes
 from .cost_history import CostBook
 from .crypto import decrypt
-from .models import AdDay, CostPrice, FinanceDay, Product, RuleRow, SaleDay, Seller
+from .models import AdDay, CostPrice, FinanceDay, TaxRate, Product, RuleRow, SaleDay, Seller
 from .wb_client import WBClient
 
 HISTORY_DAYS = 90
@@ -32,6 +32,12 @@ async def sync_finance(session, seller: Seller, min_interval_hours: float = 0) -
 ECON_DAYS = 30
 
 
+async def tax_book(session, seller_id: int) -> taxes.TaxBook:
+    return taxes.TaxBook({"valid_from": t.valid_from, "mode": t.mode, "rate": t.rate, "vat_rate": t.vat_rate,
+                          "base": t.base} for t in (await session.scalars(
+                              select(TaxRate).where(TaxRate.seller_id == seller_id))).all())
+
+
 async def cost_book(session, seller_id: int) -> CostBook:
     return CostBook((c.nm_id, c.valid_from, c.cost) for c in (await session.scalars(
         select(CostPrice).where(CostPrice.seller_id == seller_id))).all())
@@ -42,12 +48,13 @@ async def economics_rows(session, seller_id: int) -> tuple[dict, list[dict]]:
     rule = await session.get(RuleRow, seller_id)
     share = rule.profit_share if rule else 30.0
     report = await get_report(session, seller_id, ECON_DAYS)
+    tax_now = (await tax_book(session, seller_id)).at(date.today().isoformat())
     products = {p.nm_id: p for p in (await session.scalars(
         select(Product).where(Product.seller_id == seller_id))).all()}
     rows = []
     for p in report["products"]:
         prod = products.get(p["nm_id"])
-        econ = economics.unit_economics(p, prod.cost_price if prod else None, share)
+        econ = economics.unit_economics(p, prod.cost_price if prod else None, share, tax_now)
         target, source = economics.target_drr(econ, prod.target_drr if prod else None)
         rows.append({**econ, "nm_id": p["nm_id"], "article": p["article"], "abc": p["abc_revenue"],
                      "revenue": p["revenue"], "ads": p["ads"], "fact_drr": p["drr_pct"],
@@ -55,7 +62,7 @@ async def economics_rows(session, seller_id: int) -> tuple[dict, list[dict]]:
                      "target_drr": target, "target_source": source,
                      "buyout_pct": prod.buyout_pct if prod else None,
                      "stock_days": prod.stock_days if prod else None})
-    return {"profit_share": share, "period": report["period"]}, rows
+    return {"profit_share": share, "period": report["period"], "tax_label": taxes.label(tax_now)}, rows
 
 
 async def update_economics(session, seller_id: int) -> int:
@@ -85,7 +92,14 @@ async def get_report(session, seller_id: int, days: int = 30) -> dict:
         ads[a.nm_id] = ads.get(a.nm_id, 0.0) + a.spend
     articles = {s.nm_id: s.article for s in (await session.scalars(
         select(SaleDay).where(SaleDay.seller_id == seller_id))).all() if s.article}
-    report = finance.profit_report(fin, costs, ads, articles)
+    report = finance.profit_report(fin, costs, ads, articles, await tax_book(session, seller_id))
+    # сравнение режимов на тех же продажах: сколько налогов и прибыли было бы при каждом
+    compare = []
+    for pr in taxes.PRESETS:
+        t = finance.profit_report(fin, costs, ads, articles, taxes.TaxBook([{"valid_from": "2000-01-01", "base": "revenue", **pr}]))["totals"]
+        compare.append({**pr, "label": taxes.label(pr), "tax": t["tax"], "vat": t["vat"], "profit": t["profit"],
+                        "tax_pct_revenue": t["tax_pct_revenue"], "tax_pct_profit": t["tax_pct_profit"]})
+    report["tax_compare"] = compare
     report["period"] = {"days": days, "from": since, "to": date.today().isoformat(),
                         "last_report_day": max((r["day"] for r in fin), default=None)}
     return report

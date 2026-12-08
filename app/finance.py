@@ -5,6 +5,8 @@
 """
 from typing import Any, Optional
 
+from . import taxes
+
 AMOUNT_FIELDS = {  # наше поле -> варианты имени в отчёте WB (нормализованные)
     "retail": ("retailamount",),                    # продажа по цене покупателя
     "for_pay": ("ppvzforpay", "forpay"),            # к перечислению продавцу
@@ -88,7 +90,7 @@ def abc(values: dict[Any, float], a: float = 80.0, b: float = 95.0) -> dict[Any,
 
 
 def profit_report(days: list[dict], costs, ads: dict[int, float],
-                  articles: Optional[dict[int, str]] = None) -> dict:
+                  articles: Optional[dict[int, str]] = None, tax_book=None) -> dict:
     """days — агрегаты report_days за период; ads — расход на рекламу за период.
     costs — себестоимость единицы: словарь «товар -> цена» или CostBook (история: цена на день продажи).
 
@@ -99,7 +101,14 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
     cost_at = costs.at if hasattr(costs, "at") else (lambda nm, day: costs.get(nm))
     by_nm: dict[int, dict] = {}
     cogs_by_nm: dict[int, float] = {}
+    tax_by_nm: dict[int, float] = {}
+    vat_by_nm: dict[int, float] = {}
+    last_day = max((d.get("day") or "" for d in days), default="")
     for d in days:
+        if d["nm_id"] and tax_book:  # налоги с оборота — по ставке дня продажи
+            t, v = taxes.turnover(tax_book.at(d.get("day") or ""), d.get("retail") or 0, d.get("for_pay") or 0)
+            tax_by_nm[d["nm_id"]] = tax_by_nm.get(d["nm_id"], 0.0) + t
+            vat_by_nm[d["nm_id"]] = vat_by_nm.get(d["nm_id"], 0.0) + v
         if d["nm_id"] and (d.get("sales_qty") or d.get("returns_qty")):
             c = cost_at(d["nm_id"], d.get("day") or "")
             if c is not None:
@@ -127,7 +136,8 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
         wb_fee = x["retail"] - x["for_pay"]
         expenses = sum(x[k] for k in EXPENSE_FIELDS)
         ad = ads.get(nm, 0.0)
-        profit = x["for_pay"] - expenses - cogs - ad
+        tax = tax_by_nm.get(nm, 0.0) + vat_by_nm.get(nm, 0.0)
+        profit = x["for_pay"] - expenses - cogs - ad - tax
         products.append({
             "nm_id": nm, "article": x["article"] or (articles or {}).get(nm),
             "sales_qty": x["sales_qty"], "returns_qty": x["returns_qty"], "net_qty": net_qty,
@@ -138,7 +148,7 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
             "logistics": round(x["logistics"], 2), "rebill": round(x["rebill"], 2), "storage": round(x["storage"], 2),
             "penalty": round(x["penalty"], 2), "deduction": round(x["deduction"], 2),
             "acceptance": round(x["acceptance"], 2), "ads": round(ad, 2), "cost_price": cost,
-            "cogs": round(cogs, 2), "profit": round(profit, 2) if cost is not None or not net_qty else None,
+            "cogs": round(cogs, 2), "tax": round(tax, 2), "vat": round(vat_by_nm.get(nm, 0.0), 2), "profit": round(profit, 2) if cost is not None or not net_qty else None,
             "profit_per_unit": round(profit / net_qty, 2) if net_qty > 0 and cost is not None else None,
             "margin_pct": round(profit / x["retail"] * 100, 1) if x["retail"] and cost is not None else None,
             "drr_pct": round(ad / x["retail"] * 100, 1) if x["retail"] else None,
@@ -152,10 +162,24 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
     shop_costs = {k: round(shop[k], 2) for k in EXPENSE_FIELDS} if shop else {}
     shop_extra = sum(shop_costs.values()) - (shop["for_pay"] if shop else 0)
     totals = {k: round(sum(p[k] or 0 for p in products), 2)
-              for k in ("revenue", "for_pay", "wb_fee", *EXPENSE_FIELDS, "ads", "cogs")}
+              for k in ("revenue", "for_pay", "wb_fee", *EXPENSE_FIELDS, "ads", "cogs", "tax", "vat")}
     totals["net_qty"] = sum(p["net_qty"] for p in products)
     products_profit = sum(p["profit"] or 0 for p in products)
-    totals["profit"] = round(products_profit - shop_extra, 2)
+    before = products_profit - shop_extra
+    # налог с прибыли (УСН 15 %, ОСНО) — на итог периода, по режиму на его последний день
+    setting = tax_book.at(last_day) if tax_book else None
+    income = totals["revenue"] - totals["vat"]
+    totals["tax_profit"] = round(taxes.on_profit(setting, before, income), 2)
+    totals["tax"] = round(totals["tax"] + totals["tax_profit"], 2)
+    totals["profit_before_tax"] = round(before + totals["tax"] - totals["tax_profit"], 2)
+    totals["profit"] = round(before - totals["tax_profit"], 2)
+    totals["tax_label"] = taxes.label(setting)
+    totals["tax_mode"] = setting["mode"] if setting else None
+    totals["tax_vat_rate"] = (setting.get("vat_rate") or 0.0) if setting else 0.0
+    totals["tax_turnover"] = round(totals["tax"] - totals["vat"] - totals["tax_profit"], 2)  # УСН/АУСН «Доходы»
+    pbt = totals["profit_before_tax"]
+    totals["tax_pct_revenue"] = round(totals["tax"] / totals["revenue"] * 100, 1) if totals["revenue"] else None
+    totals["tax_pct_profit"] = round(totals["tax"] / pbt * 100, 1) if pbt > 0 else None
     totals["margin_pct"] = round(totals["profit"] / totals["revenue"] * 100, 1) if totals["revenue"] else None
     return {"products": products, "totals": totals, "shop_costs": shop_costs,
             "missing_cost": sorted(missing_cost),

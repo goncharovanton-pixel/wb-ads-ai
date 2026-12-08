@@ -29,7 +29,9 @@ DRR_SYSTEM = (
     "из финансового отчёта WB и себестоимости: price — средняя цена продажи, margin_unit — прибыль с "
     "единицы до рекламы, breakeven_drr — ДРР, при котором реклама съедает всю прибыль, recommended_drr — "
     "расчётная цель (доля прибыли profit_share отдаётся рекламе), fact_drr — фактический ДРР за 30 дней, "
-    "abc — вклад в выручку, stock_days — на сколько дней хватит остатка, buyout_pct — выкуп. "
+    "abc — вклад в выручку, stock_days — на сколько дней хватит остатка, buyout_pct — выкуп, "
+    "tax_unit — налоги с оборота на единицу (уже вычтены из маржи), subject — категория WB, spp — СПП этой "
+    "категории за 7 дней (скидку оплачивает WB: на нашу выручку не влияет, но цена для покупателя = price × (1 − spp)). "
     "Задача: предложить владельцу цель ДРР по товарам. Правила: 1) цифры бери только из данных, "
     "ничего не выдумывай; 2) цель не выше breakeven_drr, кроме осознанного запуска новинки — тогда так и "
     "скажи и назови срок; 3) товары A с запасом остатка можно вести смелее, при stock_days < 7 — реклама "
@@ -41,8 +43,8 @@ DRR_SYSTEM = (
 
 
 async def drr_advice(rows: list[dict], profit_share: float) -> str:
-    keep = ("nm_id", "article", "abc", "revenue", "units", "price", "cost_price", "margin_unit", "margin_pct",
-            "breakeven_drr", "recommended_drr", "fact_drr", "manual_drr", "stock_days", "buyout_pct")
+    keep = ("nm_id", "article", "subject", "abc", "revenue", "units", "price", "spp", "cost_price", "tax_unit",
+            "margin_unit", "margin_pct", "breakeven_drr", "recommended_drr", "fact_drr", "manual_drr", "stock_days", "buyout_pct")
     data = [{k: r.get(k) for k in keep} for r in rows[:120]]
     payload = json.dumps({"profit_share": profit_share, "products": data}, ensure_ascii=False, default=str)
     return await llm.chat(DRR_SYSTEM, [{"role": "user", "content": payload}], max_tokens=3000)
@@ -75,6 +77,35 @@ async def supply_advice(plan: dict) -> str:
             "products": [{k: r.get(k) for k in keep} for r in plan["products"][:80]]}
     return await llm.chat(SUPPLY_SYSTEM, [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
                           max_tokens=6000)
+
+
+PRICING_SYSTEM = (
+    "Ты менеджер по ценам магазина на Wildberries. Сервис уже посчитал по каждому товару: our_price — наша цена "
+    "продавца (после нашей скидки, до СПП), our_site_price — цена у покупателя на сайте, spp — СПП категории "
+    "за 7 дней, comp_min / comp_avg — цены конкурентов на сайте (уже со СПП, внесены вручную), comp_min_seller — "
+    "оценка цены продавца у самого дешёвого конкурента (= цена на сайте / (1 − СПП), при равной СПП в категории), "
+    "floor — наша нижняя граница цены по экономике (покрывает цель ДРР drr_target и минимальную маржу), "
+    "price / site_price — рекомендованная цена продавца и цена на сайте, margin — маржа единицы до рекламы при ней, "
+    "margin_now — сейчас, change_pct — изменение цены, competitors — список с датой цены price_at. "
+    "Задача: объяснить владельцу, где цену стоит менять и где нет. Правила: 1) цифры только из данных, ничего не "
+    "выдумывай; 2) если цены конкурентов старше 3 дней — предупреди, что их надо обновить; 3) если конкурент "
+    "дешевле нашей нижней границы — не предлагай демпинг, предложи другое (отстройка карточкой, набор, реклама); "
+    "4) товары без себестоимости и без конкурентов перечисли одной строкой; 5) СПП оплачивает WB, разница СПП "
+    "между продавцами возможна — упоминай, когда это важно. Формат: вывод 2–3 предложения, таблица «Артикул | "
+    "наша цена на сайте | мин. у конкурентов | предлагаю (продавец / сайт) | маржа сейчас → после | почему» "
+    "по 15 главным товарам, затем 3 действия. По-русски, компактно."
+)
+
+
+async def pricing_advice(data: dict) -> str:
+    keep = ("nm_id", "article", "abc", "subject", "spp", "orders_7", "our_price", "our_site_price", "comp_min",
+            "comp_avg", "comp_count", "comp_min_seller", "floor", "price", "site_price", "margin", "margin_now",
+            "change_pct", "drr_target", "reason", "rule")
+    rows = [dict({k: p.get(k) for k in keep}, competitors=[{"comp_nm_id": c["comp_nm_id"], "site_price": c["site_price"],
+                                                           "price_at": c["price_at"]} for c in p["competitors"][:10]])
+            for p in data["products"][:60]]
+    payload = json.dumps({"tax": data["tax_label"], "products": rows}, ensure_ascii=False, default=str)
+    return await llm.chat(PRICING_SYSTEM, [{"role": "user", "content": payload}], max_tokens=5000)
 
 
 async def advise(items: list[dict], decisions: list[dict], rule: dict) -> str:

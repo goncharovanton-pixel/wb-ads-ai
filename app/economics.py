@@ -4,7 +4,7 @@
   цена            = выручка по цене покупателя / (продажи − возвраты)
   к перечислению  = сколько WB перечислил / штуки
   расходы WB      = логистика + возмещение перевозки + хранение + приёмка + штрафы (на штуку)
-  маржа до рекламы = к перечислению − расходы WB − себестоимость
+  маржа до рекламы = к перечислению − расходы WB − себестоимость − налоги с оборота (УСН «Доходы», НДС)
   ДРР безубыточности = маржа до рекламы / цена: при таком ДРР реклама съедает всю прибыль
   рекомендуемый ДРР  = ДРР безубыточности × доля прибыли, которую отдаём рекламе
 
@@ -13,11 +13,13 @@
 """
 from typing import Optional
 
+from . import taxes
+
 UNIT_COSTS = ("logistics", "rebill", "storage", "acceptance", "penalty")
 MIN_UNITS = 3  # меньше — цена и расходы на единицу слишком случайны
 
 
-def unit_economics(p: dict, cost: Optional[float], profit_share: float) -> dict:
+def unit_economics(p: dict, cost: Optional[float], profit_share: float, tax: Optional[dict] = None) -> dict:
     """p — строка товара из finance.profit_report. Возвращает показатели на единицу.
 
     Поля None, если посчитать нельзя: мало продаж или не указана себестоимость.
@@ -25,18 +27,20 @@ def unit_economics(p: dict, cost: Optional[float], profit_share: float) -> dict:
     n = p.get("net_qty") or 0
     out = {"units": n, "price": None, "for_pay_unit": None, "wb_costs_unit": None, "cost_price": cost,
            "margin_unit": None, "margin_pct": None, "breakeven_drr": None, "recommended_drr": None,
-           "reason": None}
+           "tax_unit": None, "reason": None}
     if n < MIN_UNITS:
         out["reason"] = f"Мало продаж за период ({n} шт.): экономику не считаю"
         return out
     price = p["revenue"] / n
     for_pay = p["for_pay"] / n
     wb_costs = sum(p.get(k) or 0.0 for k in UNIT_COSTS) / n
-    out.update(price=round(price, 2), for_pay_unit=round(for_pay, 2), wb_costs_unit=round(wb_costs, 2))
+    t, v = taxes.turnover(tax, price, for_pay)  # налоги с оборота на единицу: УСН «Доходы» и НДС
+    out.update(price=round(price, 2), for_pay_unit=round(for_pay, 2), wb_costs_unit=round(wb_costs, 2),
+               tax_unit=round(t + v, 2))
     if cost is None:
         out["reason"] = "Не указана себестоимость"
         return out
-    margin = for_pay - wb_costs - cost
+    margin = for_pay - wb_costs - cost - t - v
     out["margin_unit"] = round(margin, 2)
     if price > 0:
         out["margin_pct"] = round(margin / price * 100, 1)

@@ -144,6 +144,7 @@ def revenue_structure(totals: dict, shop_costs: dict) -> dict:
         ("other", "Хранение, приёмка, штрафы", sum((totals.get(k) or 0) + (sc.get(k) or 0)
                                                    for k in ("storage", "acceptance", "penalty"))),
         ("deduction", "Удержания WB", (totals.get("deduction") or 0) + (sc.get("deduction") or 0)),
+        ("tax", "Налоги", totals.get("tax") or 0),
     ]
     spent = sum(v for _, _, v in parts)
     rows = [{"key": k, "label": label, "value": round(v, 2),
@@ -256,3 +257,47 @@ def regions(rows: list[dict], start: str, end: str) -> dict:
     return {"total": total, "okrugs": out,
             "top_regions": [{"region": k, "orders_qty": v, "share": _ratio(v, total)}
                             for k, v in sorted(reg.items(), key=lambda kv: -kv[1])[:10]]}
+
+
+SPP_ALERT_PP = 3.0  # изменение СПП категории неделя к неделе, о котором стоит предупредить
+
+
+def spp_by_subject(sales: list[dict], cur_days: list[str], prev_days: list[str]) -> list[dict]:
+    """СПП по категориям (предметам WB): у каждой категории она своя и меняется по-своему.
+    СПП = 1 − (заплатили покупатели / наша цена со скидкой), взвешенно по сумме заказов."""
+    acc: dict[str, dict] = {}
+    want_cur, want_prev = set(cur_days), set(prev_days)
+    for r in sales:
+        if not r.get("buyer_sum") or not r.get("orders_sum"):
+            continue
+        subj = r.get("subject") or "Без категории"
+        x = acc.setdefault(subj, {"days": {}, "cur": [0.0, 0.0], "prev": [0.0, 0.0], "orders": 0})
+        if r["day"] in want_cur:
+            d = x["days"].setdefault(r["day"], [0.0, 0.0])
+            d[0] += r["orders_sum"]; d[1] += r["buyer_sum"]
+            x["cur"][0] += r["orders_sum"]; x["cur"][1] += r["buyer_sum"]
+            x["orders"] += r.get("orders_qty") or 0
+        elif r["day"] in want_prev:
+            x["prev"][0] += r["orders_sum"]; x["prev"][1] += r["buyer_sum"]
+    spp = lambda p: round(100 - p[1] / p[0] * 100, 1) if p[0] else None
+    total = sum(x["orders"] for x in acc.values())
+    out = []
+    for subj, x in acc.items():
+        cur, prev = spp(x["cur"]), spp(x["prev"])
+        out.append({"subject": subj, "orders_qty": x["orders"], "share": _ratio(x["orders"], total), "spp": cur, "spp_prev": prev,
+                    "delta": round(cur - prev, 1) if cur is not None and prev is not None else None,
+                    "series": [spp(x["days"][d]) if d in x["days"] else None for d in cur_days]})
+    return sorted([o for o in out if o["orders_qty"]], key=lambda o: -o["orders_qty"])
+
+
+def spp_alerts(rows: list[dict]) -> list[str]:
+    out = []
+    for r in rows:
+        if r["delta"] is not None and abs(r["delta"]) >= SPP_ALERT_PP:
+            if r["delta"] < 0:
+                out.append(f"СПП в категории «{r['subject']}» упала на {abs(r['delta']):g} п. п. (до {r['spp']:g} %): "
+                           "цена для покупателя выросла при той же вашей цене — конверсия может просесть")
+            else:
+                out.append(f"СПП в категории «{r['subject']}» выросла на {r['delta']:g} п. п. (до {r['spp']:g} %): "
+                           "покупателю дешевле — можно не снижать цену или поднять её без потери в цене для покупателя")
+    return out

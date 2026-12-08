@@ -58,6 +58,7 @@
   .tile { border:1px solid var(--line); border-radius:12px; padding:12px 14px; background:#fff; }
   .tile span { display:block; font-size:12.5px; color:var(--mute); }
   .tile b { display:block; font-size:21px; font-weight:650; letter-spacing:-.01em; font-variant-numeric:tabular-nums; margin-top:2px; }
+  i.dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:8px; vertical-align:0; }
   .kgroup { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint); font-weight:600; margin:18px 0 8px; }
   .kgroup:first-of-type { margin-top:6px; }
   .seg.wrap { flex-wrap:wrap; }
@@ -68,6 +69,7 @@
   table.heat th { font-size:11px; padding:6px 4px; }
   th.sort { cursor:pointer; user-select:none; white-space:nowrap; } th.sort.on { color:var(--acc); }
   table.ptable td, table.ptable th { padding:8px 10px; font-size:13px; }
+  tr.sub-row td { border-top:0; }
   .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:14px; }
   .kpi { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px; box-shadow:var(--shadow); }
   .kpi .l { font-size:13px; color:var(--mute); }
@@ -196,14 +198,15 @@ const ICON = {
   products: '<path d="M3 11l18-7-7 18-2-8z"/>',
   manager: '<path d="M4 5h16v11H8l-4 4z"/>',
   supply: '<path d="M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10"/>',
+  pricing: '<path d="M3 12V4h8l10 10-8 8zM7.5 7.5h.01"/>',
   feed: '<path d="M4 6h16M4 12h16M4 18h10"/>',
   settings: '<path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 3l2-1-2-4-2 1-2-1-1-2h-4l-1 2-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4z"/>',
 };
 const NAV = [["dashboard", "Сводка", ""], ["sales", "Продажи и остатки", "/sales"], ["economics", "Себестоимость и ДРР", "/economics", true],
-  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["supply", "Поставки", "/supply"], ["manager", "ИИ-менеджер", "/manager"],
+  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["supply", "Поставки", "/supply"], ["pricing", "Цены и конкуренты", "/pricing"], ["manager", "ИИ-менеджер", "/manager"],
   ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
 const TITLE = { dashboard: "Сводка", sales: "Продажи и остатки", economics: "Себестоимость и ДРР", finance: "Финансы",
-  products: "Реклама и ставки", supply: "Поставки", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
+  products: "Реклама и ставки", supply: "Поставки", pricing: "Цены и конкуренты", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
 function sideNav(o, active) {
   const id = o.seller.id, side = $("#side");
   side.classList.remove("hidden");
@@ -270,9 +273,12 @@ function niceStep(range) {
   const raw = range / 4, p = 10 ** Math.floor(Math.log10(raw || 1)), n = raw / p;
   return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
 }
-function scaleY(values, h, top = 10, bottom = 24) {
+// zero=false — шкала по данным (для линий, где важны изменения, а не доли от нуля, например СПП)
+function scaleY(values, h, top = 10, bottom = 24, zero = true) {
   const vals = values.filter((v) => v != null);
-  let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  let lo = Math.min(...(zero ? [0] : []), ...vals), hi = Math.max(...(zero ? [0] : []), ...vals);
+  if (!vals.length) { lo = 0; hi = 1; }
+  if (!zero) { const pad = Math.max((hi - lo) * 0.15, 0.5); lo -= pad; hi += pad; }
   if (hi === lo) hi = lo + 1;
   const step = niceStep(hi - lo);
   lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
@@ -290,8 +296,8 @@ function frame(labels, sc, h, w = CW, left = 52) {
   return { x, grid, xl, left };
 }
 // series: [{name, values, color, dash, unit}]
-function lineChart(id, labels, series, { h = 230, unit = "₽", digits = 0, w = CW } = {}) {
-  const sc = scaleY(series.flatMap((s) => s.values), h), f = frame(labels, sc, h, w);
+function lineChart(id, labels, series, { h = 230, unit = "₽", digits = 0, w = CW, zero = true } = {}) {
+  const sc = scaleY(series.flatMap((s) => s.values), h, 10, 24, zero), f = frame(labels, sc, h, w);
   const paths = series.map((s) => {
     let d = "", on = false;
     s.values.forEach((v, i) => { if (v == null) { on = false; return; } d += (on ? "L" : "M") + f.x(i).toFixed(1) + " " + sc.y(v).toFixed(1); on = true; });
@@ -361,7 +367,7 @@ function bindCharts() {
 /* ---------- сводка ---------- */
 let dashDays = 7;
 const STRUCT = [["cogs", "Себестоимость", "var(--s1)"], ["wb_fee", "Комиссия WB", "var(--s2)"], ["logistics", "Логистика", "var(--s3)"],
-  ["ads", "Реклама", "var(--s4)"], ["other", "Хранение, приёмка, штрафы, удержания", "var(--s5)"], ["profit", "Прибыль", "var(--s6)"]];
+  ["ads", "Реклама", "var(--s4)"], ["other", "Хранение, приёмка, штрафы, удержания", "var(--s5)"], ["tax", "Налоги", "var(--s7)"], ["profit", "Прибыль", "var(--s6)"]];
 function structureCard(st, fp, id, missing) {
   if (!st || !st.revenue) return `<section><h2>Куда уходит выручка</h2><p class="mute">Финансового отчёта WB за период ещё нет.</p></section>`;
   const v = Object.fromEntries(st.rows.map((r) => [r.key, r.value]));
@@ -416,11 +422,13 @@ function renderDashboard(id) {
   ]);
   const money_ = owner ? group("Деньги", [
     kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(d.profit_coverage_pct)}% выкупов с себестоимостью`),
-    kpi("Маржинальность", d.missing_cost ? "—" : pct(f.margin_pct), null, null, d.missing_cost ? "нужна себестоимость всех товаров" : "по финотчёту WB"),
-    kpi("ROI", pct(f.roi, 0), null, null, "прибыль / себестоимость продаж"),
+    kpi("Маржинальность", d.missing_cost ? "—" : pct(f.margin_pct), null, null, d.missing_cost ? "нужна себестоимость всех товаров" : `ROI ${pct(f.roi, 0)} · по финотчёту WB`),
     kpi("Комиссия WB", pct(f.wb_fee_pct), null, null, f.wb_fee ? money(f.wb_fee) + " по финотчёту" : "по финотчёту"),
     kpi("Логистика на единицу", f.logistics_unit == null ? "—" : num(f.logistics_unit) + " ₽", null, null, f.logistics ? money(f.logistics) + " всего" : ""),
     kpi("Хранение", money(f.storage), null, null, "по финотчёту WB"),
+    kpi("Налоги", f.tax_label && f.tax_label !== "налоги не учитываются" ? money(f.tax) : "—", null, null,
+      f.tax_label && f.tax_label !== "налоги не учитываются" ? `${f.tax_pct_profit == null ? "прибыли до налогов нет" : pct(f.tax_pct_profit, 0) + " прибыли"} · ${pct(f.tax_pct_revenue)} выручки`
+        : `<a href="#/shop/${id}/settings">укажите режим</a>`),
   ]) : "";
   const stock = group("Склад", [
     kpi("Остаток", num(st.total) + " шт.", null, null, `на WB ${num(st.wb)} · на своём складе ${num(st.mp)}`),
@@ -440,6 +448,7 @@ function renderDashboard(id) {
   view.innerHTML = shopHead(o, "dashboard", seg) + sales + ads + money_ + stock
     + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
         ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
+    ${sppCard(d, labels)}
     <div class="grid2">${owner ? structureCard(d.structure, d.finance_period, id, d.missing_cost) : attentionCard(id, d)}${regionsCard(d.regions)}</div>
     ${heatCard(id, d.heatmap)}
     <section><div class="between"><h2 style="margin:0">Товары за ${d.days} дн.</h2><span class="sub">нажмите на заголовок, чтобы отсортировать</span></div>
@@ -448,6 +457,17 @@ function renderDashboard(id) {
       ${d.products.length > PROD_LIMIT ? `<p style="margin:10px 0 0"><button class="plain small" data-action="dash-all" data-id="${id}">${dashAll ? "Свернуть" : `Показать все ${d.products.length}`}</button></p>` : ""}</section>
     ${owner ? `<div class="grid2">${attentionCard(id, d)}${supplyTeaser(id, d)}</div>` : supplyTeaser(id, d)}`;
   bindCharts();
+}
+function sppCard(d, labels) {
+  const rows = (d.spp_subjects || []).slice(0, 8);
+  if (!rows.length) return "";
+  const colors = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)", "var(--s5)", "var(--s6)", "var(--s7)", "var(--s8)"];
+  const chart = lineChart("chSpp", labels, rows.map((r, i) => ({ name: r.subject, values: r.series, color: colors[i] })), { h: 210, unit: "%", digits: 1, zero: false });
+  return `<section><h2>СПП по категориям</h2>
+    <p class="sub" style="margin:-8px 0 8px">У каждой категории WB своя СПП. Её оплачивает WB: ваша выручка не меняется, но меняется цена для покупателя и конверсия. Шкала графика — не от нуля, чтобы были видны изменения.</p>
+    <div class="grid2" style="margin:0;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)"><div style="min-width:0">${chart}</div><div class="scroll" style="min-width:0"><table><tr><th>Категория</th><th class="num">Заказы</th><th class="num">СПП</th><th class="num" title="к прошлому периоду">Δ, п.п.</th></tr>
+      ${rows.map((r, i) => `<tr><td><i class="dot" style="background:${colors[i]}"></i>${esc(r.subject)}</td><td class="num">${num(r.orders_qty)} <span class="mute">(${pct(r.share, 0)})</span></td>
+        <td class="num"><b>${pct(r.spp)}</b></td><td class="num">${r.delta == null ? "—" : `<span class="${Math.abs(r.delta) >= 3 ? (r.delta < 0 ? "down" : "up") : "mute"}">${r.delta > 0 ? "+" : ""}${num(r.delta, 1)}</span>`}</td></tr>`).join("")}</table></div></div></section>`;
 }
 function attentionCard(id, d) {
   return `<section><h2>Требует внимания</h2>${d.alerts.length ? `<ul class="alerts">${d.alerts.slice(0, 8).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : '<p class="mute">Тревог нет.</p>'}</section>`;
@@ -507,6 +527,70 @@ function productsTable(id, rows, owner) {
     ${sorted.map((r) => `<tr>${cols.map((c) => `<td class="${c[0] === "article" || c[0] === "abc" ? "" : "num"}">${fmt(r, c)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length}" class="mute">Нет данных</td></tr>`}</table>`;
 }
 
+/* ---------- цены и конкуренты ---------- */
+let priceOpen = null, priceData = null;
+async function viewPricing(id) {
+  const [o, d] = await Promise.all([loadOverview(id), api(`/sellers/${id}/pricing`)]);
+  priceData = d;
+  const owner = isOwner(), rows = d.products;
+  const withComp = rows.filter((r) => r.comp_count).length, recs = rows.filter((r) => r.price != null && r.change_pct);
+  const stale = rows.flatMap((r) => r.competitors).filter((c) => c.price_at && (Date.now() - new Date(String(c.price_at).endsWith("Z") || String(c.price_at).includes("+") ? c.price_at : c.price_at + "Z")) / 864e5 > 3).length;
+  const rub = (v) => v == null ? "—" : num(v) + " ₽";
+  const body = rows.map((r) => {
+    const open = priceOpen === r.nm_id, chg = r.change_pct;
+    return `<tr><td>${r.abc ? `<span class="chip ${r.abc === "A" ? "" : r.abc === "B" ? "warn" : "gray"}">${r.abc}</span>` : ""}</td>
+      <td><a href="#/shop/${id}/product/${r.nm_id}">${esc(r.article || r.nm_id)}</a><div class="mute" style="font-size:11.5px">${esc(r.subject || "")}</div></td>
+      <td class="num">${rub(r.our_price)}</td><td class="num">${rub(r.our_site_price)}<div class="mute" style="font-size:11.5px">СПП ${r.spp == null ? "—" : num(r.spp, 0) + "%"}</div></td>
+      <td class="num">${rub(r.comp_min)}${r.comp_count > 1 ? `<div class="mute" style="font-size:11.5px">средняя ${rub(r.comp_avg)}</div>` : ""}</td>
+      <td class="num">${rub(r.comp_min_seller)}</td>
+      ${owner ? `<td class="num">${rub(r.floor)}</td>` : ""}
+      <td>${esc(d.strategies[r.rule.strategy])}</td>
+      <td class="num">${r.price != null ? `<b>${rub(r.price)}</b><div class="mute" style="font-size:11.5px">на сайте ${rub(r.site_price)}</div>` : "—"}</td>
+      <td class="num">${chg ? `<span class="${chg < 0 ? "down" : "up"}">${chg > 0 ? "+" : ""}${num(chg, 1)}%</span>` : "—"}</td>
+      ${owner ? `<td class="num">${r.margin_now == null ? "—" : num(r.margin_now)}${r.margin != null && r.price != null ? ` → <b>${num(r.margin)}</b>` : ""}</td>` : ""}
+      <td><button class="small ${open ? "" : "ghost"}" data-action="price-open" data-id="${id}" data-nm="${r.nm_id}">Конкуренты (${r.competitors.length})</button></td></tr>
+      ${r.reason && r.rule.strategy !== "monitor" ? `<tr class="sub-row"><td></td><td colspan="${owner ? 11 : 9}" class="mute wrap" style="font-size:12.5px;padding-top:0">${esc(r.reason)}</td></tr>` : ""}
+      ${open ? `<tr class="sub-row"><td></td><td colspan="${owner ? 11 : 9}">${priceDetail(id, r, d, owner)}</td></tr>` : ""}`;
+  }).join("");
+  view.innerHTML = shopHead(o, "pricing") + `<div class="kpis">
+      ${kpi("Товаров с конкурентами", `${withComp} из ${rows.length}`, null, null, "добавьте 3–5 конкурентов на товар")}
+      ${kpi("Предложений по цене", num(recs.length), null, null, "по выбранным стратегиям")}
+      ${kpi("Устаревшие цены", num(stale), null, null, "конкурентов с ценой старше 3 дней")}
+      ${kpi("Налоги в расчёте", "", null, null, esc(d.tax_label))}</div>
+    <section><div class="between"><h2 style="margin:0">Как считается</h2>${owner ? `<button class="ghost" data-action="pricing-advice" data-id="${id}">Совет ИИ по ценам</button>` : ""}</div>
+      <p class="sub" style="margin:6px 0 0">Цена на сайте WB уже со СПП: цена покупателя = цена продавца × (1 − СПП). СПП в категории обычно одна для всех продавцов,
+        поэтому цена продавца конкурента ≈ его цена на сайте / (1 − СПП категории) — по нашей СПП за 7 дней. Стратегия задаёт цель на сайте (дешевле самого дешёвого, средней и т. п.),
+        а нижняя граница — экономика товара: цена, при которой маржа покрывает цель ДРР и минимальную маржу. Ниже неё сервис цену не предлагает, без себестоимости — не снижает.
+        Цены конкурентов вносятся вручную: WB закрыл публичные данные карточек от автоматических запросов. Менять цену в WB сервис пока не может: в токене нет категории «Цены и скидки».</p>
+      <div id="pricingAdvice" class="ai-text"></div></section>
+    <section><div class="scroll"><table class="ptable"><tr><th></th><th>Товар</th><th class="num">Наша цена</th><th class="num">На сайте</th><th class="num">Конкуренты на сайте</th>
+      <th class="num" title="Цена на сайте самого дешёвого / (1 − СПП)">Их цена без СПП</th>${owner ? '<th class="num">Нижняя граница</th>' : ""}<th>Стратегия</th><th class="num">Предлагаю</th><th class="num">Изменение</th>
+      ${owner ? '<th class="num">Маржа, ₽ сейчас → после</th>' : ""}<th></th></tr>${body || '<tr><td colspan="12" class="mute">Нет товаров с заказами за 7 дней.</td></tr>'}</table></div></section>`;
+}
+function priceDetail(id, r, d, owner) {
+  const ago = (t) => { if (!t) return "—"; const days = (Date.now() - new Date(String(t).match(/Z|\+/) ? t : t + "Z")) / 864e5; return days < 1 ? "сегодня" : `${Math.floor(days)} дн. назад`; };
+  const list = r.competitors.map((c) => `<tr><td><a href="https://www.wildberries.ru/catalog/${c.comp_nm_id}/detail.aspx" target="_blank" rel="noopener noreferrer">${c.comp_nm_id} ↗</a></td>
+      <td class="wrap">${esc(c.title || "")}</td>
+      <td class="num"><input type="number" min="1" step="1" value="${c.site_price ?? ""}" data-comp-price="${c.id}" style="width:100px;text-align:right"></td>
+      <td class="${c.price_at && (Date.now() - new Date(String(c.price_at).match(/Z|\+/) ? c.price_at : c.price_at + "Z")) / 864e5 > 3 ? "down" : "mute"}">${ago(c.price_at)}</td>
+      <td class="num"><button class="small ghost" data-action="comp-save" data-id="${id}" data-c="${c.id}">Сохранить цену</button> <button class="small ghost" data-action="comp-del" data-id="${id}" data-c="${c.id}">Удалить</button></td></tr>`).join("");
+  const ru = r.rule;
+  return `<div class="card" style="box-shadow:none;margin:6px 0 10px">
+    <h3 style="margin:0 0 8px">Конкуренты товара ${esc(r.article || r.nm_id)}</h3>
+    ${list ? `<table><tr><th>Артикул WB</th><th>Название</th><th class="num">Цена на сайте, ₽</th><th>Обновлена</th><th></th></tr>${list}</table>` : '<p class="mute">Конкурентов пока нет.</p>'}
+    <div class="row" style="margin-top:10px"><label style="flex:1;min-width:220px">Ссылка на карточку или артикул WB<input id="cComp" placeholder="wildberries.ru/catalog/123456789/detail.aspx"></label>
+      <label>Цена на сайте, ₽<input type="number" min="1" id="cPrice" style="width:110px"></label><label style="flex:1;min-width:160px">Название (необязательно)<input id="cTitle"></label>
+      <button data-action="comp-add" data-id="${id}" data-nm="${r.nm_id}">Добавить</button></div>
+    <p class="sub" style="margin:4px 0 0">Цену берите с карточки на сайте — ту, что видит покупатель (со СПП).</p>
+    ${owner ? `<h3 style="margin:16px 0 8px">Стратегия цены</h3><div class="row">
+      <label>Стратегия<select id="pStrategy">${Object.entries(d.strategies).map(([k, v]) => `<option value="${k}" ${k === ru.strategy ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
+      <label>Дешевле на, ₽<input type="number" min="0" id="pOffRub" value="${ru.offset_rub ?? ""}" style="width:90px"></label>
+      <label>и на, %<input type="number" min="0" step="0.5" id="pOffPct" value="${ru.offset_pct ?? ""}" style="width:80px"></label>
+      <label title="Сверх цели ДРР ${num(r.drr_target, 1)}%">Мин. маржа после рекламы, % цены<input type="number" min="0" step="1" id="pMinMargin" value="${ru.min_margin_pct ?? 10}" style="width:90px"></label>
+      <label>Потолок цены, ₽<input type="number" min="1" id="pMax" value="${ru.max_price ?? ""}" style="width:100px"></label>
+      <button data-action="price-rule" data-id="${id}" data-nm="${r.nm_id}">Сохранить стратегию</button></div>` : ""}</div>`;
+}
+
 /* ---------- поставки ---------- */
 const OKR = { "Центральный": "ЦФО", "Приволжский": "ПФО", "Южный": "ЮФО", "Северо-Западный": "СЗФО", "Сибирский": "СФО",
   "Уральский": "УФО", "Северо-Кавказский": "СКФО", "Дальневосточный": "ДФО" };
@@ -542,6 +626,7 @@ async function viewSupply(id) {
       <p class="sub" style="margin-top:10px">Отгрузка на WB ограничена остатком своего склада; если его не хватает — разница в «Произвести». Индекс ×1,5 — в этом округе доля товара в 1,5 раза выше, чем доля всего магазина.</p></section>`;
 }
 
+const TAX_LABEL = (r, tx) => `${tx.modes[r.mode]}${r.mode === "none" ? "" : " " + num(r.rate, 1) + "%"}${r.vat_rate ? ", НДС " + num(r.vat_rate, 0) + "%" : ""} с ${ruDate(r.valid_from)}`;
 /* ---------- себестоимость и ДРР ---------- */
 const mskToday = () => new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Moscow" });
 const ruDate = (iso) => iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : "";
@@ -556,7 +641,7 @@ async function viewEconomics(id) {
   const body = rows.map((r) => {
     const over = r.fact_drr != null && r.breakeven_drr != null && r.fact_drr > r.breakeven_drr;
     return `<tr><td>${g(r.abc)}</td><td><a href="#/shop/${id}/product/${r.nm_id}">${r.nm_id}</a></td><td>${esc(r.article || "—")}</td><td class="num">${num(r.units)}</td>
-      <td class="num">${num(r.price)}</td><td class="num">${num(r.for_pay_unit)}</td><td class="num">${num(r.wb_costs_unit)}</td>
+      <td class="num">${num(r.price)}${r.buyer_price ? `<div class="mute" style="font-size:11.5px" title="Категория «${esc(r.subject || "")}», СПП за 7 дней">покупателю ${num(r.buyer_price)} (СПП ${num(r.spp, 0)}%)</div>` : ""}</td><td class="num">${num(r.for_pay_unit)}</td><td class="num">${num(r.wb_costs_unit)}</td><td class="num">${num(r.tax_unit)}</td>
       <td class="num"><input type="number" min="0" step="0.01" data-cost="${r.nm_id}" value="${r.cost_price ?? ""}" placeholder="—" style="width:96px;text-align:right">
         ${r.cost_from ? `<div class="mute" style="font-size:11.5px;margin-top:2px" title="Записей в истории: ${r.cost_versions}">с ${ruDate(r.cost_from)}${r.cost_versions > 1 ? ` · история ${r.cost_versions}` : ""}</div>` : ""}</td>
       <td class="num ${r.margin_unit != null && r.margin_unit <= 0 ? "down" : ""}"><b>${num(r.margin_unit)}</b></td><td class="num">${r.margin_pct == null ? "—" : num(r.margin_pct, 1) + "%"}</td>
@@ -574,14 +659,14 @@ async function viewEconomics(id) {
       <div class="row"><button class="ghost" data-action="drr-advice" data-id="${id}">Рекомендации ИИ по ДРР</button>
         <label class="inline" style="margin:0">Новая себестоимость действует с <input type="date" id="costFrom" value="${mskToday()}" max="${mskToday()}" style="width:auto"></label>
         <button data-action="save-costs" data-id="${id}">Сохранить изменения</button></div></div>
-      <p class="sub" style="margin:6px 0 12px">На единицу проданного по финотчёту WB. Маржа до рекламы = к перечислению − логистика, хранение, приёмка, штрафы − себестоимость.
+      <p class="sub" style="margin:6px 0 12px">На единицу проданного по финотчёту WB. Маржа до рекламы = к перечислению − логистика, хранение, приёмка, штрафы − себестоимость − налоги с оборота (${esc(e.tax_label)}, <a href="#/shop/${id}/settings">изменить</a>).
         ДРР безубыточности — при нём реклама съедает всю прибыль. Рекомендуемый = безубыточный × ${num(e.profit_share)}%. По нему движок считает ставки; «Своя цель» его заменяет.</p>
       <p class="note info" style="margin:0 0 12px">Себестоимость хранится с историей. Новая цена действует с выбранной даты, а прошлые дни и месяцы считаются по той, что была тогда: подорожание сырья в декабре не меняет прибыль ноября.
         Чтобы задать прошлую цену, выберите прошлую дату. Всю историю можно загрузить одним файлом: один товар — несколько строк с разными датами в колонке «Действует с». Посмотреть и удалить записи — в окне товара на странице «Реклама и ставки».</p>
       <div id="drrAdvice" class="ai-text"></div>
-      <div class="scroll"><table><tr><th>ABC</th><th>Артикул WB</th><th>Артикул</th><th class="num">Продано</th><th class="num">Цена</th><th class="num">К перечисл.</th><th class="num">Расходы WB</th>
+      <div class="scroll"><table><tr><th>ABC</th><th>Артикул WB</th><th>Артикул</th><th class="num">Продано</th><th class="num">Цена</th><th class="num">К перечисл.</th><th class="num">Расходы WB</th><th class="num">Налоги</th>
         <th class="num">Себестоимость</th><th class="num">Маржа ₽</th><th class="num">Маржа %</th><th class="num">ДРР безубыт.</th><th class="num">Рекоменд.</th><th class="num">Факт ДРР</th><th class="num">Своя цель</th><th>Комментарий</th></tr>
-        ${body || '<tr><td class="mute" colspan="15">Товаров нет. Нажмите «Обновить данные».</td></tr>'}</table></div></section>`;
+        ${body || '<tr><td class="mute" colspan="16">Товаров нет. Нажмите «Обновить данные».</td></tr>'}</table></div></section>`;
   $("#costFile").onchange = () => actions["cost-file"]($("#costFile"), id);
 }
 
@@ -762,9 +847,46 @@ async function viewFinance(id) {
         ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
       ${r.missing_cost.length ? `<p class="down" style="margin-bottom:0">Не указана себестоимость у ${r.missing_cost.length} товаров — их прибыль не посчитана. Нажмите «указать» в таблице.</p>` : ""}
       ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
+    ${taxSection(id, r)}
     <section><h2>Товары · ABC по выручке: A ${r.abc_counts.A}, B ${r.abc_counts.B}, C ${r.abc_counts.C}</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
       : '<tr><td class="mute">Отчёта нет. Нажмите «Обновить данные». Нужна категория «Финансы» в токене WB.</td></tr>'}</table></div>
       <p class="mute" style="font-size:13px;margin-bottom:0">A — товары, дающие первые 80 % выручки (прибыли), B — следующие 15 %, C — остальные и убыточные. «Доля WB» — разница между ценой продажи и суммой к перечислению: комиссия вместе с эквайрингом.</p></section>`;
+}
+
+function taxSection(id, r) {
+  const t = r.totals, cmp = r.tax_compare || [];
+  if (!t.tax_mode || t.tax_mode === "none") return `<section><h2>Налоги</h2><p class="mute" style="margin:0">Налоговый режим не указан — прибыль выше показана без налогов.
+    <a href="#/shop/${id}/settings">Указать режим</a>.</p>${cmp.length ? taxCompare(r, null) : ""}</section>`;
+  const profitTax = ["usn15", "ausn20", "osno"].includes(t.tax_mode);
+  const share = t.tax_pct_profit;
+  const bar = share == null ? "" : `<div style="margin:14px 0 4px;font-size:13px">Из каждых 100 ₽ прибыли до налогов на налоги уходит <b>${num(Math.min(share, 999), 0)} ₽</b>${share > 100 ? " — налоги больше прибыли" : ""}</div>
+    <div class="bars"><div style="display:flex;height:14px;border-radius:4px;overflow:hidden;background:var(--grid)">
+      <div title="Налоги" style="width:${Math.min(share, 100)}%;background:var(--s7)"></div><div title="Прибыль после налогов" style="width:${Math.max(0, 100 - share)}%;background:var(--s3);margin-left:2px"></div></div>
+      <div class="mute" style="display:flex;gap:16px;font-size:12px;margin-top:4px"><span><i class="dot" style="background:var(--s7)"></i>налоги ${money(t.tax)}</span><span><i class="dot" style="background:var(--s3)"></i>прибыль после налогов ${money(t.profit)}</span></div></div>`;
+  return `<section><h2>Налоги · ${esc(t.tax_label)}</h2>
+    <div class="tiles">${tile("Налоги всего, ₽", num(t.tax))}
+      ${tile(profitTax ? "Налог с прибыли, ₽" : "Налог с дохода, ₽", num(profitTax ? t.tax_profit : t.tax_turnover))}${tile("НДС, ₽", num(t.vat))}
+      ${tile("Доля в выручке", pct(t.tax_pct_revenue))}${tile("Доля в прибыли до налогов", share == null ? "—" : pct(share))}
+      ${tile(`Прибыль после налогов, ₽ (до налогов ${num(t.profit_before_tax)})`, num(t.profit))}</div>
+    ${share == null && t.tax ? '<p class="down" style="margin-bottom:0">Прибыли до налогов нет, а налоги всё равно начислены: налог с оборота и минимальный налог платятся и при убытке.</p>' : ""}
+    ${r.missing_cost.length ? '<p class="mute" style="font-size:13px;margin-bottom:0">Себестоимость указана не у всех товаров — прибыль и налог с прибыли посчитаны неполно.</p>' : ""}
+    ${bar}${taxCompare(r, t)}</section>`;
+}
+function taxCompare(r, t) {
+  const cmp = r.tax_compare || [];
+  const best = r.missing_cost.length ? null : Math.max(...cmp.map((c) => c.profit));
+  const cur = (c) => t && c.mode === t.tax_mode && c.vat_rate === t.tax_vat_rate;
+  return `<h3 style="margin:18px 0 6px">Сравнение режимов на этих же продажах</h3>
+    <p class="sub" style="margin:0 0 8px">Сколько налогов вы бы заплатили за ${r.period.days} дней при каждом режиме по стандартным ставкам. Право на режим (лимиты доходов, сотрудников) и обязанность платить НДС проверяйте с бухгалтером.${r.missing_cost.length ? " Пока себестоимость указана не у всех товаров, режимы «доходы минус расходы» выглядят выгоднее, чем есть: расходы на товар учтены не полностью." : ""}</p>
+    <div class="scroll"><table><tr><th>Режим</th><th class="num">Налоги, ₽</th><th class="num">в т. ч. НДС, ₽</th><th class="num">% выручки</th><th class="num">% прибыли до налогов</th><th class="num">Прибыль после, ₽</th></tr>
+    ${cmp.map((c) => `<tr${cur(c) ? ' style="background:var(--soft)"' : ""}><td>${esc(c.label)}${cur(c) ? ' <span class="chip">ваш</span>' : ""}${c.profit === best ? ' <span class="chip ok">выгоднее всего</span>' : ""}</td>
+      <td class="num">${num(c.tax)}</td><td class="num">${c.vat ? num(c.vat) : "—"}</td><td class="num">${pct(c.tax_pct_revenue)}</td><td class="num">${c.tax_pct_profit == null ? "—" : pct(c.tax_pct_profit)}</td>
+      <td class="num ${c.profit < 0 ? "down" : ""}"><b>${num(c.profit)}</b></td></tr>`).join("")}</table></div>`;
+}
+
+function drawScopes(list) {
+  $("#tokScopes").innerHTML = `<table><tr><th>Категория</th><th>Для чего</th><th>Доступ</th></tr>${list.map((x) => `<tr><td>${esc(x.name)}${x.required ? "" : ' <span class="mute">(желательно)</span>'}</td>
+    <td class="mute">${esc(x.for)}</td><td>${x.ok === true ? '<span class="chip ok">есть</span>' : x.ok === false ? `<span class="chip ${x.required ? "bad" : "warn"}">нет</span>` : '<span class="chip gray">WB не ответил</span>'}</td></tr>`).join("")}</table>`;
 }
 
 const chats = {};
@@ -809,7 +931,8 @@ function drawFeed(id) {
 }
 
 async function viewSettings(id) {
-  const [o, rule, cc] = await Promise.all([loadOverview(id), api(`/sellers/${id}/rule`), api(`/sellers/${id}/cluster-config`)]);
+  const [o, rule, cc, tx] = await Promise.all([loadOverview(id), api(`/sellers/${id}/rule`), api(`/sellers/${id}/cluster-config`), api(`/sellers/${id}/taxes`)]);
+  const cur = tx.current || { mode: "usn6", rate: 6, vat_rate: 0, base: "revenue" };
   const f = (label, key, step = "1") => `<label>${label}<input type="number" step="${step}" data-k="${key}" value="${rule[key]}"></label>`;
   view.innerHTML = shopHead(o, "settings") + `<section><h2>Цели магазина</h2>
       <p class="mute" style="margin-top:0;font-size:13px">Стратегия товара («Запуск новинки», «Рост позиций» и другие) применяет к этим цифрам свои поправки.</p>
@@ -817,6 +940,27 @@ async function viewSettings(id) {
         ${f("Целевой ДРР, %", "target_drr", "0.5")}${f("Доля маржи, %", "profit_share")}${f("Потолок CPM, ₽", "max_cpm")}${f("Потолок CPC, ₽", "max_cpc", "0.5")}
         ${f("Шаг за цикл, %", "step_pct")}${f("Мин. кликов", "min_clicks")}${f("Мин. показов", "min_views")}${f("Мало остатка, дней", "low_stock_days", "0.5")}${f("Окно статистики, дней", "window_days")}
         <button data-action="save-rule" data-id="${id}">Сохранить</button></div></section>
+    <section><h2>Налоги</h2>
+      <p class="mute" style="margin-top:0;font-size:13px">Налоги с оборота (УСН и АУСН «Доходы», НДС) уменьшают маржу товара и ДРР безубыточности. Налог с прибыли (УСН и АУСН «Доходы минус расходы», ОСНО) считается на итог периода:
+        реклама — расход, поэтому безубыточный ДРР он не меняет. Ставки хранятся с историей: новая действует с указанной даты, прошлые месяцы считаются по старой.
+        Вычеты входящего НДС и уменьшение УСН на страховые взносы не учитываются — это оценка сверху. Сколько уходит на налоги и сравнение режимов — в разделе <a href="#/shop/${id}/finance">«Финансы»</a>.</p>
+      <p>Сейчас: <b>${tx.current ? esc(TAX_LABEL(tx.current, tx)) : "не указаны — прибыль считается без налогов"}</b></p>
+      <div class="row" id="taxForm"><label>Режим<select id="tMode">${Object.entries(tx.modes).map(([k, v]) => `<option value="${k}" ${k === cur.mode ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
+        <label>Ставка налога, %<input type="number" step="0.5" min="0" max="50" id="tRate" value="${cur.rate}"></label>
+        <label>НДС<select id="tVat">${Object.entries(tx.vat_rates).map(([v, t]) => `<option value="${v}" ${Number(v) === cur.vat_rate ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
+        <label>База для «Доходов»<select id="tBase">${Object.entries(tx.bases).map(([k, v]) => `<option value="${k}" ${k === cur.base ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
+        <label>Действует с<input type="date" id="tFrom" value="${tx.current ? mskToday() : mskToday().slice(0, 4) + "-01-01"}"></label>
+        <button data-action="save-tax" data-id="${id}">Сохранить</button></div>
+      <p class="sub" id="tHint" style="margin:6px 0 0"></p>
+      ${tx.history.length ? `<table style="margin-top:12px"><tr><th>Действует с</th><th>Режим</th><th class="num">Ставка</th><th class="num">НДС</th><th>База</th><th></th></tr>
+        ${tx.history.map((r) => `<tr><td>${ruDate(r.valid_from)}</td><td>${esc(tx.modes[r.mode])}</td><td class="num">${num(r.rate, 1)}%</td><td class="num">${num(r.vat_rate, 0)}%</td>
+          <td>${tx.on_turnover.includes(r.mode) ? esc(tx.bases[r.base]) : "—"}</td><td class="num"><button class="small ghost" data-action="del-tax" data-id="${id}" data-entry="${r.id}">Удалить</button></td></tr>`).join("")}</table>` : ""}</section>
+    <section><div class="between"><h2 style="margin:0">Токен WB</h2><button class="ghost" data-action="check-token" data-id="${id}">Проверить доступы</button></div>
+      <p class="mute" style="font-size:13px">Токен хранится в базе зашифрованным и обратно не показывается. Новый токен выпускается в кабинете WB: Настройки → Доступ к API.
+        Отметьте категории «Продвижение», «Статистика», «Аналитика», «Финансы», а также «Контент» (подбор конкурентов) и «Цены и скидки» (цены). Перед сохранением сервис проверит доступы нового токена.</p>
+      <div id="tokScopes"></div>
+      <div class="row" style="margin-top:8px"><label style="flex:1;min-width:260px">Новый токен WB<input id="newTok" type="password" autocomplete="off"></label>
+        <button data-action="save-token" data-id="${id}">Проверить и сохранить</button></div></section>
     <section><h2>Автоисключение кластеров</h2><div class="row">
         <label class="inline"><input type="checkbox" id="ccEnabled"> Предлагать исключения</label>
         <label>Показов от<input type="number" id="ccViews"></label><label>и CTR до, %<input type="number" step="0.1" id="ccCtr"></label>
@@ -836,6 +980,15 @@ async function viewSettings(id) {
         <button data-action="add-user">Добавить</button></div></section>
     <section class="${aiReady ? "" : "hidden"}"><h2>Разбор от ИИ</h2><button class="ghost" data-action="advice" data-id="${id}">Разобрать кабинет</button><div id="advice"></div></section>`;
   $('#rule [data-k="mode"]').value = rule.mode;
+  const taxUi = () => {
+    const m = $("#tMode").value, noVat = tx.no_vat.includes(m);
+    $("#tBase").disabled = !tx.on_turnover.includes(m);
+    $("#tVat").disabled = noVat; if (noVat) $("#tVat").value = "0";
+    $("#tRate").disabled = m === "none";
+    $("#tHint").textContent = tx.hints[m] || "";
+  };
+  $("#tMode").onchange = () => { $("#tRate").value = tx.defaults[$("#tMode").value]; taxUi(); };
+  taxUi();
   drawUsers();
   const c = cc.config, byMetric = (c.rules || []).find((r) => (r.conditions || []).length) || { conditions: [] };
   const byWords = (c.rules || []).find((r) => !(r.conditions || []).length && (r.words_any || []).length);
@@ -980,6 +1133,49 @@ const actions = {
   },
   "product-settings"(btn) { productModal(Number(btn.dataset.id), Number(btn.dataset.nm)); },
   "close-modal": closeModal,
+  async "check-token"(btn) { await busy(btn, async () => drawScopes((await api(`/sellers/${btn.dataset.id}/token`)).scopes)); },
+  async "save-token"(btn) { await busy(btn, async () => {
+    const v = $("#newTok").value.trim(); if (v.length < 20) return toast("Вставьте токен целиком");
+    const r = await api(`/sellers/${btn.dataset.id}/token`, "PUT", { token: v });
+    $("#newTok").value = ""; drawScopes(r.scopes); toast("Токен сохранён");
+  }); },
+  async "price-open"(btn) { const nm = Number(btn.dataset.nm); priceOpen = priceOpen === nm ? null : nm; await viewPricing(Number(btn.dataset.id)); },
+  async "comp-add"(btn) { await busy(btn, async () => {
+    const v = $("#cPrice").value;
+    await api(`/sellers/${btn.dataset.id}/competitors`, "POST", { nm_id: Number(btn.dataset.nm), comp: $("#cComp").value.trim(),
+      site_price: v === "" ? null : Number(v), title: $("#cTitle").value.trim() || null });
+    await viewPricing(Number(btn.dataset.id)); toast("Конкурент добавлен");
+  }); },
+  async "comp-save"(btn) { await busy(btn, async () => {
+    const v = view.querySelector(`[data-comp-price="${btn.dataset.c}"]`).value;
+    if (v === "") return toast("Укажите цену");
+    await api(`/sellers/${btn.dataset.id}/competitors/${btn.dataset.c}`, "PUT", { site_price: Number(v) });
+    await viewPricing(Number(btn.dataset.id)); toast("Цена конкурента обновлена, рекомендация пересчитана");
+  }); },
+  async "comp-del"(btn) { await busy(btn, async () => {
+    await api(`/sellers/${btn.dataset.id}/competitors/${btn.dataset.c}`, "DELETE"); await viewPricing(Number(btn.dataset.id));
+  }); },
+  async "price-rule"(btn) { await busy(btn, async () => {
+    const v = (sel) => $(sel).value === "" ? null : Number($(sel).value);
+    await api(`/sellers/${btn.dataset.id}/price-rule`, "PUT", { nm_id: Number(btn.dataset.nm), strategy: $("#pStrategy").value,
+      offset_rub: v("#pOffRub"), offset_pct: v("#pOffPct"), min_margin_pct: v("#pMinMargin"), max_price: v("#pMax") });
+    await viewPricing(Number(btn.dataset.id)); toast("Стратегия сохранена");
+  }); },
+  async "pricing-advice"(btn) { await busy(btn, async () => {
+    const box = $("#pricingAdvice"); box.innerHTML = '<p class="note info">ИИ-менеджер изучает цены и экономику — около минуты…</p>';
+    try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-top:12px">${md((await api(`/sellers/${btn.dataset.id}/pricing-advice`, "POST")).text)}</div>`; }
+    catch (e) { box.innerHTML = ""; throw e; }
+  }); },
+  async "save-tax"(btn) { await busy(btn, async () => {
+    await api(`/sellers/${btn.dataset.id}/taxes`, "PUT", { valid_from: $("#tFrom").value, mode: $("#tMode").value,
+      rate: Number($("#tRate").value), vat_rate: Number($("#tVat").value), base: $("#tBase").value });
+    cache[Number(btn.dataset.id)] = null; await viewSettings(Number(btn.dataset.id)); toast("Налоги сохранены. Маржа, цели ДРР и прибыль пересчитаны.");
+  }); },
+  async "del-tax"(btn) { await busy(btn, async () => {
+    if (!confirm("Удалить эту запись? Её период будет считаться по соседней ставке.")) return;
+    await api(`/sellers/${btn.dataset.id}/taxes/${btn.dataset.entry}`, "DELETE");
+    cache[Number(btn.dataset.id)] = null; await viewSettings(Number(btn.dataset.id)); toast("Запись удалена, расчёты обновлены.");
+  }); },
   async "del-cost"(btn) { await busy(btn, async () => {
     if (!confirm("Удалить эту запись себестоимости? Дни её периода будут считаться по соседней цене.")) return;
     await api(`/sellers/${btn.dataset.id}/costs/history/${btn.dataset.entry}`, "DELETE");
@@ -1071,6 +1267,7 @@ async function render() {
       if (parts[2] === "economics" && isOwner()) return await viewEconomics(id);
       if (parts[2] === "ads") return await viewShop(id);
       if (parts[2] === "supply") return await viewSupply(id);
+      if (parts[2] === "pricing") return await viewPricing(id);
       return await viewDashboard(id);
     }
     return await viewShops();
