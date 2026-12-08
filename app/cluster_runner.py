@@ -95,11 +95,14 @@ async def build_actions(session, seller_id: int, config: Optional[dict] = None) 
                 "spend": c.spend, "views": c.views, "clicks": c.clicks, "orders": c.orders}
         reason = cl.evaluate(
             cl.Cluster(c.norm_query, c.views, c.clicks, c.atbs, c.orders, c.spend),
-            config, eng.allowed_cpo(rule, eco, aov), avg_cr.get((c.advert_id, c.nm_id)))
+            config, eng.allowed_cpo(eng.product_rule(rule, p.strategy if p else None,
+                                                     p.target_drr if p else None, p.margin if p else None),
+                                    eco, aov), avg_cr.get((c.advert_id, c.nm_id)))
         if reason:
             out.append({**base, "kind": "exclude", "old_bid": None, "new_bid": None, "reason": reason})
             continue
-        r = eng.apply_strategy(rule, p.strategy if p else None)
+        r = eng.product_rule(rule, p.strategy if p else None, p.target_drr if p else None,
+                             p.margin if p else None)
         if eco.stock_days is not None and eco.stock_days < r.low_stock_days:
             continue  # мало остатка: ставку всей зоны уже снижает движок, совет на каждый кластер — шум
         if aov and item.payment_type == "cpm":

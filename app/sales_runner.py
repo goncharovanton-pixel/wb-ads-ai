@@ -8,7 +8,8 @@ from .crypto import decrypt
 from .models import Item, Product, SaleDay, Seller, Stock
 from .wb_client import WBClient, WBError
 
-HISTORY_DAYS = 35
+HISTORY_DAYS = 62  # 30 дней + прошлые 30 для сравнения в сводке
+BUYOUT_MIN_ORDERS = 10
 
 
 async def sync_sales(session, seller: Seller) -> int:
@@ -36,13 +37,15 @@ async def sync_sales(session, seller: Seller) -> int:
     products = {p.nm_id: p for p in (await session.scalars(
         select(Product).where(Product.seller_id == seller.id))).all()}
     for p in digest["products"]:
-        if p["days_left"] is None:
-            continue
         product = products.get(p["nm_id"])
         if product is None:
             product = Product(seller_id=seller.id, nm_id=p["nm_id"])
             session.add(product)
-        product.stock_days = p["days_left"]
+        if p["days_left"] is not None:
+            product.stock_days = p["days_left"]
+        # выкуп в движок ставок: только когда заказов достаточно, иначе процент случаен
+        if p.get("buyout_pct_30") is not None and (p.get("orders_qty_30") or 0) >= BUYOUT_MIN_ORDERS:
+            product.buyout_pct = max(5.0, min(100.0, p["buyout_pct_30"]))
     await session.commit()
     return len(rows)
 

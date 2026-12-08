@@ -58,6 +58,10 @@ class Product(Base):
     strategy: Mapped[Optional[str]] = mapped_column(String(20), default="balance", nullable=True)
     daily_budget: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     cost_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # себестоимость единицы, видит руководитель
+    # margin выше теперь считается сам из финотчёта и себестоимости (economics.py), руками не вводится
+    target_drr: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # своя цель ДРР, %; None — от себестоимости
+    breakeven_drr: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    recommended_drr: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
 
 class Item(Base):

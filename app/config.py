@@ -22,7 +22,7 @@ class Settings:
     bid_cycle_minutes: int = int(os.getenv("BID_CYCLE_MINUTES", "10"))
     # ИИ-советник через OpenRouter (необязательно). Название модели — как на openrouter.ai/models
     llm_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
-    llm_model: str = os.getenv("LLM_MODEL", "anthropic/claude-sonnet-4.5")
+    llm_model: str = os.getenv("LLM_MODEL", "anthropic/claude-opus-5.5")
 
 
 settings = Settings()

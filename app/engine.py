@@ -69,6 +69,11 @@ def decide(payment_type: str, bid: float, min_bid: Optional[float],
         return move(floor if floor > 0 else bid * (1 - step),
                     f"Остатка хватит на {eco.stock_days:g} дн. — снижаем, чтобы не уйти в ноль")
 
+    if rule.mode == "profit" and eco.margin is not None and eco.margin <= 0:
+        return move(floor if floor > 0 else bid * (1 - step),
+                    f"До рекламы товар убыточен (маржа {eco.margin:g} ₽ с единицы) — ставка на минимум. "
+                    f"Проверьте цену и себестоимость")
+
     if stats.clicks < rule.min_clicks:
         if stats.views >= rule.min_views:
             return move(bid * (1 - step),
@@ -124,6 +129,18 @@ STRATEGIES = {
     "clearance": ("Распродажа остатков", "Цель по расходу в 1,5 раза мягче, защита от малого "
                                          "остатка отключена."),
 }
+
+
+def product_rule(rule: Rule, strategy: Optional[str], target_drr: Optional[float],
+                 margin: Optional[float]) -> Rule:
+    """Правило для конкретного товара. Своя цель ДРР важнее всего; иначе, если маржа до рекламы
+    посчитана из себестоимости, ставка считается от прибыли; иначе — общая цель магазина."""
+    r = apply_strategy(rule, strategy)
+    if target_drr is not None:
+        r.mode, r.target_drr = "drr", max(0.0, min(100.0, target_drr))
+    elif margin is not None:
+        r.mode = "profit"
+    return r
 
 
 def apply_strategy(rule: Rule, name: Optional[str]) -> Rule:

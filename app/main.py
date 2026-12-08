@@ -7,14 +7,14 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, cluster_runner, finance_runner, manager, runner, sales_runner
+from . import advisor, backup, cluster_runner, costs, dashboard, finance_runner, manager, runner, sales_runner
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
@@ -38,13 +38,21 @@ async def _loop(minutes: int, job, name: str):
             log.exception("%s упал", name)
 
 
+async def _backup():
+    try:
+        await asyncio.to_thread(backup.run)
+    except Exception:
+        log.exception("резервная копия не удалась")
+
+
 def _ensure_columns(conn):
     """Мини-миграция: добавляет колонки, появившиеся после первой версии базы."""
     false = "0" if conn.dialect.name == "sqlite" else "FALSE"
     wanted = {
         "products": {"ai_enabled": f"BOOLEAN DEFAULT {false}",
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
-                     "cost_price": "FLOAT"},
+                     "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
+                     "recommended_drr": "FLOAT"},
         "items": {"spend_today": "FLOAT DEFAULT 0", "z_views": "INTEGER", "z_clicks": "INTEGER",
                   "z_orders": "INTEGER", "z_spend": "FLOAT"},
         "finance_days": {"rebill": "FLOAT DEFAULT 0"},
@@ -65,7 +73,9 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_columns)
     tasks = [asyncio.create_task(_loop(settings.cycle_minutes, runner.run_all, "плановый цикл")),
-             asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок"))]
+             asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок")),
+             asyncio.create_task(_loop(24 * 60, _backup, "резервная копия"))]
+    await _backup()  # копия при каждом запуске: перед обновлением версии она особенно нужна
     yield
     for t in tasks:
         t.cancel()
@@ -97,7 +107,7 @@ async def owner(user: Principal = Depends(auth)) -> Principal:
     return user
 
 
-OWNER_ONLY_PRODUCT_FIELDS = ("margin", "cost_price")
+OWNER_ONLY_PRODUCT_FIELDS = ("margin", "cost_price", "breakeven_drr", "recommended_drr")
 
 
 def as_dict(obj, skip=("token_enc",)) -> dict:
@@ -142,6 +152,7 @@ class ProductIO(BaseModel):
     strategy: str = Field(default="balance", pattern="^(balance|launch|growth|hold|clearance)$")
     daily_budget: Optional[float] = Field(default=None, ge=0)
     cost_price: Optional[float] = Field(default=None, ge=0)
+    target_drr: Optional[float] = Field(default=None, ge=0, le=100)  # своя цель ДРР; пусто — от себестоимости
 
 
 @app.get("/")
@@ -293,10 +304,13 @@ async def overview(seller_id: int, user: Principal = Depends(auth), session: Asy
                 "ai_enabled": bool(p.ai_enabled) if p else False,
                 "strategy": (p.strategy if p else None) or "balance",
                 "daily_budget": p.daily_budget if p else None,
-                "cost_price": p.cost_price if p else None}})
+                "cost_price": p.cost_price if p else None,
+                "target_drr": p.target_drr if p else None,
+                "breakeven_drr": p.breakeven_drr if p else None,
+                "recommended_drr": p.recommended_drr if p else None}})
         if not user.is_owner:
             for f in OWNER_ONLY_PRODUCT_FIELDS:
-                products_out[-1]["settings"].pop(f)
+                products_out[-1]["settings"].pop(f, None)
     products_out.sort(key=lambda x: -x["totals"]["spend"])
     all_camps = [c for cs in by_nm.values() for c in cs.values()]
     return {"seller": as_dict(seller), "products": products_out, "totals": _totals(all_camps),
@@ -472,13 +486,166 @@ async def put_product(seller_id: int, body: ProductIO, user: Principal = Depends
     if product is None:
         product = Product(seller_id=seller_id, nm_id=body.nm_id)
         session.add(product)
-    if user.is_owner:  # менеджер не видит и не меняет маржу и себестоимость
-        product.margin, product.cost_price = body.margin, body.cost_price
+    cost_changed = False
+    if user.is_owner:  # менеджер не видит и не меняет себестоимость и цель ДРР; маржа считается сама
+        cost_changed = product.cost_price != body.cost_price
+        product.cost_price, product.target_drr = body.cost_price, body.target_drr
     product.buyout_pct, product.stock_days = body.buyout_pct, body.stock_days
     product.ai_enabled, product.strategy = body.ai_enabled, body.strategy
     product.daily_budget = body.daily_budget or None
     await session.commit()
+    if cost_changed:
+        await finance_runner.update_economics(session, seller_id)
+        await session.refresh(product)
     return as_dict(product, skip=() if user.is_owner else OWNER_ONLY_PRODUCT_FIELDS)
+
+
+# ---------- сводка ----------
+
+@app.get("/api/sellers/{seller_id}/dashboard")
+async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depends(auth),
+                         session: AsyncSession = Depends(get_session)):
+    """Главный экран: показатели по дням, сравнение с прошлым периодом, куда уходит выручка, проблемы."""
+    await seller_or_404(seller_id, session)
+    days = days if days in (7, 14, 30) else 7
+    sales = [{"nm_id": r.nm_id, "day": r.day, "orders_qty": r.orders_qty, "orders_sum": r.orders_sum,
+              "sales_qty": r.sales_qty, "sales_sum": r.sales_sum, "returns_qty": r.returns_qty}
+             for r in (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()]
+    ad_rows = (await session.scalars(select(AdDay).where(AdDay.seller_id == seller_id))).all()
+    ads = [{"nm_id": a.nm_id, "day": a.day, "spend": a.spend} for a in ad_rows]
+    products = (await session.scalars(select(Product).where(Product.seller_id == seller_id))).all()
+    margins = {p.nm_id: p.margin for p in products} if user.is_owner else {}
+    out = dashboard.build(sales, ads, margins, days, runner.msk_now().date(),
+                          min((a["day"] for a in ads), default=None), min((r["day"] for r in sales), default=None))
+    digest = await sales_runner.get_digest(session, seller_id)
+    out["alerts"] = digest["alerts"]
+    out["stock_total"] = digest["stock_total"]
+    out["out_of_stock"] = sum(1 for p in digest["products"] if (p.get("stock") or 0) == 0 and (p.get("orders_qty_30") or 0) > 0)
+    out["low_stock"] = sorted(
+        [{"nm_id": p["nm_id"], "article": p["article"], "days_left": p["days_left"], "stock": p["stock"],
+          "orders_qty_7": p["orders_qty_7"]}
+         for p in digest["products"] if p.get("days_left") is not None and p["days_left"] < 14 and p.get("orders_qty_7")],
+        key=lambda p: p["days_left"])[:8]
+    if not user.is_owner:
+        for k in ("current", "previous"):
+            for r in out[k]:
+                r["profit"] = None
+        out["totals"]["profit"] = out["prev_totals"]["profit"] = out["delta"]["profit"] = None
+        return out
+    fin = await finance_runner.get_report(session, seller_id, days)
+    out["structure"] = dashboard.revenue_structure(fin["totals"], fin["shop_costs"])
+    out["finance_period"] = fin["period"]
+    out["missing_cost"] = len(fin["missing_cost"])
+    ranked = [p for p in fin["products"] if p["profit"] is not None]
+    out["top_profit"] = [{k: p[k] for k in ("nm_id", "article", "profit", "revenue", "margin_pct", "net_qty")}
+                         for p in sorted(ranked, key=lambda p: -p["profit"])[:5] if p["profit"] > 0]
+    out["worst_profit"] = [{k: p[k] for k in ("nm_id", "article", "profit", "revenue", "margin_pct", "ads")}
+                           for p in sorted(ranked, key=lambda p: p["profit"])[:5] if p["profit"] < 0]
+    return out
+
+
+# ---------- себестоимость и юнит-экономика (только руководитель) ----------
+
+@app.get("/api/sellers/{seller_id}/economics", dependencies=[Depends(owner)])
+async def economics_view(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    meta, rows = await finance_runner.economics_rows(session, seller_id)
+    known = {r["nm_id"] for r in rows}
+    for p in await _all_products(session, seller_id):  # товары без продаж за 30 дней — тоже в таблицу
+        if p["nm_id"] not in known:
+            rows.append({"nm_id": p["nm_id"], "article": p["article"], "cost_price": p["cost_price"],
+                         "units": 0, "reason": "Нет продаж в финотчёте за 30 дней", "abc": None})
+    return {**meta, "products": rows}
+
+
+async def _all_products(session, seller_id: int) -> list[dict]:
+    """Все известные товары: из финотчёта, продаж, остатков и рекламы."""
+    out: dict[int, dict] = {}
+    for p in (await session.scalars(select(Product).where(Product.seller_id == seller_id))).all():
+        out[p.nm_id] = {"nm_id": p.nm_id, "article": None, "cost_price": p.cost_price}
+    for model in (FinanceDay, SaleDay, Stock):
+        for r in (await session.scalars(select(model).where(model.seller_id == seller_id))).all():
+            row = out.setdefault(r.nm_id, {"nm_id": r.nm_id, "article": None, "cost_price": None})
+            row["article"] = row["article"] or getattr(r, "article", None)
+    out.pop(0, None)
+    return sorted(out.values(), key=lambda r: (r["article"] or "", r["nm_id"]))
+
+
+class CostsIn(BaseModel):
+    costs: dict[int, Optional[float]] = {}  # nm_id -> себестоимость; None — стереть
+    targets: dict[int, Optional[float]] = {}  # nm_id -> своя цель ДРР, %; None — от себестоимости
+
+
+async def _save_costs(session, seller_id: int, values: dict[int, Optional[float]],
+                      targets: Optional[dict[int, Optional[float]]] = None) -> int:
+    products = {p.nm_id: p for p in (await session.scalars(
+        select(Product).where(Product.seller_id == seller_id))).all()}
+    for nm, cost in values.items():
+        if cost is not None and (cost < 0 or cost > 10_000_000):
+            raise HTTPException(422, f"Себестоимость артикула {nm}: {cost} — вне разумных пределов")
+        prod = products.get(nm)
+        if prod is None:
+            prod = products[nm] = Product(seller_id=seller_id, nm_id=nm)
+            session.add(prod)
+        prod.cost_price = cost
+    for nm, target in (targets or {}).items():
+        if target is not None and not 0 <= target <= 100:
+            raise HTTPException(422, f"Цель ДРР артикула {nm}: от 0 до 100 %")
+        prod = products.get(nm)
+        if prod is None:
+            prod = products[nm] = Product(seller_id=seller_id, nm_id=nm)
+            session.add(prod)
+        prod.target_drr = target
+    await session.commit()
+    await finance_runner.update_economics(session, seller_id)
+    return len(values)
+
+
+@app.put("/api/sellers/{seller_id}/costs", dependencies=[Depends(owner)])
+async def put_costs(seller_id: int, body: CostsIn, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    await _save_costs(session, seller_id, body.costs, body.targets)
+    return {"updated": len(set(body.costs) | set(body.targets))}
+
+
+@app.get("/api/sellers/{seller_id}/costs/template", dependencies=[Depends(owner)])
+async def costs_template(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    data = costs.template(await _all_products(session, seller_id))
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''sebestoimost.xlsx"})
+
+
+@app.post("/api/sellers/{seller_id}/costs/import", dependencies=[Depends(owner)])
+async def costs_import(seller_id: int, file: UploadFile = File(...), session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    name = file.filename or ""
+    if not name.lower().endswith((".xlsx", ".csv")):
+        raise HTTPException(422, "Нужен файл .xlsx или .csv")
+    content = await file.read(5_000_001)
+    if len(content) > 5_000_000:
+        raise HTTPException(422, "Файл больше 5 МБ")
+    by_article = {str(p["article"]).strip().lower(): p["nm_id"]
+                  for p in await _all_products(session, seller_id) if p["article"]}
+    try:
+        result = costs.parse(content, name, by_article)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except Exception:
+        raise HTTPException(422, "Не удалось прочитать файл. Сохраните его как .xlsx и попробуйте снова.")
+    updated = await _save_costs(session, seller_id, result["costs"]) if result["costs"] else 0
+    return {"updated": updated, "skipped": result["skipped"], "errors": result["errors"]}
+
+
+@app.post("/api/sellers/{seller_id}/drr-advice", dependencies=[Depends(owner)])
+async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """ИИ-менеджер предлагает цели ДРР по товарам на основе посчитанной юнит-экономики."""
+    await seller_or_404(seller_id, session)
+    meta, rows = await finance_runner.economics_rows(session, seller_id)
+    try:
+        return {"text": await advisor.drr_advice(rows, meta["profit_share"])}
+    except Exception as e:
+        raise HTTPException(502, str(e))
 
 
 @app.get("/api/sellers/{seller_id}/decisions", dependencies=[Depends(auth)])

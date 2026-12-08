@@ -185,7 +185,8 @@ async def decide_seller(session, seller: Seller) -> int:
     for it in items:
         p = products.get(it.nm_id)
         eco = eng.Economics(p.margin, p.buyout_pct, p.stock_days) if p else eng.Economics()
-        r = eng.apply_strategy(rule, p.strategy if p else None)
+        r = eng.product_rule(rule, p.strategy if p else None, p.target_drr if p else None,
+                             p.margin if p else None)
         budget = p.daily_budget if p else None
         st = zstats.get((it.advert_id, it.nm_id, it.placement)) or eng.Stats(
             it.views, it.clicks, it.orders, it.spend, it.revenue)

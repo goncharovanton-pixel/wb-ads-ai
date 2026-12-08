@@ -3,9 +3,9 @@ from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from . import finance
+from . import economics, finance
 from .crypto import decrypt
-from .models import AdDay, FinanceDay, Product, SaleDay, Seller
+from .models import AdDay, FinanceDay, Product, RuleRow, SaleDay, Seller
 from .wb_client import WBClient
 
 HISTORY_DAYS = 90
@@ -24,6 +24,47 @@ async def sync_finance(session, seller: Seller, min_interval_hours: float = 0) -
         session.add(FinanceDay(seller_id=seller.id, **r))
     await session.commit()
     _last_sync[seller.id] = datetime.now(timezone.utc)
+    await update_economics(session, seller.id)
+    return len(rows)
+
+
+ECON_DAYS = 30
+
+
+async def economics_rows(session, seller_id: int) -> tuple[dict, list[dict]]:
+    """Финотчёт за 30 дней и юнит-экономика каждого товара."""
+    rule = await session.get(RuleRow, seller_id)
+    share = rule.profit_share if rule else 30.0
+    report = await get_report(session, seller_id, ECON_DAYS)
+    products = {p.nm_id: p for p in (await session.scalars(
+        select(Product).where(Product.seller_id == seller_id))).all()}
+    rows = []
+    for p in report["products"]:
+        prod = products.get(p["nm_id"])
+        econ = economics.unit_economics(p, prod.cost_price if prod else None, share)
+        target, source = economics.target_drr(econ, prod.target_drr if prod else None)
+        rows.append({**econ, "nm_id": p["nm_id"], "article": p["article"], "abc": p["abc_revenue"],
+                     "revenue": p["revenue"], "ads": p["ads"], "fact_drr": p["drr_pct"],
+                     "profit": p["profit"], "manual_drr": prod.target_drr if prod else None,
+                     "target_drr": target, "target_source": source,
+                     "buyout_pct": prod.buyout_pct if prod else None,
+                     "stock_days": prod.stock_days if prod else None})
+    return {"profit_share": share, "period": report["period"]}, rows
+
+
+async def update_economics(session, seller_id: int) -> int:
+    """Записывает маржу до рекламы и ДРР безубыточности в товары: их берёт движок ставок."""
+    _, rows = await economics_rows(session, seller_id)
+    products = {p.nm_id: p for p in (await session.scalars(
+        select(Product).where(Product.seller_id == seller_id))).all()}
+    for r in rows:
+        prod = products.get(r["nm_id"])
+        if prod is None:
+            prod = Product(seller_id=seller_id, nm_id=r["nm_id"])
+            session.add(prod)
+        prod.margin = r["margin_unit"]
+        prod.breakeven_drr, prod.recommended_drr = r["breakeven_drr"], r["recommended_drr"]
+    await session.commit()
     return len(rows)
 
 

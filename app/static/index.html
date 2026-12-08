@@ -5,57 +5,128 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WB Ads AI</title>
 <style>
-  :root { --bg:#f3f5f4; --card:#fff; --ink:#15211d; --mute:#6b7773; --line:#e1e6e3; --acc:#0f766e; --soft:#e0f2ef; --ok:#15803d; --bad:#b42318; --warn:#b45309; --warnbg:#fdf0dc; }
+  :root {
+    --bg:#f4f5f7; --card:#fff; --ink:#191919; --mute:#666; --faint:#8a8f98; --line:#e7e8eb; --grid:#e7e7e7;
+    --acc:#257de0; --acc-ink:#1b64be; --soft:#eaf2fd; --side:#11161f; --side-ink:#c9ced6;
+    --ok:#006c10; --okbg:#e7f6ea; --bad:#c0302f; --badbg:#fdecec; --warn:#8a5a00; --warnbg:#fff4dc;
+    --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --s5:#ee7fac; --s6:#008a17; --s7:#6a4ce2; --s8:#ec4647;
+    --prev:#a3a8b0; --radius:14px; --shadow:0 1px 2px rgba(16,24,40,.04), 0 1px 3px rgba(16,24,40,.06);
+  }
   * { box-sizing:border-box; }
-  body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
-  a { color:var(--acc); text-decoration:none; } a:hover { text-decoration:underline; }
-  header { display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
-  header .logo { font-weight:700; font-size:17px; color:var(--ink); margin-right:auto; }
-  main { max-width:1240px; margin:0 auto; padding:20px; display:grid; grid-template-columns:minmax(0,1fr); gap:16px; }
-  section, .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
-  h1 { font-size:22px; margin:0; } h2 { font-size:16px; margin:0 0 12px; }
+  body { margin:0; font:14.5px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,system-ui,sans-serif;
+    background:var(--bg); color:var(--ink); -webkit-font-smoothing:antialiased; }
+  a { color:var(--acc-ink); text-decoration:none; } a:hover { text-decoration:underline; }
+  /* каркас: боковое меню + рабочая область */
+  #side { position:fixed; inset:0 auto 0 0; width:232px; background:var(--side); color:var(--side-ink); padding:18px 12px;
+    display:flex; flex-direction:column; gap:4px; z-index:6; }
+  #side.hidden + .app { margin-left:0; }
+  #side .brand { display:flex; align-items:center; gap:10px; color:#fff; font-weight:700; font-size:16px; padding:4px 10px 18px; }
+  #side .brand i { width:28px; height:28px; border-radius:8px; background:linear-gradient(135deg,#257de0,#6a4ce2); display:inline-block; }
+  #side .shop { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:#7d8592; padding:10px 10px 6px; }
+  #side a { display:flex; align-items:center; gap:10px; color:var(--side-ink); padding:9px 10px; border-radius:9px; font-size:14px; }
+  #side a:hover { background:rgba(255,255,255,.06); text-decoration:none; color:#fff; }
+  #side a.on { background:rgba(37,125,224,.22); color:#fff; font-weight:600; }
+  #side a svg { width:18px; height:18px; flex:none; opacity:.85; }
+  #side .foot { margin-top:auto; font-size:12px; color:#7d8592; padding:10px; }
+  .app { margin-left:232px; min-height:100vh; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:12px 28px; background:rgba(244,245,247,.9);
+    backdrop-filter:blur(8px); position:sticky; top:0; z-index:5; border-bottom:1px solid var(--line); }
+  header .logo { font-weight:700; font-size:16px; color:var(--ink); margin-right:auto; }
+  main { max-width:1320px; margin:0 auto; padding:22px 28px 48px; display:grid; grid-template-columns:minmax(0,1fr); gap:18px; }
+  section, .card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:18px 20px; box-shadow:var(--shadow); }
+  h1 { font-size:24px; margin:0; letter-spacing:-.01em; } h2 { font-size:15.5px; margin:0 0 12px; letter-spacing:-.005em; }
+  .sub { color:var(--mute); font-size:13px; margin:2px 0 0; }
   .row { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
-  .between { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
-  label { display:grid; gap:4px; font-size:12px; color:var(--mute); }
+  .between { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; }
+  label { display:grid; gap:5px; font-size:12px; color:var(--mute); font-weight:500; }
   label.inline { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--ink); }
-  input, select { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); min-width:0; }
-  input[type=number] { width:120px; }
-  button { font:inherit; padding:8px 14px; border:1px solid var(--acc); border-radius:8px; background:var(--acc); color:#fff; cursor:pointer; }
-  button.ghost { background:transparent; color:var(--acc); } button.small { padding:4px 9px; font-size:13px; }
-  button.plain { border-color:var(--line); background:#fff; color:var(--ink); }
+  input, select { font:inherit; padding:8px 10px; border:1px solid #d5d8de; border-radius:9px; background:#fff; color:var(--ink); min-width:0; }
+  input:focus, select:focus { outline:2px solid rgba(37,125,224,.35); border-color:var(--acc); }
+  input[type=number] { width:130px; }
+  button { font:inherit; font-weight:600; padding:8px 14px; border:1px solid var(--acc); border-radius:9px; background:var(--acc); color:#fff; cursor:pointer; }
+  button:hover { background:var(--acc-ink); border-color:var(--acc-ink); }
+  button.ghost { background:transparent; color:var(--acc-ink); } button.ghost:hover { background:var(--soft); }
+  button.small { padding:5px 10px; font-size:13px; }
+  button.plain { border-color:#d5d8de; background:#fff; color:var(--ink); } button.plain:hover { background:#f2f3f5; }
   button:disabled { opacity:.5; cursor:wait; }
-  .tabs { display:flex; gap:4px; flex-wrap:wrap; }
-  .tabs a { padding:7px 12px; border-radius:8px; color:var(--ink); } .tabs a.on { background:var(--soft); color:var(--acc); font-weight:600; }
-  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; }
-  .tile { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#fff; }
-  .tile b { display:block; font-size:19px; font-variant-numeric:tabular-nums; } .tile span { font-size:12px; color:var(--mute); }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
+  .seg { display:inline-flex; background:#e9ebef; border-radius:10px; padding:3px; gap:2px; }
+  .seg button { background:transparent; border:0; color:var(--mute); padding:5px 12px; font-size:13px; border-radius:8px; }
+  .seg button.on { background:#fff; color:var(--ink); box-shadow:var(--shadow); }
+  .tabs { display:none; }
+  /* плитки показателей */
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+  .tile { border:1px solid var(--line); border-radius:12px; padding:12px 14px; background:#fff; }
+  .tile span { display:block; font-size:12.5px; color:var(--mute); }
+  .tile b { display:block; font-size:21px; font-weight:650; letter-spacing:-.01em; font-variant-numeric:tabular-nums; margin-top:2px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:14px; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px; box-shadow:var(--shadow); }
+  .kpi .l { font-size:13px; color:var(--mute); }
+  .kpi .v { font-size:27px; font-weight:680; letter-spacing:-.02em; font-variant-numeric:tabular-nums; margin:4px 0 6px; }
+  .kpi .p { font-size:12.5px; color:var(--faint); }
+  .delta { display:inline-flex; align-items:center; gap:3px; font-size:12.5px; font-weight:600; padding:1px 7px; border-radius:20px; }
+  .delta.good { color:var(--ok); background:var(--okbg); } .delta.bad { color:var(--bad); background:var(--badbg); }
+  .delta.flat { color:var(--mute); background:#f0f1f3; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:16px; }
+  .grid2 { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(0,1fr); gap:16px; align-items:start; }
+  @media (max-width:1100px) { .grid2 { grid-template-columns:minmax(0,1fr); } }
   .scroll { overflow-x:auto; }
   table { border-collapse:collapse; width:100%; font-size:13.5px; }
-  th, td { text-align:left; padding:8px 9px; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:middle; }
-  td.wrap { white-space:normal; min-width:230px; } th { font-size:12px; color:var(--mute); font-weight:600; }
+  th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:middle; }
+  tr:hover td { background:#fafbfc; }
+  td.wrap { white-space:normal; min-width:230px; }
+  th { font-size:11.5px; color:var(--faint); font-weight:600; text-transform:uppercase; letter-spacing:.04em; background:#fafbfc; }
   td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
-  .chip { display:inline-block; padding:2px 8px; border-radius:20px; font-size:12px; background:var(--soft); color:var(--acc); margin:1px 2px 1px 0; }
-  .chip.warn { background:var(--warnbg); color:var(--warn); } .chip.gray { background:#eef0ef; color:var(--mute); }
+  .chip { display:inline-block; padding:2px 9px; border-radius:20px; font-size:12px; font-weight:500; background:var(--soft); color:var(--acc-ink); margin:1px 3px 1px 0; }
+  .chip.warn { background:var(--warnbg); color:var(--warn); } .chip.gray { background:#eef0f3; color:var(--mute); }
+  .chip.bad { background:var(--badbg); color:var(--bad); } .chip.ok { background:var(--okbg); color:var(--ok); }
   .up { color:var(--ok); } .down { color:var(--bad); } .mute { color:var(--mute); } .hidden { display:none !important; }
   .switch { position:relative; display:inline-block; width:38px; height:22px; vertical-align:middle; }
   .switch input { opacity:0; width:0; height:0; }
-  .switch i { position:absolute; inset:0; background:#cfd6d3; border-radius:22px; transition:.15s; cursor:pointer; }
+  .switch i { position:absolute; inset:0; background:#cfd4dc; border-radius:22px; transition:.15s; cursor:pointer; }
   .switch i:before { content:""; position:absolute; width:16px; height:16px; left:3px; top:3px; background:#fff; border-radius:50%; transition:.15s; }
   .switch input:checked + i { background:var(--acc); } .switch input:checked + i:before { transform:translateX(16px); }
-  .event { display:grid; grid-template-columns:auto 1fr auto; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); align-items:start; }
+  .event { display:grid; grid-template-columns:auto 1fr auto; gap:12px; padding:11px 0; border-bottom:1px solid var(--line); align-items:start; }
+  .card .event { grid-template-columns:auto 1fr; } .card .event > span:last-child { grid-column:2; }
   .event:last-child { border-bottom:0; } .event time { font-size:12px; color:var(--mute); white-space:nowrap; }
-  #msg { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:var(--ink); color:#fff; padding:10px 16px; border-radius:8px; max-width:90vw; display:none; z-index:30; }
-  #modal { position:fixed; inset:0; background:rgba(21,33,29,.45); display:none; align-items:flex-start; justify-content:center; padding:6vh 14px; z-index:20; overflow:auto; }
-  #modal .card { width:100%; max-width:520px; display:grid; gap:14px; }
-  #advice { white-space:pre-wrap; margin-top:12px; }
+  .note { border-radius:10px; padding:10px 12px; font-size:13px; background:var(--warnbg); color:#5c4000; }
+  .note.info { background:var(--soft); color:#123a6b; }
+  #msg { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); background:#11161f; color:#fff; padding:11px 18px; border-radius:10px; max-width:90vw; display:none; z-index:30; box-shadow:0 8px 24px rgba(0,0,0,.2); }
+  #modal { position:fixed; inset:0; background:rgba(17,22,31,.45); display:none; align-items:flex-start; justify-content:center; padding:6vh 14px; z-index:20; overflow:auto; }
+  #modal .card { width:100%; max-width:560px; display:grid; gap:14px; }
+  #advice, .ai-text { margin-top:12px; line-height:1.55; }
   .chat { display:grid; gap:10px; max-height:58vh; overflow:auto; padding:4px 2px; }
-  .bubble { padding:10px 12px; border-radius:12px; white-space:pre-wrap; max-width:85%; }
-  .bubble.user { background:var(--soft); justify-self:end; } .bubble.assistant { background:#f6f7f6; border:1px solid var(--line); }
-  .alerts li { margin:4px 0; }
+  .bubble { padding:11px 14px; border-radius:14px; white-space:pre-wrap; max-width:85%; }
+  .bubble.user { background:var(--soft); justify-self:end; } .bubble.assistant { background:#f6f7f9; border:1px solid var(--line); }
+  .md-text p { margin:0 0 8px; } .md-text h3 { font-size:15px; margin:12px 0 6px; } .md-text .li { margin:0 0 5px 4px; }
+  .md-text table { margin:8px 0 12px; } .md-text hr { border:0; border-top:1px solid var(--line); margin:12px 0; }
+  .md-text td.wrap { min-width:120px; font-size:13px; } .md-text code { background:#f0f1f3; padding:1px 5px; border-radius:5px; }
+  .bubble.assistant { white-space:normal; }
+  .alerts { margin:0; padding:0; list-style:none; } .alerts li { padding:8px 0; border-bottom:1px solid var(--line); font-size:13.5px; }
+  .alerts li:last-child { border-bottom:0; }
+  /* графики */
+  .chart { position:relative; }
+  .chart svg { display:block; width:100%; overflow:visible; }
+  .chart .axis { font-size:11px; fill:#8a8f98; font-variant-numeric:tabular-nums; }
+  .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:12.5px; color:var(--mute); margin:0 0 8px; }
+  .legend i { display:inline-block; width:14px; height:0; border-top:2px solid; vertical-align:middle; margin-right:6px; }
+  .legend i.dash { border-top-style:dashed; } .legend i.box { width:10px; height:10px; border:0; border-radius:3px; }
+  .tip { position:absolute; pointer-events:none; background:#fff; border:1px solid var(--line); border-radius:10px; padding:8px 10px;
+    font-size:12.5px; box-shadow:0 6px 20px rgba(16,24,40,.12); white-space:nowrap; z-index:3; display:none; }
+  .tip .t { color:var(--mute); margin-bottom:3px; } .tip .r { display:flex; align-items:center; gap:7px; }
+  .tip .r i { width:12px; border-top:2px solid; } .tip .r b { font-variant-numeric:tabular-nums; }
+  .stack { display:flex; gap:2px; height:22px; border-radius:6px; overflow:hidden; margin:6px 0 14px; }
+  .stack div { height:100%; } .stack div:hover { filter:brightness(1.08); }
+  .slist { display:grid; gap:2px; } .slist div { display:grid; grid-template-columns:12px 1fr auto auto; gap:10px; align-items:center; font-size:13.5px; padding:5px 0; }
+  .slist i { width:10px; height:10px; border-radius:3px; } .slist .pc { color:var(--mute); min-width:52px; text-align:right; font-variant-numeric:tabular-nums; }
+  .slist .val { font-variant-numeric:tabular-nums; font-weight:600; }
+  details.tbl summary { cursor:pointer; color:var(--mute); font-size:12.5px; margin-top:6px; }
+  .login { max-width:420px; margin:10vh auto 0; }
+  @media (max-width:860px) { #side { display:none; } .app { margin-left:0; } main, header { padding-left:14px; padding-right:14px; } }
 </style>
 </head>
 <body>
+<aside id="side" class="hidden"></aside>
+<div class="app">
 <header>
   <a class="logo" href="#/shops">WB Ads AI</a>
   <span id="mode" class="chip hidden"></span>
@@ -63,6 +134,7 @@
   <button id="logout" class="small plain hidden" data-action="logout">Выйти</button>
 </header>
 <main id="view"></main>
+</div>
 <div id="modal"></div>
 <div id="msg"></div>
 
@@ -106,13 +178,67 @@ function totalsTiles(t, budget) {
     ${tile("CPC, ₽", num(t.cpc, 2))}${tile("Заказы", num(t.orders))}${tile("Расход, ₽", num(t.spend))}${tile("ДРР, %", num(t.drr, 1))}
     ${tile("Сегодня, ₽", num(t.spend_today) + (budget ? ` <span class="mute" style="font-size:13px">/ ${num(budget)}</span>` : ""))}</div>`;
 }
-function shopHead(o, active) {
-  const id = o.seller.id, tab = (key, label, href) => `<a class="${active === key ? "on" : ""}" href="${href}">${label}</a>`;
-  return `<div class="between"><div><a href="#/shops" class="mute">Магазины</a> / <h1 style="display:inline">${esc(o.seller.name)}</h1></div>
-    <div class="row"><span class="mute" style="font-size:13px">${o.seller.last_error ? "Ошибка: " + esc(o.seller.last_error) : "Обновлено: " + when(o.seller.last_sync)}</span>
-    <button data-action="refresh" data-id="${id}">Обновить данные</button></div></div>
-    <div class="tabs">${tab("sales", "Продажи", `#/shop/${id}/sales`)}${isOwner() ? tab("finance", "Финансы", `#/shop/${id}/finance`) : ""}${tab("products", "Реклама", `#/shop/${id}`)}${tab("manager", "Менеджер", `#/shop/${id}/manager`)}${tab("feed", "Лента событий", `#/shop/${id}/feed`)}${isOwner() ? tab("settings", "Настройки", `#/shop/${id}/settings`) : ""}</div>`;
+const ICON = {
+  dashboard: '<path d="M3 13h8V3H3zm10 8h8V11h-8zM3 21h8v-6H3zm10-18v6h8V3z"/>',
+  sales: '<path d="M4 19V9m6 10V5m6 14v-7m5 7H3"/>',
+  economics: '<path d="M12 3v18m4-14H10a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6H7"/>',
+  finance: '<path d="M3 7h18v12H3zM3 11h18M7 15h3"/>',
+  products: '<path d="M3 11l18-7-7 18-2-8z"/>',
+  manager: '<path d="M4 5h16v11H8l-4 4z"/>',
+  feed: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  settings: '<path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 3l2-1-2-4-2 1-2-1-1-2h-4l-1 2-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4z"/>',
+};
+const NAV = [["dashboard", "Сводка", ""], ["sales", "Продажи и остатки", "/sales"], ["economics", "Себестоимость и ДРР", "/economics", true],
+  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["manager", "ИИ-менеджер", "/manager"],
+  ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
+const TITLE = { dashboard: "Сводка", sales: "Продажи и остатки", economics: "Себестоимость и ДРР", finance: "Финансы",
+  products: "Реклама и ставки", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
+function sideNav(o, active) {
+  const id = o.seller.id, side = $("#side");
+  side.classList.remove("hidden");
+  side.innerHTML = `<div class="brand"><i></i>WB Ads AI</div><div class="shop">${esc(o.seller.name)}</div>`
+    + NAV.filter((n) => !n[3] || isOwner()).map(([key, label, path]) => `<a class="${active === key ? "on" : ""}" href="#/shop/${id}${path}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICON[key]}</svg>${label}</a>`).join("")
+    + `<div class="foot">${dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим: автопилот включён"}</div>`;
 }
+function shopHead(o, active, extra = "") {
+  sideNav(o, active);
+  return `<div class="between"><div><h1>${TITLE[active] || ""}</h1>
+      <p class="sub">${o.seller.last_error ? '<span class="down">Ошибка обновления: ' + esc(o.seller.last_error) + "</span>" : "Данные WB обновлены " + when(o.seller.last_sync)}</p></div>
+    <div class="row" style="align-items:center">${extra}<button class="plain" data-action="refresh" data-id="${o.seller.id}">Обновить данные</button></div></div>`;
+}
+// Плитка с изменением к прошлому периоду. good: "up" — рост хорош, "down" — рост плох, null — нейтрально.
+function kpi(label, value, delta, good = "up", note = "", unit = "%") {
+  let d = "";
+  if (delta != null) {
+    const dir = delta > 0 ? "up" : delta < 0 ? "down" : "flat";
+    const cls = dir === "flat" || good == null ? "flat" : dir === good ? "good" : "bad";
+    d = `<span class="delta ${cls}">${dir === "up" ? "▲" : dir === "down" ? "▼" : "•"} ${delta > 0 ? "+" : ""}${num(delta, 1)}${unit === "%" ? "%" : " п.п."}</span>`;
+  }
+  return `<div class="kpi"><div class="l">${label}</div><div class="v">${value}</div><div class="p">${d} ${note}</div></div>`;
+}
+// Разметка ответов ИИ: текст сначала экранируется, потом заголовки, **жирный**, списки и таблицы.
+function md(text) {
+  const inline = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+  const lines = String(text || "").split("\n"), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^\s*\|.*\|\s*$/.test(l)) {
+      const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
+      i--;
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const body = rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r));
+      out.push(`<div class="scroll"><table class="md">${body.map((r, k) => `<tr>${cells(r).map((c) => k ? `<td class="wrap">${inline(c)}</td>` : `<th>${inline(c)}</th>`).join("")}</tr>`).join("")}</table></div>`);
+    } else if (/^#{1,4}\s/.test(l)) out.push(`<h3>${inline(l.replace(/^#+\s/, ""))}</h3>`);
+    else if (/^\s*[-*]\s/.test(l)) out.push(`<div class="li">• ${inline(l.replace(/^\s*[-*]\s/, ""))}</div>`);
+    else if (/^\s*\d+[.)]\s/.test(l)) out.push(`<div class="li">${inline(l.trim())}</div>`);
+    else if (l.trim() === "---") out.push("<hr>");
+    else out.push(l.trim() ? `<p>${inline(l)}</p>` : "");
+  }
+  return `<div class="md-text">${out.join("")}</div>`;
+}
+const money = (v) => v == null ? "—" : Math.abs(v) >= 1e6 ? num(v / 1e6, 2) + " млн ₽" : num(v) + " ₽";
 function aiCell(o, p) {
   const s = p.settings;
   return `<label class="switch" title="Автоприменение советов по этому товару"><input type="checkbox" data-action="toggle-ai" data-id="${o.seller.id}" data-nm="${p.nm_id}" ${s.ai_enabled ? "checked" : ""}><i></i></label>
@@ -125,9 +251,201 @@ async function loadOverview(id, force) {
   return cache[id];
 }
 
+/* ---------- графики: SVG без библиотек, одна ось, подсказка при наведении ---------- */
+const CW = 720, charts = {};
+const axisNum = (v) => Math.abs(v) >= 1e6 ? num(v / 1e6, 1) + " млн" : Math.abs(v) >= 1e4 ? num(v / 1e3) + " тыс" : num(v);
+const dayLabel = (d) => d.slice(8, 10) + "." + d.slice(5, 7);
+function niceStep(range) {
+  const raw = range / 4, p = 10 ** Math.floor(Math.log10(raw || 1)), n = raw / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+}
+function scaleY(values, h, top = 10, bottom = 24) {
+  const vals = values.filter((v) => v != null);
+  let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  if (hi === lo) hi = lo + 1;
+  const step = niceStep(hi - lo);
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const y = (v) => top + (hi - v) / (hi - lo) * (h - top - bottom);
+  const ticks = []; for (let t = lo; t <= hi + step / 2; t += step) ticks.push(t);
+  return { y, ticks, lo, hi };
+}
+function frame(labels, sc, h, w = CW, left = 52) {
+  const n = labels.length, x = (i) => left + (n === 1 ? (w - left) / 2 : i * (w - left - 8) / (n - 1));
+  const CW = w;
+  const every = Math.ceil(n / (w < 600 ? 5 : 8));
+  const grid = sc.ticks.map((t) => `<line x1="${left}" x2="${CW}" y1="${sc.y(t)}" y2="${sc.y(t)}" stroke="var(--grid)" stroke-width="1"/>
+    <text class="axis" x="${left - 8}" y="${sc.y(t) + 4}" text-anchor="end">${axisNum(t)}</text>`).join("");
+  const xl = labels.map((l, i) => (i % every || n - 1 - i < every * 0.6) && i !== n - 1 ? "" : `<text class="axis" x="${x(i)}" y="${h - 6}" text-anchor="middle">${dayLabel(l)}</text>`).join("");
+  return { x, grid, xl, left };
+}
+// series: [{name, values, color, dash, unit}]
+function lineChart(id, labels, series, { h = 230, unit = "₽", digits = 0, w = CW } = {}) {
+  const sc = scaleY(series.flatMap((s) => s.values), h), f = frame(labels, sc, h, w);
+  const paths = series.map((s) => {
+    let d = "", on = false;
+    s.values.forEach((v, i) => { if (v == null) { on = false; return; } d += (on ? "L" : "M") + f.x(i).toFixed(1) + " " + sc.y(v).toFixed(1); on = true; });
+    const last = s.values.reduce((a, v, i) => v != null ? i : a, -1);
+    return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" ${s.dash ? 'stroke-dasharray="5 4"' : ""}/>`
+      + (last >= 0 && !s.dash ? `<circle cx="${f.x(last)}" cy="${sc.y(s.values[last])}" r="4" fill="${s.color}" stroke="#fff" stroke-width="2"/>` : "");
+  }).join("");
+  charts[id] = { labels, series, x: f.x, left: f.left, unit, digits, kind: "line", h, w };
+  return chartBox(id, series.length > 1 ? series : [], h, f.grid + f.xl + paths + `<line class="cross" y1="10" y2="${h - 24}" stroke="#b8bcc4" stroke-width="1" visibility="hidden"/>`);
+}
+// Столбцы одного ряда; отрицательные значения — второй цвет (полярность), неизвестные дни пропускаются.
+function barChart(id, labels, values, { h = 200, color = "var(--s1)", neg = "var(--s8)", unit = "₽", digits = 0, name = "", w = CW } = {}) {
+  const sc = scaleY(values, h), f = frame(labels, sc, h, w), n = labels.length;
+  const bw = Math.min(24, (w - f.left) / n * 0.62);
+  const bars = values.map((v, i) => {
+    if (v == null || v === 0) return "";
+    const y0 = sc.y(0), y1 = sc.y(v), top = Math.min(y0, y1), hgt = Math.max(1, Math.abs(y0 - y1)), x = f.x(i) - bw / 2, r = Math.min(4, hgt);
+    // скругление 4px только у конца столбца, у основания — прямой угол
+    const d = v > 0 ? `M${x} ${y0}V${top + r}Q${x} ${top} ${x + r} ${top}H${x + bw - r}Q${x + bw} ${top} ${x + bw} ${top + r}V${y0}Z`
+      : `M${x} ${y0}V${top + hgt - r}Q${x} ${top + hgt} ${x + r} ${top + hgt}H${x + bw - r}Q${x + bw} ${top + hgt} ${x + bw} ${top + hgt - r}V${y0}Z`;
+    return `<path d="${d}" fill="${v < 0 ? neg : color}"/>`;
+  }).join("");
+  charts[id] = { labels, series: [{ name, values, color }], x: f.x, left: f.left, unit, digits, kind: "bar", h, w };
+  return chartBox(id, [], h, f.grid + f.xl + bars + `<line x1="${f.left}" x2="${w}" y1="${sc.y(0)}" y2="${sc.y(0)}" stroke="#c9cdd3"/>`
+    + `<rect class="hl" y="10" height="${h - 34}" width="${bw + 8}" fill="rgba(37,125,224,.07)" visibility="hidden"/>`);
+}
+function chartBox(id, legend, h, body) {
+  const leg = legend.length ? `<div class="legend">${legend.map((s) => `<span><i class="${s.dash ? "dash" : ""}" style="border-color:${s.color}"></i>${esc(s.name)}</span>`).join("")}</div>` : "";
+  const c = charts[id];
+  const table = `<details class="tbl"><summary>Таблица</summary><div class="scroll"><table><tr><th>День</th>${c.series.map((s) => `<th class="num">${esc(s.name || "Значение")}</th>`).join("")}</tr>
+    ${c.labels.map((l, i) => `<tr><td>${dayLabel(l)}</td>${c.series.map((s) => `<td class="num">${s.values[i] == null ? "—" : num(s.values[i], c.digits)}</td>`).join("")}</tr>`).join("")}</table></div></details>`;
+  return `${leg}<div class="chart" id="${id}"><svg viewBox="0 0 ${c.w} ${h}" role="img">${body}</svg><div class="tip"></div></div>${table}`;
+}
+function bindCharts() {
+  Object.keys(charts).forEach((id) => {
+    const el = document.getElementById(id); if (!el || el.dataset.bound) return;
+    el.dataset.bound = 1;
+    const c = charts[id], svg = el.querySelector("svg"), tip = el.querySelector(".tip");
+    const move = (ev) => {
+      const r = svg.getBoundingClientRect(), k = c.w / r.width, px = (ev.clientX - r.left) * k;
+      if (px < c.left - 10) return leave();
+      let i = 0, best = 1e9;
+      c.labels.forEach((_, j) => { const dd = Math.abs(c.x(j) - px); if (dd < best) { best = dd; i = j; } });
+      const cross = svg.querySelector(".cross"), hl = svg.querySelector(".hl");
+      if (cross) { cross.setAttribute("x1", c.x(i)); cross.setAttribute("x2", c.x(i)); cross.setAttribute("visibility", "visible"); }
+      if (hl) { hl.setAttribute("x", c.x(i) - hl.getAttribute("width") / 2); hl.setAttribute("visibility", "visible"); }
+      tip.replaceChildren();
+      const t = document.createElement("div"); t.className = "t"; t.textContent = dayLabel(c.labels[i]); tip.append(t);
+      c.series.forEach((s) => {
+        const row = document.createElement("div"); row.className = "r";
+        const key = document.createElement("i"); key.style.borderColor = s.color; if (s.dash) key.style.borderTopStyle = "dashed";
+        const b = document.createElement("b"); b.textContent = s.values[i] == null ? "нет данных" : num(s.values[i], c.digits) + " " + c.unit;
+        const n = document.createElement("span"); n.className = "mute"; n.textContent = s.name || "";
+        if (s.labels) n.textContent += " (" + dayLabel(s.labels[i]) + ")";
+        row.append(key, b, n); tip.append(row);
+      });
+      tip.style.display = "block";
+      const x = c.x(i) / k, w = tip.offsetWidth;
+      tip.style.left = Math.max(0, Math.min(r.width - w, x + 12 > r.width - w ? x - w - 12 : x + 12)) + "px";
+      tip.style.top = "8px";
+    };
+    const leave = () => { tip.style.display = "none"; svg.querySelectorAll(".cross,.hl").forEach((e) => e.setAttribute("visibility", "hidden")); };
+    svg.addEventListener("pointermove", move); svg.addEventListener("pointerleave", leave);
+  });
+}
+
+/* ---------- сводка ---------- */
+let dashDays = 7;
+const STRUCT = [["cogs", "Себестоимость", "var(--s1)"], ["wb_fee", "Комиссия WB", "var(--s2)"], ["logistics", "Логистика", "var(--s3)"],
+  ["ads", "Реклама", "var(--s4)"], ["other", "Хранение, приёмка, штрафы, удержания", "var(--s5)"], ["profit", "Прибыль", "var(--s6)"]];
+function structureCard(st, fp, id, missing) {
+  if (!st || !st.revenue) return `<section><h2>Куда уходит выручка</h2><p class="mute">Финансового отчёта WB за период ещё нет.</p></section>`;
+  const v = Object.fromEntries(st.rows.map((r) => [r.key, r.value]));
+  v.other = (v.other || 0) + (v.deduction || 0);
+  const rows = STRUCT.map(([k, label, color]) => ({ k, label, color, value: v[k] || 0 }));
+  const profit = v.profit || 0, base = profit >= 0 ? st.revenue : st.revenue - profit;
+  const segs = rows.filter((r) => r.value > 0);
+  return `<section><h2>Куда уходит выручка</h2>
+    <p class="sub" style="margin:-8px 0 6px">Выручка ${money(st.revenue)} по финотчёту WB${fp && fp.last_report_day ? ", последний день отчёта " + fp.last_report_day.split("-").reverse().join(".") : ""}</p>
+    <div class="stack" role="img" aria-label="Структура выручки">${segs.map((r) => `<div title="${esc(r.label)}: ${num(r.value)} ₽" style="width:${r.value / base * 100}%;background:${r.color}"></div>`).join("")}</div>
+    <div class="slist">${rows.map((r) => `<div><i style="background:${r.k === "profit" && r.value < 0 ? "transparent;border:2px solid var(--s8)" : r.color}"></i>
+      <span>${r.k === "profit" && r.value < 0 ? "Убыток" : esc(r.label)}</span><span class="val ${r.k === "profit" ? (r.value < 0 ? "down" : "up") : ""}">${num(r.value)} ₽</span>
+      <span class="pc">${num(r.value / st.revenue * 100, 1)}%</span></div>`).join("")}</div>
+    ${missing ? `<p class="note" style="margin-top:10px">Себестоимость не указана у ${missing} товаров, поэтому прибыль здесь завышена. <a href="#/shop/${id}/economics">Заполнить</a></p>` : ""}
+    ${v.deduction ? `<p class="sub" style="margin-top:10px">В том числе удержания WB ${num(v.deduction)} ₽. Если реклама оплачивается с баланса, часть удержаний — это она же, и прибыль занижена (сверка — в плане работ).</p>` : ""}</section>`;
+}
+async function viewDashboard(id) {
+  const [o, d] = await Promise.all([loadOverview(id), api(`/sellers/${id}/dashboard?days=${dashDays}`)]);
+  const t = d.totals, dl = d.delta, owner = isOwner(), labels = d.current.map((r) => r.day), noProfit = !d.profit_coverage_pct;
+  const seg = `<div class="seg">${[7, 14, 30].map((n) => `<button class="${n === dashDays ? "on" : ""}" data-action="dash-days" data-id="${id}" data-d="${n}">${n} дней</button>`).join("")}</div>`;
+  const prevNote = d.prev_totals.orders_sum == null ? "сравнения нет: история короче" : `к прошлым ${d.days} дн.`;
+  const kpis = [
+    kpi("Заказы", money(t.orders_sum), dl.orders_sum, "up", `${num(t.orders_qty)} шт. · ${prevNote}`),
+    kpi("Выкупы", money(t.sales_sum), dl.sales_sum, "up", `${num(t.sales_qty)} шт.`),
+    owner ? kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(d.profit_coverage_pct)}% выкупов с себестоимостью`) : "",
+    kpi("Реклама", money(t.ad_spend), dl.ad_spend, null, prevNote),
+    kpi("ДРР", t.drr == null ? "—" : num(t.drr, 1) + "%", dl.drr, "down", "реклама / заказы", "pp"),
+    kpi("Средний чек", money(t.avg_check), dl.avg_check, "up"),
+  ].join("");
+  const ordersChart = lineChart("chOrders", labels, [
+    { name: `Последние ${d.days} дн.`, values: d.current.map((r) => r.orders_sum), color: "var(--s1)" },
+    { name: `Прошлые ${d.days} дн.`, values: d.previous.map((r) => r.orders_sum), color: "var(--prev)", dash: true, labels: d.previous.map((r) => r.day) }]);
+  const sw = owner ? 420 : 560;
+  const adChart = barChart("chAds", labels, d.current.map((r) => r.ads_known ? r.ad_spend : null), { name: "Реклама", w: sw, h: 210 });
+  const drrChart = lineChart("chDrr", labels, [{ name: "ДРР", values: d.current.map((r) => r.drr), color: "var(--s1)" }], { h: 210, unit: "%", digits: 1, w: sw });
+  const profitChart = owner && !noProfit ? barChart("chProfit", labels, d.current.map((r) => r.ads_known ? r.profit : null), { name: "Прибыль, оценка", w: sw, h: 210 })
+    : `<p class="note">Оценка прибыли появится, когда будет указана себестоимость. <a href="#/shop/${id}/economics">Заполнить</a></p>`;
+  const attention = `<section><h2>Требует внимания</h2>${d.alerts.length ? `<ul class="alerts">${d.alerts.slice(0, 8).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : '<p class="mute">Тревог нет.</p>'}
+    ${d.low_stock.length ? `<h2 style="margin-top:16px">Скоро закончатся</h2><div class="scroll"><table><tr><th>Артикул</th><th class="num">Остаток</th><th class="num">Хватит, дн.</th><th class="num">Заказы 7 дн.</th></tr>
+      ${d.low_stock.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td><td class="num">${num(p.stock)}</td>
+        <td class="num"><span class="chip ${p.days_left < 3 ? "bad" : "warn"}">${num(p.days_left, 1)}</span></td><td class="num">${num(p.orders_qty_7)}</td></tr>`).join("")}</table></div>` : ""}</section>`;
+  const tops = owner ? `<section><h2>Товары по прибыли за ${d.days} дн.</h2>
+    ${d.missing_cost ? `<p class="note">Нет себестоимости у ${d.missing_cost} товаров — их прибыль не считается. <a href="#/shop/${id}/economics">Заполнить</a></p>` : ""}
+    <table><tr><th>Лучшие</th><th class="num">Прибыль</th><th class="num">Маржа</th></tr>${d.top_profit.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td>
+      <td class="num up">${num(p.profit)} ₽</td><td class="num">${num(p.margin_pct, 1)}%</td></tr>`).join("") || '<tr><td class="mute" colspan="3">Нет данных</td></tr>'}</table>
+    ${d.worst_profit.length ? `<table style="margin-top:12px"><tr><th>Убыточные</th><th class="num">Убыток</th><th class="num">Реклама</th></tr>${d.worst_profit.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td>
+      <td class="num down">${num(p.profit)} ₽</td><td class="num">${num(p.ads)} ₽</td></tr>`).join("")}</table>` : ""}</section>` : "";
+  view.innerHTML = shopHead(o, "dashboard", seg) + `<div class="kpis">${kpis}</div>
+    <div class="grid2"><section><h2>Заказы по дням, ₽</h2>${ordersChart}</section>${owner ? structureCard(d.structure, d.finance_period, id, d.missing_cost) : attention}</div>
+    <div class="grid"><section><h2>Расход на рекламу, ₽</h2>${adChart}</section><section><h2>ДРР по дням, %</h2>${drrChart}</section>
+      ${owner ? `<section><h2>Прибыль по дням, оценка, ₽</h2>${profitChart}<p class="sub">Выкупы × маржа единицы до рекламы − реклама. Точная прибыль — в «Финансах», по отчёту WB.</p></section>` : ""}</div>
+    ${owner ? `<div class="grid2">${attention}${tops}</div>` : ""}`;
+  bindCharts();
+}
+
+/* ---------- себестоимость и ДРР ---------- */
+async function viewEconomics(id) {
+  const [o, e] = await Promise.all([loadOverview(id), api(`/sellers/${id}/economics`)]);
+  const rows = e.products, withCost = rows.filter((r) => r.cost_price != null).length;
+  const priced = rows.filter((r) => r.margin_pct != null), loss = priced.filter((r) => r.margin_unit <= 0).length;
+  const avgMargin = priced.length ? priced.reduce((a, r) => a + r.margin_pct * (r.revenue || 0), 0) / priced.reduce((a, r) => a + (r.revenue || 0), 0) : null;
+  const extra = `<button class="plain" data-action="cost-template" data-id="${id}">Скачать шаблон Excel</button>
+    <button class="plain" data-action="cost-upload" data-id="${id}">Загрузить файл</button><input type="file" id="costFile" accept=".xlsx,.csv" class="hidden">`;
+  const g = (x) => x ? `<span class="chip ${x === "A" ? "" : x === "B" ? "warn" : "gray"}">${x}</span>` : "";
+  const body = rows.map((r) => {
+    const over = r.fact_drr != null && r.breakeven_drr != null && r.fact_drr > r.breakeven_drr;
+    return `<tr><td>${g(r.abc)}</td><td><a href="#/shop/${id}/product/${r.nm_id}">${r.nm_id}</a></td><td>${esc(r.article || "—")}</td><td class="num">${num(r.units)}</td>
+      <td class="num">${num(r.price)}</td><td class="num">${num(r.for_pay_unit)}</td><td class="num">${num(r.wb_costs_unit)}</td>
+      <td class="num"><input type="number" min="0" step="0.01" data-cost="${r.nm_id}" value="${r.cost_price ?? ""}" placeholder="—" style="width:96px;text-align:right"></td>
+      <td class="num ${r.margin_unit != null && r.margin_unit <= 0 ? "down" : ""}"><b>${num(r.margin_unit)}</b></td><td class="num">${r.margin_pct == null ? "—" : num(r.margin_pct, 1) + "%"}</td>
+      <td class="num">${r.breakeven_drr == null ? "—" : num(r.breakeven_drr, 1) + "%"}</td><td class="num">${r.recommended_drr == null ? "—" : num(r.recommended_drr, 1) + "%"}</td>
+      <td class="num">${r.fact_drr == null ? "—" : `<span class="chip ${over ? "bad" : "gray"}">${num(r.fact_drr, 1)}%</span>`}</td>
+      <td class="num"><input type="number" min="0" max="100" step="0.5" data-target="${r.nm_id}" value="${r.manual_drr ?? ""}" placeholder="авто" style="width:76px;text-align:right"></td>
+      <td class="wrap mute" style="font-size:12.5px;min-width:180px">${esc(r.reason || (r.target_drr != null ? "цель " + num(r.target_drr, 1) + "%, " + r.target_source : ""))}</td></tr>`;
+  }).join("");
+  view.innerHTML = shopHead(o, "economics", extra) + `<div class="kpis">
+      ${kpi("Себестоимость указана", `${withCost} из ${rows.length}`, null, null, withCost < rows.length ? "впишите в таблицу или загрузите Excel" : "все товары")}
+      ${kpi("Маржа до рекламы", avgMargin == null ? "—" : num(avgMargin, 1) + "%", null, null, "средняя, взвешенная по выручке")}
+      ${kpi("Убыточны до рекламы", num(loss), null, null, "товаров: реклама им только вредит")}
+      ${kpi("Доля прибыли на рекламу", num(e.profit_share) + "%", null, null, `<a href="#/shop/${id}/settings">изменить в настройках</a>`)}</div>
+    <section><div class="between"><h2 style="margin:0">Юнит-экономика за ${e.period.days} дней</h2>
+      <div class="row"><button class="ghost" data-action="drr-advice" data-id="${id}">Рекомендации ИИ по ДРР</button><button data-action="save-costs" data-id="${id}">Сохранить изменения</button></div></div>
+      <p class="sub" style="margin:6px 0 12px">На единицу проданного по финотчёту WB. Маржа до рекламы = к перечислению − логистика, хранение, приёмка, штрафы − себестоимость.
+        ДРР безубыточности — при нём реклама съедает всю прибыль. Рекомендуемый = безубыточный × ${num(e.profit_share)}%. По нему движок считает ставки; «Своя цель» его заменяет.</p>
+      <div id="drrAdvice" class="ai-text"></div>
+      <div class="scroll"><table><tr><th>ABC</th><th>Артикул WB</th><th>Артикул</th><th class="num">Продано</th><th class="num">Цена</th><th class="num">К перечисл.</th><th class="num">Расходы WB</th>
+        <th class="num">Себестоимость</th><th class="num">Маржа ₽</th><th class="num">Маржа %</th><th class="num">ДРР безубыт.</th><th class="num">Рекоменд.</th><th class="num">Факт ДРР</th><th class="num">Своя цель</th><th>Комментарий</th></tr>
+        ${body || '<tr><td class="mute" colspan="15">Товаров нет. Нажмите «Обновить данные».</td></tr>'}</table></div></section>`;
+  $("#costFile").onchange = () => actions["cost-file"]($("#costFile"), id);
+}
+
 /* ---------- экраны ---------- */
 function viewLogin() {
-  view.innerHTML = `<section><h2>Вход</h2><div class="row">
+  $("#side").classList.add("hidden");
+  view.innerHTML = `<section class="login"><h1 style="margin-bottom:4px">Вход</h1><p class="sub" style="margin-bottom:16px">WB Ads AI — реклама, продажи и прибыль магазина на Wildberries</p><div class="row">
     <label>Логин<input id="login" autocomplete="username"></label>
     <label>Пароль<input id="password" type="password" autocomplete="current-password"></label>
     <button data-action="login">Войти</button></div>
@@ -136,10 +454,12 @@ function viewLogin() {
 }
 
 async function viewShops() {
+  $("#side").classList.add("hidden");
   const list = await api("/sellers");
+  if (list.length === 1 && !viewShops.seen) { viewShops.seen = true; location.hash = `#/shop/${list[0].id}`; return; }
   view.innerHTML = `<div class="between"><h1>Магазины</h1></div>
     <div class="grid">${list.map((s) => `<div class="card">
-      <div class="between"><h2 style="margin:0">${esc(s.name)}</h2><a href="#/shop/${s.id}/sales"><button>Открыть</button></a></div>
+      <div class="between"><h2 style="margin:0">${esc(s.name)}</h2><a href="#/shop/${s.id}"><button>Открыть</button></a></div>
       <p class="mute" style="margin:8px 0 12px;font-size:13px">${s.last_error ? '<span class="down">Ошибка: ' + esc(s.last_error) + "</span>" : "Обновлено: " + when(s.last_sync)}</p>
       <div class="tiles">${tile("Товаров", num(s.products))}${tile("Активных кампаний", `${num(s.active_campaigns)} <span class="mute" style="font-size:13px">/ ${num(s.campaigns)}</span>`)}
         ${tile("Расход за период, ₽", num(s.spend))}${tile("Расход сегодня, ₽", num(s.spend_today))}</div></div>`).join("")
@@ -321,7 +641,7 @@ async function viewManager(id) {
 }
 function drawChat(id) {
   const box = $("#chat");
-  box.innerHTML = chats[id].map((m) => `<div class="bubble ${m.role}">${esc(m.content)}</div>`).join("")
+  box.innerHTML = chats[id].map((m) => `<div class="bubble ${m.role}">${m.role === "assistant" ? md(m.content) : esc(m.content)}</div>`).join("")
     || '<p class="mute">Задайте вопрос или выберите один из вариантов ниже.</p>';
   box.scrollTop = box.scrollHeight;
 }
@@ -409,7 +729,7 @@ function productModal(id, nm) {
     <p class="mute" style="margin:-6px 0 0;font-size:13px">С бюджетом ставки ведутся по темпу расхода: на каждый час есть план, днём больше, ночью меньше. Отстаём от плана — ставка растёт, но не выше расчётной по экономике товара. Обгоняем — снижается. Бюджет исчерпан — ставки на минимум WB. Кампанию сервис пока не останавливает и бюджет кампании не пополняет.</p>
     <h2 style="margin:6px 0 0">Экономика товара</h2>
     <div class="row">${isOwner() ? `<label>Себестоимость единицы, ₽<input type="number" id="mCost" value="${s.cost_price ?? ""}"></label>
-      <label>Маржа с единицы до рекламы, ₽<input type="number" id="mMargin" value="${s.margin ?? ""}"></label>` : ""}
+      <label>Своя цель ДРР, % (пусто — от себестоимости)<input type="number" step="0.5" id="mTarget" value="${s.target_drr ?? ""}"></label>` : ""}
       <label>Выкуп, %<input type="number" id="mBuyout" value="${s.buyout_pct ?? 100}"></label>
       <label>Остатка хватит, дней<input type="number" step="0.5" id="mStock" value="${s.stock_days ?? ""}"></label></div>
     <div class="row" style="justify-content:flex-end"><button data-action="save-product" data-id="${id}" data-nm="${nm}">Сохранить</button></div></div>`;
@@ -420,9 +740,9 @@ function productModal(id, nm) {
 const closeModal = () => { $("#modal").style.display = "none"; $("#modal").innerHTML = ""; };
 async function saveProduct(id, nm, patch) {
   const s = { ...cache[id].products.find((x) => x.nm_id === nm).settings, ...patch };
-  await api(`/sellers/${id}/products`, "PUT", { nm_id: nm, margin: s.margin, buyout_pct: s.buyout_pct || 100,
+  await api(`/sellers/${id}/products`, "PUT", { nm_id: nm, buyout_pct: s.buyout_pct || 100,
     stock_days: s.stock_days, ai_enabled: s.ai_enabled, strategy: s.strategy, daily_budget: s.daily_budget,
-    cost_price: s.cost_price ?? null });
+    cost_price: s.cost_price ?? null, target_drr: s.target_drr ?? null });
   if (s.ai_enabled && dryRun) toast("ИИ-управление включено, но сервис в режиме советов (DRY_RUN): ставки в WB не отправляются.");
 }
 
@@ -434,6 +754,38 @@ const actions = {
     await render();
   }); },
   logout() { logout(); },
+  async "dash-days"(btn) { dashDays = Number(btn.dataset.d); await viewDashboard(Number(btn.dataset.id)); },
+  async "cost-template"(btn) { await busy(btn, async () => {
+    const resp = await fetch(`/api/sellers/${btn.dataset.id}/costs/template`, { headers: { Authorization: "Bearer " + token } });
+    if (!resp.ok) throw new Error("Не удалось скачать шаблон");
+    const a = document.createElement("a"); a.href = URL.createObjectURL(await resp.blob()); a.download = "sebestoimost.xlsx"; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }); },
+  "cost-upload"() { $("#costFile").click(); },
+  async "cost-file"(input, id) {
+    const file = input.files[0]; if (!file) return;
+    const fd = new FormData(); fd.append("file", file);
+    try {
+      const resp = await fetch(`/api/sellers/${id}/costs/import`, { method: "POST", headers: { Authorization: "Bearer " + token }, body: fd });
+      const r = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(typeof r.detail === "string" ? r.detail : "Ошибка загрузки");
+      cache[id] = null; await viewEconomics(id);
+      toast(`Загружено: ${r.updated} товаров${r.skipped ? `, пустых строк ${r.skipped}` : ""}${r.errors.length ? `. Ошибки: ${r.errors.slice(0, 3).join("; ")}${r.errors.length > 3 ? "…" : ""}` : ""}`);
+    } catch (e) { toast(e.message); } finally { input.value = ""; }
+  },
+  async "save-costs"(btn) { await busy(btn, async () => {
+    const id = Number(btn.dataset.id), costs = {}, targets = {}, val = (el) => el.value === "" ? null : Number(el.value);
+    view.querySelectorAll("[data-cost]").forEach((el) => { if (el.value !== el.defaultValue) costs[el.dataset.cost] = val(el); });
+    view.querySelectorAll("[data-target]").forEach((el) => { if (el.value !== el.defaultValue) targets[el.dataset.target] = val(el); });
+    if (!Object.keys(costs).length && !Object.keys(targets).length) return toast("Изменений нет");
+    await api(`/sellers/${id}/costs`, "PUT", { costs, targets });
+    cache[id] = null; await viewEconomics(id); toast(`Сохранено: ${Object.keys(costs).length + Object.keys(targets).length} изменений. Маржа и цели ДРР пересчитаны.`);
+  }); },
+  async "drr-advice"(btn) { await busy(btn, async () => {
+    const box = $("#drrAdvice"); box.innerHTML = '<p class="note info">ИИ-менеджер изучает экономику товаров — около минуты…</p>';
+    try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-bottom:14px">${md((await api(`/sellers/${btn.dataset.id}/drr-advice`, "POST")).text)}</div>`; }
+    catch (e) { box.innerHTML = ""; throw e; }
+  }); },
   async "fin-days"(btn) { finDays = Number(btn.dataset.d); await viewFinance(Number(btn.dataset.id)); },
   async "add-user"(btn) { await busy(btn, async () => {
     await api("/users", "POST", { login: $("#uLogin").value.trim(), name: $("#uName").value.trim(), role: $("#uRole").value, password: $("#uPass").value });
@@ -463,7 +815,7 @@ const actions = {
     const v = (sel) => $(sel).value === "" ? null : Number($(sel).value);
     await saveProduct(Number(btn.dataset.id), Number(btn.dataset.nm), { ai_enabled: $("#mAi").checked, strategy: $("#mStrategy").value,
       daily_budget: v("#mBudget"), buyout_pct: v("#mBuyout") ?? 100, stock_days: v("#mStock"),
-      ...(isOwner() ? { margin: v("#mMargin"), cost_price: v("#mCost") } : {}) });
+      ...(isOwner() ? { target_drr: v("#mTarget"), cost_price: v("#mCost") } : {}) });
     closeModal(); await render(); toast("Сохранено. Советы пересчитаются при следующем обновлении данных.");
   }); },
   async decision(btn) { await busy(btn, async () => {
@@ -501,7 +853,7 @@ const actions = {
   "quick-ask"(btn) { $("#ask").value = btn.dataset.q; actions["ask-manager"]($('[data-action="ask-manager"]')); },
   async advice(btn) { await busy(btn, async () => {
     $("#advice").textContent = "ИИ читает статистику…";
-    try { $("#advice").textContent = (await api(`/sellers/${btn.dataset.id}/advice`, "POST")).text; }
+    try { $("#advice").innerHTML = md((await api(`/sellers/${btn.dataset.id}/advice`, "POST")).text); }
     catch (e) { $("#advice").textContent = ""; throw e; }
   }); },
 };
@@ -539,7 +891,9 @@ async function render() {
       if (parts[2] === "manager") return await viewManager(id);
       if (parts[2] === "settings" && isOwner()) return await viewSettings(id);
       if (parts[2] === "finance" && isOwner()) return await viewFinance(id);
-      return await viewShop(id);
+      if (parts[2] === "economics" && isOwner()) return await viewEconomics(id);
+      if (parts[2] === "ads") return await viewShop(id);
+      return await viewDashboard(id);
     }
     return await viewShops();
   } catch (e) { toast(e.message); }
