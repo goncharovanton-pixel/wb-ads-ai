@@ -70,8 +70,8 @@ async def sync_seller(session, seller: Seller) -> int:
         stats = parsing.fullstats(raw, today=end.isoformat(), since=begin.isoformat())
         await session.execute(delete(AdDay).where(AdDay.seller_id == seller.id,
                                                   AdDay.day >= min(begin, history_begin).isoformat()))
-        for (nm_id, day), spend in parsing.ad_days(raw).items():
-            session.add(AdDay(seller_id=seller.id, nm_id=nm_id, day=day, spend=spend))
+        for (nm_id, day), x in parsing.ad_days(raw).items():
+            session.add(AdDay(seller_id=seller.id, nm_id=nm_id, day=day, **x))
 
     floors: dict[tuple[int, int, str], float] = {}
     groups: dict[tuple[int, str], set[int]] = {}
@@ -281,6 +281,13 @@ async def run_all():
                     log.exception("sales, seller %s", sid)
                     await session.rollback()
                     await session.refresh(seller)  # rollback сбрасывает объект продавца
+                try:  # воронка по дням: лимит WB жёсткий, поэтому не чаще раза в 2 часа
+                    from . import sales_runner
+                    await sales_runner.sync_funnel(session, seller, min_interval_hours=2)
+                except Exception:
+                    log.exception("funnel, seller %s", sid)
+                    await session.rollback()
+                    await session.refresh(seller)
                 try:  # финансовый отчёт меняется раз в неделю — тянем не чаще раза в 6 часов
                     from . import finance_runner
                     await finance_runner.sync_finance(session, seller, min_interval_hours=6)

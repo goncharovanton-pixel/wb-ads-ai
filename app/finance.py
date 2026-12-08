@@ -87,16 +87,23 @@ def abc(values: dict[Any, float], a: float = 80.0, b: float = 95.0) -> dict[Any,
     return out
 
 
-def profit_report(days: list[dict], costs: dict[int, Optional[float]], ads: dict[int, float],
+def profit_report(days: list[dict], costs, ads: dict[int, float],
                   articles: Optional[dict[int, str]] = None) -> dict:
-    """days — агрегаты report_days за период; costs — себестоимость единицы; ads — расход на рекламу за период.
+    """days — агрегаты report_days за период; ads — расход на рекламу за период.
+    costs — себестоимость единицы: словарь «товар -> цена» или CostBook (история: цена на день продажи).
 
     Прибыль товара = к перечислению − логистика − возмещение перевозки − штрафы − удержания − приёмка − хранение
                      − себестоимость × (продажи − возвраты) − реклама.
     Расходы без товара (nm_id 0) показываются отдельно и вычитаются только из итога магазина.
     """
+    cost_at = costs.at if hasattr(costs, "at") else (lambda nm, day: costs.get(nm))
     by_nm: dict[int, dict] = {}
+    cogs_by_nm: dict[int, float] = {}
     for d in days:
+        if d["nm_id"] and (d.get("sales_qty") or d.get("returns_qty")):
+            c = cost_at(d["nm_id"], d.get("day") or "")
+            if c is not None:
+                cogs_by_nm[d["nm_id"]] = cogs_by_nm.get(d["nm_id"], 0.0) + c * ((d.get("sales_qty") or 0) - (d.get("returns_qty") or 0))
         x = by_nm.setdefault(d["nm_id"], {"nm_id": d["nm_id"], "article": None, "sales_qty": 0, "returns_qty": 0,
                                           **{k: 0.0 for k in AMOUNT_FIELDS}, "commission_pct_sum": 0.0,
                                           "commission_pct_n": 0})
@@ -111,13 +118,15 @@ def profit_report(days: list[dict], costs: dict[int, Optional[float]], ads: dict
     products, missing_cost = [], []
     for nm, x in by_nm.items():
         net_qty = x["sales_qty"] - x["returns_qty"]
-        cost = costs.get(nm)
+        has_cost = nm in costs
+        cogs = cogs_by_nm.get(nm, 0.0)
+        # в отчёте — средняя себестоимость за период (при смене цены в периоде она между старой и новой)
+        cost = (round(cogs / net_qty, 2) if net_qty > 0 else costs.get(nm)) if has_cost else None
         if cost is None and net_qty:
             missing_cost.append(nm)
         wb_fee = x["retail"] - x["for_pay"]
         expenses = sum(x[k] for k in EXPENSE_FIELDS)
         ad = ads.get(nm, 0.0)
-        cogs = (cost or 0.0) * net_qty
         profit = x["for_pay"] - expenses - cogs - ad
         products.append({
             "nm_id": nm, "article": x["article"] or (articles or {}).get(nm),

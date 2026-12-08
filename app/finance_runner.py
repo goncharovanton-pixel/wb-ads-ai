@@ -4,8 +4,9 @@ from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import delete, select
 
 from . import economics, finance
+from .cost_history import CostBook
 from .crypto import decrypt
-from .models import AdDay, FinanceDay, Product, RuleRow, SaleDay, Seller
+from .models import AdDay, CostPrice, FinanceDay, Product, RuleRow, SaleDay, Seller
 from .wb_client import WBClient
 
 HISTORY_DAYS = 90
@@ -29,6 +30,11 @@ async def sync_finance(session, seller: Seller, min_interval_hours: float = 0) -
 
 
 ECON_DAYS = 30
+
+
+async def cost_book(session, seller_id: int) -> CostBook:
+    return CostBook((c.nm_id, c.valid_from, c.cost) for c in (await session.scalars(
+        select(CostPrice).where(CostPrice.seller_id == seller_id))).all())
 
 
 async def economics_rows(session, seller_id: int) -> tuple[dict, list[dict]]:
@@ -73,8 +79,7 @@ async def get_report(session, seller_id: int, days: int = 30) -> dict:
     fin = [{c.name: getattr(r, c.name) for c in r.__table__.columns}
            for r in (await session.scalars(select(FinanceDay).where(
                FinanceDay.seller_id == seller_id, FinanceDay.day >= since))).all()]
-    costs = {p.nm_id: p.cost_price for p in (await session.scalars(
-        select(Product).where(Product.seller_id == seller_id))).all()}
+    costs = await cost_book(session, seller_id)
     ads: dict[int, float] = {}
     for a in (await session.scalars(select(AdDay).where(AdDay.seller_id == seller_id, AdDay.day >= since))).all():
         ads[a.nm_id] = ads.get(a.nm_id, 0.0) + a.spend

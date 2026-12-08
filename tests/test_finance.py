@@ -72,7 +72,9 @@ def test_fullstats_window_and_ad_days():
         {"date": "2026-12-03T00:00:00Z", "apps": [{"nms": [{"nmId": 10, "views": 10, "clicks": 1, "sum": 5}]}]}]}]
     w = parsing.fullstats(raw, today="2026-12-03", since="2026-11-27")[(1, 10)]
     assert (w["views"], w["spend"], w["spend_today"]) == (10, 5, 5)
-    assert parsing.ad_days(raw) == {(10, "2026-11-01"): 50, (10, "2026-12-03"): 5}
+    d = parsing.ad_days(raw)
+    assert {k: v["spend"] for k, v in d.items()} == {(10, "2026-11-01"): 50, (10, "2026-12-03"): 5}
+    assert d[(10, "2026-11-01")]["views"] == 100 and d[(10, "2026-11-01")]["clicks"] == 1
 
 
 def test_report_days_live_format_2026_12():

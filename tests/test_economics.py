@@ -52,7 +52,7 @@ def test_template_roundtrip():
     data = costs.template([{"nm_id": 111, "article": "a-1", "cost_price": 50.0},
                            {"nm_id": 222, "article": "b-2", "cost_price": None}])
     ws = load_workbook(io.BytesIO(data)).active
-    assert [c.value for c in ws[1]] == [costs.HEAD_NM, costs.HEAD_ART, costs.HEAD_COST]
+    assert [c.value for c in ws[1]] == [costs.HEAD_NM, costs.HEAD_ART, costs.HEAD_COST, costs.HEAD_FROM]
     assert ws["A2"].value == 111 and ws["C2"].value == 50
     ws["C3"].value = 75
     buf = io.BytesIO(); ws.parent.save(buf)
@@ -89,3 +89,36 @@ def test_sqlite_backup_rotation(tmp_path):
     assert len(list(folder.glob("wbads-*.db"))) == 3 and made.exists()
     assert backup.sqlite_path("sqlite+aiosqlite:///./wbads.db").name == "wbads.db"
     assert backup.sqlite_path("postgresql+asyncpg://u@h/db") is None
+
+
+def test_parse_cost_history_rows():
+    from datetime import datetime
+    data = _xlsx([["Артикул WB", "Себестоимость единицы, ₽", "Действует с (ДД.ММ.ГГГГ)"],
+                  [111, 160, "01.11.2026"], [111, 250, datetime(2026, 12, 1)], [222, 90, None], [333, 10, "вчера"]])
+    r = costs.parse(data, "h.xlsx", {})
+    assert r["entries"] == [{"nm_id": 111, "cost": 160.0, "valid_from": "2026-11-01"},
+                            {"nm_id": 111, "cost": 250.0, "valid_from": "2026-12-01"},
+                            {"nm_id": 222, "cost": 90.0, "valid_from": None}]
+    assert len(r["errors"]) == 1 and "дата" in r["errors"][0]
+
+
+def test_cost_book_uses_price_of_that_day():
+    from app.cost_history import CostBook
+    b = CostBook([(1, "2026-11-01", 160.0), (1, "2026-12-01", 250.0)])
+    assert b.at(1, "2026-11-20") == 160 and b.at(1, "2026-12-01") == 250 and b.at(1, "2026-12-08") == 250
+    assert b.at(1, "2026-10-15") == 160  # раньше первой записи — первая цена
+    assert b.at(2, "2026-12-01") is None and 1 in b and 2 not in b
+
+
+def test_profit_report_keeps_november_profit_when_cost_rises():
+    from app import finance
+    from app.cost_history import CostBook
+    day = lambda d, q: {"nm_id": 1, "day": d, "article": "a", "sales_qty": q, "returns_qty": 0, "retail": 1000.0 * q,
+                        "for_pay": 800.0 * q, **{k: 0.0 for k in finance.EXPENSE_FIELDS},
+                        "commission_pct_sum": 0.0, "commission_pct_n": 0}
+    rows = [day("2026-11-15", 10), day("2026-12-05", 10)]
+    book = CostBook([(1, "2026-11-01", 160.0), (1, "2026-12-01", 250.0)])
+    nov = finance.profit_report(rows[:1], book, {})["products"][0]
+    assert nov["cogs"] == 1600 and nov["profit"] == 6400  # ноябрь — по 160 ₽, повышение его не трогает
+    both = finance.profit_report(rows, book, {})["products"][0]
+    assert both["cogs"] == 1600 + 2500 and both["cost_price"] == 205  # средняя за период

@@ -43,6 +43,18 @@ class RuleRow(Base):
     window_days: Mapped[int] = mapped_column(Integer, default=7)  # за сколько дней берём статистику
 
 
+class CostPrice(Base):
+    """Себестоимость единицы товара, действующая с даты valid_from до следующей записи."""
+    __tablename__ = "cost_prices"
+    __table_args__ = (UniqueConstraint("seller_id", "nm_id", "valid_from"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    valid_from: Mapped[str] = mapped_column(String(10))
+    cost: Mapped[float] = mapped_column(Float)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Product(Base):
     """Юнит-экономика товара, заполняет продавец."""
     __tablename__ = "products"
@@ -183,6 +195,8 @@ class SaleDay(Base):
     sales_qty: Mapped[int] = mapped_column(Integer, default=0)
     sales_sum: Mapped[float] = mapped_column(Float, default=0.0)
     returns_qty: Mapped[int] = mapped_column(Integer, default=0)
+    buyer_sum: Mapped[float] = mapped_column(Float, default=0.0)  # заплатили покупатели (после СПП), finishedPrice
+    fbs_qty: Mapped[int] = mapped_column(Integer, default=0)  # заказы со склада продавца
 
 
 class Stock(Base):
@@ -193,8 +207,11 @@ class Stock(Base):
     nm_id: Mapped[int] = mapped_column(BigInteger)
     article: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     subject: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
-    quantity: Mapped[int] = mapped_column(Integer, default=0)
+    quantity: Mapped[int] = mapped_column(Integer, default=0)  # всего: склады WB + склад продавца
     in_way: Mapped[int] = mapped_column(Integer, default=0)
+    wb_quantity: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # на складах WB
+    mp_quantity: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # на складе продавца (FBS)
+    balance_sum: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # остаток по цене продажи, ₽
 
 
 class User(Base):
@@ -238,3 +255,40 @@ class AdDay(Base):
     nm_id: Mapped[int] = mapped_column(BigInteger)
     day: Mapped[str] = mapped_column(String(10))
     spend: Mapped[float] = mapped_column(Float, default=0.0)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    orders: Mapped[int] = mapped_column(Integer, default=0)  # заказы с рекламы
+    atbs: Mapped[int] = mapped_column(Integer, default=0)  # корзины с рекламы
+    order_sum: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class FunnelDay(Base):
+    """Воронка карточки за день (API «Аналитика», sales-funnel): переходы, корзины, заказы, выкупы.
+    WB отдаёт не больше 7 дней назад, поэтому история копится с начала сбора."""
+    __tablename__ = "funnel_days"
+    __table_args__ = (UniqueConstraint("seller_id", "nm_id", "day"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    open_count: Mapped[int] = mapped_column(Integer, default=0)
+    cart_count: Mapped[int] = mapped_column(Integer, default=0)
+    order_count: Mapped[int] = mapped_column(Integer, default=0)
+    order_sum: Mapped[float] = mapped_column(Float, default=0.0)
+    buyout_count: Mapped[int] = mapped_column(Integer, default=0)
+    buyout_sum: Mapped[float] = mapped_column(Float, default=0.0)
+    wishlist: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class RegionDay(Base):
+    """Заказы товара по региону покупателя за день (из /supplier/orders)."""
+    __tablename__ = "region_days"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    okrug: Mapped[str] = mapped_column(String(100), default="")
+    region: Mapped[str] = mapped_column(String(100), default="")
+    orders_qty: Mapped[int] = mapped_column(Integer, default=0)
+    orders_sum: Mapped[float] = mapped_column(Float, default=0.0)
+    fbs_qty: Mapped[int] = mapped_column(Integer, default=0)

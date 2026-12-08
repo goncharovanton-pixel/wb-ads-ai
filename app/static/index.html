@@ -58,6 +58,16 @@
   .tile { border:1px solid var(--line); border-radius:12px; padding:12px 14px; background:#fff; }
   .tile span { display:block; font-size:12.5px; color:var(--mute); }
   .tile b { display:block; font-size:21px; font-weight:650; letter-spacing:-.01em; font-variant-numeric:tabular-nums; margin-top:2px; }
+  .kgroup { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint); font-weight:600; margin:18px 0 8px; }
+  .kgroup:first-of-type { margin-top:6px; }
+  .seg.wrap { flex-wrap:wrap; }
+  .bars { display:grid; gap:8px; } .bar-row { display:grid; grid-template-columns:130px 1fr 56px 52px; gap:10px; align-items:center; font-size:13.5px; }
+  .bar-row .bt { background:#f0f1f4; border-radius:4px; height:12px; overflow:hidden; } .bar-row .bt i { display:block; height:100%; background:var(--s1); border-radius:0 4px 4px 0; }
+  .bar-row .bv { text-align:right; font-variant-numeric:tabular-nums; font-weight:600; } .bar-row .pc { text-align:right; color:var(--mute); font-variant-numeric:tabular-nums; }
+  table.heat td.hc { text-align:center; font-size:12px; font-variant-numeric:tabular-nums; padding:6px 4px; min-width:34px; border:2px solid #fff; }
+  table.heat th { font-size:11px; padding:6px 4px; }
+  th.sort { cursor:pointer; user-select:none; white-space:nowrap; } th.sort.on { color:var(--acc); }
+  table.ptable td, table.ptable th { padding:8px 10px; font-size:13px; }
   .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:14px; }
   .kpi { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px; box-shadow:var(--shadow); }
   .kpi .l { font-size:13px; color:var(--mute); }
@@ -185,14 +195,15 @@ const ICON = {
   finance: '<path d="M3 7h18v12H3zM3 11h18M7 15h3"/>',
   products: '<path d="M3 11l18-7-7 18-2-8z"/>',
   manager: '<path d="M4 5h16v11H8l-4 4z"/>',
+  supply: '<path d="M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10"/>',
   feed: '<path d="M4 6h16M4 12h16M4 18h10"/>',
   settings: '<path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 3l2-1-2-4-2 1-2-1-1-2h-4l-1 2-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4z"/>',
 };
 const NAV = [["dashboard", "Сводка", ""], ["sales", "Продажи и остатки", "/sales"], ["economics", "Себестоимость и ДРР", "/economics", true],
-  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["manager", "ИИ-менеджер", "/manager"],
+  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["supply", "Поставки", "/supply"], ["manager", "ИИ-менеджер", "/manager"],
   ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
 const TITLE = { dashboard: "Сводка", sales: "Продажи и остатки", economics: "Себестоимость и ДРР", finance: "Финансы",
-  products: "Реклама и ставки", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
+  products: "Реклама и ставки", supply: "Поставки", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
 function sideNav(o, active) {
   const id = o.seller.id, side = $("#side");
   side.classList.remove("hidden");
@@ -367,46 +378,173 @@ function structureCard(st, fp, id, missing) {
     ${missing ? `<p class="note" style="margin-top:10px">Себестоимость не указана у ${missing} товаров, поэтому прибыль здесь завышена. <a href="#/shop/${id}/economics">Заполнить</a></p>` : ""}
     ${v.deduction ? `<p class="sub" style="margin-top:10px">В том числе удержания WB ${num(v.deduction)} ₽. Если реклама оплачивается с баланса, часть удержаний — это она же, и прибыль занижена (сверка — в плане работ).</p>` : ""}</section>`;
 }
+let dashMetric = "orders_sum", dashSort = { k: "orders_sum", dir: -1 }, dashData = null;
+const METRIC = {
+  orders_sum: ["Заказы, ₽", "₽", 0], orders_qty: ["Заказы, шт.", "шт.", 0], sales_qty: ["Выкупы, шт.", "шт.", 0],
+  ad_spend: ["Реклама, ₽", "₽", 0], drr: ["ДРР, %", "%", 1], spp: ["СПП, %", "%", 1], avg_check: ["Средний чек, ₽", "₽", 0],
+  open_count: ["Переходы в карточку", "", 0], cart_conv: ["Конверсия в корзину, %", "%", 1], profit: ["Прибыль, оценка, ₽", "₽", 0],
+};
+const pct = (v, d = 1) => v == null ? "—" : num(v, d) + "%";
+function group(title, tiles) { return `<h3 class="kgroup">${title}</h3><div class="kpis">${tiles.filter(Boolean).join("")}</div>`; }
+
 async function viewDashboard(id) {
   const [o, d] = await Promise.all([loadOverview(id), api(`/sellers/${id}/dashboard?days=${dashDays}`)]);
-  const t = d.totals, dl = d.delta, owner = isOwner(), labels = d.current.map((r) => r.day), noProfit = !d.profit_coverage_pct;
+  dashData = { o, d }; renderDashboard(id);
+}
+function renderDashboard(id) {
+  const { o, d } = dashData, t = d.totals, dl = d.delta, owner = isOwner(), labels = d.current.map((r) => r.day);
+  const noProfit = !d.profit_coverage_pct, f = d.finance || {}, st = d.stock || {};
+  if (dashMetric === "profit" && (!owner || noProfit)) dashMetric = "orders_sum";
   const seg = `<div class="seg">${[7, 14, 30].map((n) => `<button class="${n === dashDays ? "on" : ""}" data-action="dash-days" data-id="${id}" data-d="${n}">${n} дней</button>`).join("")}</div>`;
   const prevNote = d.prev_totals.orders_sum == null ? "сравнения нет: история короче" : `к прошлым ${d.days} дн.`;
-  const kpis = [
+  const fNote = t.funnel_partial ? `воронка есть за ${t.funnel_days} из ${d.days} дн.` : "";
+  const sales = group("Продажи", [
     kpi("Заказы", money(t.orders_sum), dl.orders_sum, "up", `${num(t.orders_qty)} шт. · ${prevNote}`),
-    kpi("Выкупы", money(t.sales_sum), dl.sales_sum, "up", `${num(t.sales_qty)} шт.`),
-    owner ? kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(d.profit_coverage_pct)}% выкупов с себестоимостью`) : "",
-    kpi("Реклама", money(t.ad_spend), dl.ad_spend, null, prevNote),
-    kpi("ДРР", t.drr == null ? "—" : num(t.drr, 1) + "%", dl.drr, "down", "реклама / заказы", "pp"),
+    kpi("Выкупы", num(t.sales_qty) + " шт.", dl.sales_qty, "up", `к перечислению ${money(t.sales_sum)}`),
+    kpi("Возвраты и отмены", `${num(t.returns_qty)} / ${num(t.cancels)}`, null, null, `шт. за период; отменено ${pct(t.orders_qty ? t.cancels / t.orders_qty * 100 : null, 1)} заказов`),
     kpi("Средний чек", money(t.avg_check), dl.avg_check, "up"),
-  ].join("");
-  const ordersChart = lineChart("chOrders", labels, [
-    { name: `Последние ${d.days} дн.`, values: d.current.map((r) => r.orders_sum), color: "var(--s1)" },
-    { name: `Прошлые ${d.days} дн.`, values: d.previous.map((r) => r.orders_sum), color: "var(--prev)", dash: true, labels: d.previous.map((r) => r.day) }]);
-  const sw = owner ? 420 : 560;
-  const adChart = barChart("chAds", labels, d.current.map((r) => r.ads_known ? r.ad_spend : null), { name: "Реклама", w: sw, h: 210 });
-  const drrChart = lineChart("chDrr", labels, [{ name: "ДРР", values: d.current.map((r) => r.drr), color: "var(--s1)" }], { h: 210, unit: "%", digits: 1, w: sw });
-  const profitChart = owner && !noProfit ? barChart("chProfit", labels, d.current.map((r) => r.ads_known ? r.profit : null), { name: "Прибыль, оценка", w: sw, h: 210 })
-    : `<p class="note">Оценка прибыли появится, когда будет указана себестоимость. <a href="#/shop/${id}/economics">Заполнить</a></p>`;
-  const attention = `<section><h2>Требует внимания</h2>${d.alerts.length ? `<ul class="alerts">${d.alerts.slice(0, 8).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : '<p class="mute">Тревог нет.</p>'}
-    ${d.low_stock.length ? `<h2 style="margin-top:16px">Скоро закончатся</h2><div class="scroll"><table><tr><th>Артикул</th><th class="num">Остаток</th><th class="num">Хватит, дн.</th><th class="num">Заказы 7 дн.</th></tr>
-      ${d.low_stock.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td><td class="num">${num(p.stock)}</td>
-        <td class="num"><span class="chip ${p.days_left < 3 ? "bad" : "warn"}">${num(p.days_left, 1)}</span></td><td class="num">${num(p.orders_qty_7)}</td></tr>`).join("")}</table></div>` : ""}</section>`;
-  const tops = owner ? `<section><h2>Товары по прибыли за ${d.days} дн.</h2>
-    ${d.missing_cost ? `<p class="note">Нет себестоимости у ${d.missing_cost} товаров — их прибыль не считается. <a href="#/shop/${id}/economics">Заполнить</a></p>` : ""}
-    <table><tr><th>Лучшие</th><th class="num">Прибыль</th><th class="num">Маржа</th></tr>${d.top_profit.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td>
-      <td class="num up">${num(p.profit)} ₽</td><td class="num">${num(p.margin_pct, 1)}%</td></tr>`).join("") || '<tr><td class="mute" colspan="3">Нет данных</td></tr>'}</table>
-    ${d.worst_profit.length ? `<table style="margin-top:12px"><tr><th>Убыточные</th><th class="num">Убыток</th><th class="num">Реклама</th></tr>${d.worst_profit.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td>
-      <td class="num down">${num(p.profit)} ₽</td><td class="num">${num(p.ads)} ₽</td></tr>`).join("")}</table>` : ""}</section>` : "";
-  view.innerHTML = shopHead(o, "dashboard", seg) + `<div class="kpis">${kpis}</div>
-    <div class="grid2"><section><h2>Заказы по дням, ₽</h2>${ordersChart}</section>${owner ? structureCard(d.structure, d.finance_period, id, d.missing_cost) : attention}</div>
-    <div class="grid"><section><h2>Расход на рекламу, ₽</h2>${adChart}</section><section><h2>ДРР по дням, %</h2>${drrChart}</section>
-      ${owner ? `<section><h2>Прибыль по дням, оценка, ₽</h2>${profitChart}<p class="sub">Выкупы × маржа единицы до рекламы − реклама. Точная прибыль — в «Финансах», по отчёту WB.</p></section>` : ""}</div>
-    ${owner ? `<div class="grid2">${attention}${tops}</div>` : ""}`;
+    kpi("СПП", pct(t.spp), dl.spp, null, t.buyer_sum ? `покупатели заплатили ${money(t.buyer_sum)}` : "", "pp"),
+    kpi("Со своего склада", pct(t.fbs_share, 0), dl.fbs_share, null, "доля заказов FBS", "pp"),
+  ]);
+  const ads = group("Реклама и воронка", [
+    kpi("Реклама", money(t.ad_spend), dl.ad_spend, null, `${num(t.ad_orders)} заказов с рекламы`),
+    kpi("ДРР", pct(t.drr), dl.drr, "down", "реклама / заказы", "pp"),
+    kpi("CTR рекламы", pct(t.ctr, 2), dl.ctr, "up", `${num(t.ad_clicks)} кликов из ${num(t.ad_views)} показов`, "pp"),
+    kpi("Цена клика", t.cpc == null ? "—" : num(t.cpc, 1) + " ₽", dl.cpc, "down"),
+    kpi("Переходы в карточку", num(t.open_count), t.funnel_partial ? null : dl.open_count, "up", fNote || "все источники"),
+    kpi("В корзину / в заказ", `${pct(t.cart_conv, 0)} / ${pct(t.order_conv, 0)}`, null, null, "конверсия из переходов / из корзины"),
+  ]);
+  const money_ = owner ? group("Деньги", [
+    kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(d.profit_coverage_pct)}% выкупов с себестоимостью`),
+    kpi("Маржинальность", d.missing_cost ? "—" : pct(f.margin_pct), null, null, d.missing_cost ? "нужна себестоимость всех товаров" : "по финотчёту WB"),
+    kpi("ROI", pct(f.roi, 0), null, null, "прибыль / себестоимость продаж"),
+    kpi("Комиссия WB", pct(f.wb_fee_pct), null, null, f.wb_fee ? money(f.wb_fee) + " по финотчёту" : "по финотчёту"),
+    kpi("Логистика на единицу", f.logistics_unit == null ? "—" : num(f.logistics_unit) + " ₽", null, null, f.logistics ? money(f.logistics) + " всего" : ""),
+    kpi("Хранение", money(f.storage), null, null, "по финотчёту WB"),
+  ]) : "";
+  const stock = group("Склад", [
+    kpi("Остаток", num(st.total) + " шт.", null, null, `на WB ${num(st.wb)} · на своём складе ${num(st.mp)}`),
+    kpi("Остаток по цене продажи", money(st.retail_value), null, null, "по данным воронки WB"),
+    owner ? kpi("Остаток по себестоимости", st.cost_value == null ? "—" : money(st.cost_value), null, null, st.cost_value == null ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(st.cost_covered)} товарам с себестоимостью`) : "",
+    kpi("Скоро закончатся", num(d.low_stock.length), null, null, `<a href="#/shop/${id}/supply">план поставок</a>`),
+  ]);
+  const m = METRIC[dashMetric];
+  const val = (r) => dashMetric === "avg_check" ? (r.orders_qty ? r.orders_sum / r.orders_qty : null) : r[dashMetric];
+  const prevOk = d.prev_totals.orders_sum != null && !["open_count", "cart_conv"].includes(dashMetric);
+  const mainChart = lineChart("chMain", labels, [
+    { name: `Последние ${d.days} дн.`, values: d.current.map(val), color: "var(--s1)" },
+    ...(prevOk ? [{ name: `Прошлые ${d.days} дн.`, values: d.previous.map(val), color: "var(--prev)", dash: true, labels: d.previous.map((r) => r.day) }] : [])],
+    { unit: m[1], digits: m[2] });
+  const metricSeg = `<div class="seg wrap">${Object.entries(METRIC).filter(([k]) => k !== "profit" || (owner && !noProfit))
+    .map(([k, v]) => `<button class="${k === dashMetric ? "on" : ""}" data-action="dash-metric" data-id="${id}" data-m="${k}">${v[0].split(",")[0]}</button>`).join("")}</div>`;
+  view.innerHTML = shopHead(o, "dashboard", seg) + sales + ads + money_ + stock
+    + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
+        ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
+    <div class="grid2">${owner ? structureCard(d.structure, d.finance_period, id, d.missing_cost) : attentionCard(id, d)}${regionsCard(d.regions)}</div>
+    ${heatCard(id, d.heatmap)}
+    <section><div class="between"><h2 style="margin:0">Товары за ${d.days} дн.</h2><span class="sub">нажмите на заголовок, чтобы отсортировать</span></div>
+      <div class="scroll" id="prodTable">${productsTable(id, d.products, owner)}</div>
+      <p class="sub" style="margin:8px 0 0">* Выкуп — доля выкупленных заказов за 30 дней (оценка: часть заказов ещё в пути). Переходы и конверсии — по воронке WB.</p>
+      ${d.products.length > PROD_LIMIT ? `<p style="margin:10px 0 0"><button class="plain small" data-action="dash-all" data-id="${id}">${dashAll ? "Свернуть" : `Показать все ${d.products.length}`}</button></p>` : ""}</section>
+    ${owner ? `<div class="grid2">${attentionCard(id, d)}${supplyTeaser(id, d)}</div>` : supplyTeaser(id, d)}`;
   bindCharts();
+}
+function attentionCard(id, d) {
+  return `<section><h2>Требует внимания</h2>${d.alerts.length ? `<ul class="alerts">${d.alerts.slice(0, 8).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : '<p class="mute">Тревог нет.</p>'}</section>`;
+}
+function supplyTeaser(id, d) {
+  return `<section><div class="between"><h2 style="margin:0">Скоро закончатся</h2><a href="#/shop/${id}/supply">План поставок →</a></div>
+    ${d.low_stock.length ? `<div class="scroll"><table><tr><th>Артикул</th><th class="num">Остаток</th><th class="num">Хватит, дн.</th><th class="num">Заказы 7 дн.</th></tr>
+      ${d.low_stock.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td><td class="num">${num(p.stock)}</td>
+        <td class="num"><span class="chip ${p.days_left < 3 ? "bad" : "warn"}">${num(p.days_left, 1)}</span></td><td class="num">${num(p.orders_qty_7)}</td></tr>`).join("")}</table></div>`
+      : '<p class="mute">Остатка хватает всем товарам больше чем на 14 дней.</p>'}</section>`;
+}
+function regionsCard(r) {
+  if (!r || !r.total) return `<section><h2>Где покупают</h2><p class="mute">Данных по регионам за период пока нет.</p></section>`;
+  const max = Math.max(...r.okrugs.map((o) => o.orders_qty));
+  return `<section><h2>Где покупают</h2><p class="sub" style="margin:-8px 0 8px">Заказы по федеральным округам покупателей, ${num(r.total)} шт.</p>
+    <div class="bars">${r.okrugs.map((o) => `<div class="bar-row" title="${esc(o.okrug)}: ${num(o.orders_qty)} шт., ${num(o.orders_sum)} ₽, со своего склада ${pct(o.fbs_share, 0)}">
+      <span class="bl">${esc(o.okrug.replace(" федеральный округ", ""))}</span><span class="bt"><i style="width:${o.orders_qty / max * 100}%"></i></span>
+      <span class="bv">${num(o.orders_qty)}</span><span class="pc">${pct(o.share)}</span></div>`).join("")}</div>
+    <p class="sub" style="margin-top:12px">Топ регионов: ${r.top_regions.slice(0, 6).map((x) => `${esc(x.region)} ${pct(x.share, 0)}`).join(" · ")}</p></section>`;
+}
+function heatCard(id, h) {
+  if (!h || !h.rows.length) return "";
+  const max = Math.max(1, ...h.rows.flatMap((r) => r.values));
+  const cell = (v, day, art) => {
+    const k = v ? 12 + Math.round(v / max * 78) : 0;  // одна гамма: светлее — меньше заказов
+    return `<td class="hc" style="background:${v ? `color-mix(in oklab, var(--s1) ${k}%, #fff)` : "#f6f7f9"};color:${k > 55 ? "#fff" : "var(--ink)"}" title="${esc(art)}, ${dayLabel(day)}: ${v} заказов">${v || ""}</td>`;
+  };
+  return `<section><h2>Заказы по дням: тепловая карта</h2><p class="sub" style="margin:-8px 0 10px">${h.rows.length} самых продаваемых товаров, заказы в штуках. Темнее — больше.</p>
+    <div class="scroll"><table class="heat"><tr><th>Артикул</th>${h.days.map((d) => `<th class="num">${dayLabel(d)}</th>`).join("")}<th class="num">Всего</th></tr>
+    ${h.rows.map((r) => `<tr><td><a href="#/shop/${id}/product/${r.nm_id}">${esc(r.article || r.nm_id)}</a></td>${r.values.map((v, i) => cell(v, h.days[i], r.article || r.nm_id)).join("")}<td class="num"><b>${num(r.total)}</b></td></tr>`).join("")}</table></div></section>`;
+}
+const PCOLS = [["abc", "ABC"], ["article", "Артикул"], ["orders_qty", "Заказы, шт.", 0], ["orders_sum", "Заказы, ₽", 0], ["orders_delta", "Δ к прошл.", 1],
+  ["buyout_pct", "Выкуп*", 0], ["spp", "СПП", 1], ["avg_price", "Ср. цена", 0], ["open_count", "Переходы", 0], ["cart_conv", "В корзину", 0],
+  ["order_conv", "В заказ", 0], ["ad_spend", "Реклама, ₽", 0], ["drr", "ДРР", 1], ["profit", "Прибыль, оценка", 0, true],
+  ["stock_wb", "На WB", 0], ["stock_mp", "Свой склад", 0], ["days_left", "Хватит, дн.", 1]];
+const PROD_LIMIT = 25;
+let dashAll = false;
+function productsTable(id, rows, owner) {
+  const cols = PCOLS.filter((c) => !c[3] || owner), { k, dir } = dashSort;
+  const sorted = [...rows].sort((a, b) => {
+    const x = a[k], y = b[k];
+    if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;
+    return (typeof x === "string" ? x.localeCompare(y) : x - y) * dir;
+  }).slice(0, dashAll ? undefined : PROD_LIMIT);
+  const isPct = (c) => ["buyout_pct", "spp", "cart_conv", "order_conv", "drr"].includes(c);
+  const fmt = (r, c) => {
+    const v = r[c[0]];
+    if (c[0] === "abc") return v ? `<span class="chip ${v === "A" ? "" : v === "B" ? "warn" : "gray"}">${v}</span>` : "";
+    if (c[0] === "article") return `<a href="#/shop/${id}/product/${r.nm_id}">${esc(v || r.nm_id)}</a>`;
+    if (v == null) return "—";
+    if (c[0] === "orders_delta") return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${v > 0 ? "+" : ""}${num(v, 0)}%</span>`;
+    if (c[0] === "days_left") return v < 14 ? `<span class="chip ${v < 7 ? "bad" : "warn"}">${num(v, 1)}</span>` : num(v, 0);
+    if (c[0] === "profit") return `<span class="${v < 0 ? "down" : ""}">${num(v)}</span>`;
+    return num(v, c[2]) + (isPct(c[0]) ? "%" : "");
+  };
+  return `<table class="ptable"><tr>${cols.map((c) => `<th class="${c[0] === "article" || c[0] === "abc" ? "" : "num"} sort ${c[0] === k ? "on" : ""}" data-action="dash-sort" data-id="${id}" data-k="${c[0]}">${c[1]}${c[0] === k ? (dir < 0 ? " ↓" : " ↑") : ""}</th>`).join("")}</tr>
+    ${sorted.map((r) => `<tr>${cols.map((c) => `<td class="${c[0] === "article" || c[0] === "abc" ? "" : "num"}">${fmt(r, c)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length}" class="mute">Нет данных</td></tr>`}</table>`;
+}
+
+/* ---------- поставки ---------- */
+const OKR = { "Центральный": "ЦФО", "Приволжский": "ПФО", "Южный": "ЮФО", "Северо-Западный": "СЗФО", "Сибирский": "СФО",
+  "Уральский": "УФО", "Северо-Кавказский": "СКФО", "Дальневосточный": "ДФО" };
+const okr = (name) => { const k = String(name).replace(" федеральный округ", ""); return OKR[k] || k; };
+let supplyCover = 30;
+async function viewSupply(id) {
+  const [o, p] = await Promise.all([loadOverview(id), api(`/sellers/${id}/supply?cover=${supplyCover}`)]);
+  const seg = `<div class="seg">${[14, 30, 60].map((n) => `<button class="${n === supplyCover ? "on" : ""}" data-action="supply-cover" data-id="${id}" data-d="${n}">на ${n} дней</button>`).join("")}</div>`;
+  const rows = p.products.filter((r) => r.orders_30 || r.stock);
+  const shipRows = rows.filter((r) => r.ship_to_wb), lackRows = rows.filter((r) => r.lack);
+  const split = (r) => r.split.filter((s) => s.ship).map((s) => `<span title="${esc(s.okrug)}: доля спроса ${pct(s.share, 0)}${s.index ? ", индекс " + num(s.index, 2) : ""}">${esc(okr(s.okrug))}&nbsp;<b>${num(s.ship)}</b></span>`).join(" · ") || "—";
+  const best = (r) => r.best_okrugs.map((b) => `<span title="${esc(b.okrug)}">${esc(okr(b.okrug))}</span> ×${num(b.index, 1)}`).join(", ") || "—";
+  view.innerHTML = shopHead(o, "supply", seg) + `<div class="kpis">
+      ${kpi("Заказы со своего склада", pct(p.fbs_share, 0), null, null, "за 30 дней")}
+      ${kpi("Срочно (меньше 7 дней)", num(p.totals.urgent), null, null, "товаров")}
+      ${kpi("Отгрузить на WB", num(p.totals.ship_to_wb) + " шт.", null, null, `чтобы на складах WB хватило на ${p.cover_days} дн.`)}
+      ${kpi("Произвести / закупить", num(p.totals.lack) + " шт.", null, null, `не хватает на ${p.cover_days} дн. продаж`)}</div>
+    <section><div class="between"><h2 style="margin:0">Рекомендации ИИ-менеджера</h2><button class="ghost" data-action="supply-advice" data-id="${id}">Что, сколько и куда везти</button></div>
+      <p class="sub" style="margin:6px 0 0">Сколько нужно — считает код: продажи в день за 30 дней × ${p.cover_days} дней минус остаток. Куда — по спросу покупателей в федеральных округах:
+        WB с 2026 года не показывает в API свои склады по отдельности, поэтому склад для поставки выбирается в нужном округе. ИИ объясняет и расставляет приоритеты.</p>
+      <div id="supplyAdvice" class="ai-text"></div></section>
+    <section><h2>Где покупают: доля заказов магазина по округам</h2><p>${p.shop_okrugs.map((s) => `<span class="chip gray" title="${esc(s.okrug)}">${esc(okr(s.okrug))} ${pct(s.share, 0)}</span>`).join(" ")}</p>
+      <p class="sub">ЦФО — Центральный, ПФО — Приволжский, ЮФО — Южный, СЗФО — Северо-Западный, СФО — Сибирский, УФО — Уральский, СКФО — Северо-Кавказский, ДФО — Дальневосточный.</p></section>
+    <section><h2>План по товарам</h2><div class="scroll"><table><tr><th>ABC</th><th>Артикул</th><th class="num">Заказов за 30 дн.</th><th class="num">В день</th><th class="num">На WB</th><th class="num">Свой склад</th>
+      <th class="num">Хватит, дн.</th><th class="num">Нужно на ${p.cover_days} дн.</th><th class="num">Отгрузить на WB</th><th>Куда (округ: шт.)</th><th class="num">Произвести</th><th>Продаётся лучше среднего</th></tr>
+      ${rows.map((r) => `<tr><td>${r.abc ? `<span class="chip ${r.abc === "A" ? "" : r.abc === "B" ? "warn" : "gray"}">${r.abc}</span>` : ""}</td>
+        <td><a href="#/shop/${id}/product/${r.nm_id}">${esc(r.article || r.nm_id)}</a></td><td class="num">${num(r.orders_30)}</td><td class="num">${num(r.per_day, 1)}</td>
+        <td class="num">${r.stock_wb == null ? "—" : num(r.stock_wb)}</td><td class="num">${r.stock_mp == null ? "—" : num(r.stock_mp)}</td>
+        <td class="num">${r.days_left == null ? "—" : r.days_left < 14 ? `<span class="chip ${r.days_left < 7 ? "bad" : "warn"}">${num(r.days_left, 1)}</span>` : num(r.days_left, 0)}</td>
+        <td class="num">${num(r.need)}</td><td class="num"><b>${r.ship_to_wb ? num(r.ship_to_wb) : "—"}</b></td><td class="wrap" style="min-width:220px;font-size:12.5px">${r.ship_to_wb ? split(r) : "—"}</td>
+        <td class="num">${r.lack ? `<b class="down">${num(r.lack)}</b>` : "—"}</td><td class="wrap mute" style="font-size:12.5px">${best(r)}</td></tr>`).join("")
+        || '<tr><td colspan="12" class="mute">Нет данных. Нажмите «Обновить данные».</td></tr>'}</table></div>
+      <p class="sub" style="margin-top:10px">Отгрузка на WB ограничена остатком своего склада; если его не хватает — разница в «Произвести». Индекс ×1,5 — в этом округе доля товара в 1,5 раза выше, чем доля всего магазина.</p></section>`;
 }
 
 /* ---------- себестоимость и ДРР ---------- */
+const mskToday = () => new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Moscow" });
+const ruDate = (iso) => iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : "";
 async function viewEconomics(id) {
   const [o, e] = await Promise.all([loadOverview(id), api(`/sellers/${id}/economics`)]);
   const rows = e.products, withCost = rows.filter((r) => r.cost_price != null).length;
@@ -419,7 +557,8 @@ async function viewEconomics(id) {
     const over = r.fact_drr != null && r.breakeven_drr != null && r.fact_drr > r.breakeven_drr;
     return `<tr><td>${g(r.abc)}</td><td><a href="#/shop/${id}/product/${r.nm_id}">${r.nm_id}</a></td><td>${esc(r.article || "—")}</td><td class="num">${num(r.units)}</td>
       <td class="num">${num(r.price)}</td><td class="num">${num(r.for_pay_unit)}</td><td class="num">${num(r.wb_costs_unit)}</td>
-      <td class="num"><input type="number" min="0" step="0.01" data-cost="${r.nm_id}" value="${r.cost_price ?? ""}" placeholder="—" style="width:96px;text-align:right"></td>
+      <td class="num"><input type="number" min="0" step="0.01" data-cost="${r.nm_id}" value="${r.cost_price ?? ""}" placeholder="—" style="width:96px;text-align:right">
+        ${r.cost_from ? `<div class="mute" style="font-size:11.5px;margin-top:2px" title="Записей в истории: ${r.cost_versions}">с ${ruDate(r.cost_from)}${r.cost_versions > 1 ? ` · история ${r.cost_versions}` : ""}</div>` : ""}</td>
       <td class="num ${r.margin_unit != null && r.margin_unit <= 0 ? "down" : ""}"><b>${num(r.margin_unit)}</b></td><td class="num">${r.margin_pct == null ? "—" : num(r.margin_pct, 1) + "%"}</td>
       <td class="num">${r.breakeven_drr == null ? "—" : num(r.breakeven_drr, 1) + "%"}</td><td class="num">${r.recommended_drr == null ? "—" : num(r.recommended_drr, 1) + "%"}</td>
       <td class="num">${r.fact_drr == null ? "—" : `<span class="chip ${over ? "bad" : "gray"}">${num(r.fact_drr, 1)}%</span>`}</td>
@@ -432,9 +571,13 @@ async function viewEconomics(id) {
       ${kpi("Убыточны до рекламы", num(loss), null, null, "товаров: реклама им только вредит")}
       ${kpi("Доля прибыли на рекламу", num(e.profit_share) + "%", null, null, `<a href="#/shop/${id}/settings">изменить в настройках</a>`)}</div>
     <section><div class="between"><h2 style="margin:0">Юнит-экономика за ${e.period.days} дней</h2>
-      <div class="row"><button class="ghost" data-action="drr-advice" data-id="${id}">Рекомендации ИИ по ДРР</button><button data-action="save-costs" data-id="${id}">Сохранить изменения</button></div></div>
+      <div class="row"><button class="ghost" data-action="drr-advice" data-id="${id}">Рекомендации ИИ по ДРР</button>
+        <label class="inline" style="margin:0">Новая себестоимость действует с <input type="date" id="costFrom" value="${mskToday()}" max="${mskToday()}" style="width:auto"></label>
+        <button data-action="save-costs" data-id="${id}">Сохранить изменения</button></div></div>
       <p class="sub" style="margin:6px 0 12px">На единицу проданного по финотчёту WB. Маржа до рекламы = к перечислению − логистика, хранение, приёмка, штрафы − себестоимость.
         ДРР безубыточности — при нём реклама съедает всю прибыль. Рекомендуемый = безубыточный × ${num(e.profit_share)}%. По нему движок считает ставки; «Своя цель» его заменяет.</p>
+      <p class="note info" style="margin:0 0 12px">Себестоимость хранится с историей. Новая цена действует с выбранной даты, а прошлые дни и месяцы считаются по той, что была тогда: подорожание сырья в декабре не меняет прибыль ноября.
+        Чтобы задать прошлую цену, выберите прошлую дату. Всю историю можно загрузить одним файлом: один товар — несколько строк с разными датами в колонке «Действует с». Посмотреть и удалить записи — в окне товара на странице «Реклама и ставки».</p>
       <div id="drrAdvice" class="ai-text"></div>
       <div class="scroll"><table><tr><th>ABC</th><th>Артикул WB</th><th>Артикул</th><th class="num">Продано</th><th class="num">Цена</th><th class="num">К перечисл.</th><th class="num">Расходы WB</th>
         <th class="num">Себестоимость</th><th class="num">Маржа ₽</th><th class="num">Маржа %</th><th class="num">ДРР безубыт.</th><th class="num">Рекоменд.</th><th class="num">Факт ДРР</th><th class="num">Своя цель</th><th>Комментарий</th></tr>
@@ -729,20 +872,32 @@ function productModal(id, nm) {
     <p class="mute" style="margin:-6px 0 0;font-size:13px">С бюджетом ставки ведутся по темпу расхода: на каждый час есть план, днём больше, ночью меньше. Отстаём от плана — ставка растёт, но не выше расчётной по экономике товара. Обгоняем — снижается. Бюджет исчерпан — ставки на минимум WB. Кампанию сервис пока не останавливает и бюджет кампании не пополняет.</p>
     <h2 style="margin:6px 0 0">Экономика товара</h2>
     <div class="row">${isOwner() ? `<label>Себестоимость единицы, ₽<input type="number" id="mCost" value="${s.cost_price ?? ""}"></label>
+      <label>Новая цена действует с<input type="date" id="mCostFrom" value="${mskToday()}" max="${mskToday()}"></label>
       <label>Своя цель ДРР, % (пусто — от себестоимости)<input type="number" step="0.5" id="mTarget" value="${s.target_drr ?? ""}"></label>` : ""}
       <label>Выкуп, %<input type="number" id="mBuyout" value="${s.buyout_pct ?? 100}"></label>
       <label>Остатка хватит, дней<input type="number" step="0.5" id="mStock" value="${s.stock_days ?? ""}"></label></div>
+    ${isOwner() ? '<div id="mCostHistory"></div>' : ""}
     <div class="row" style="justify-content:flex-end"><button data-action="save-product" data-id="${id}" data-nm="${nm}">Сохранить</button></div></div>`;
   const about = () => $("#mAbout").textContent = o.strategies[$("#mStrategy").value].about;
   $("#mStrategy").onchange = about; about();
   $("#modal").style.display = "flex";
+  if (isOwner()) drawCostHistory(id, nm);
+}
+async function drawCostHistory(id, nm) {
+  const box = $("#mCostHistory"); if (!box) return;
+  const list = await api(`/sellers/${id}/costs/history?nm_id=${nm}`).catch(() => []);
+  if (!$("#mCostHistory")) return;
+  box.innerHTML = list.length ? `<p class="sub" style="margin:4px 0 6px">История себестоимости — прошлые дни считаются по цене своего периода</p>
+    <table><tr><th>Действует с</th><th class="num">Себестоимость</th><th></th></tr>${list.map((r) =>
+      `<tr><td>${ruDate(r.valid_from)}</td><td class="num">${money(r.cost)}</td><td class="num"><button class="small ghost" data-action="del-cost" data-id="${id}" data-nm="${nm}" data-entry="${r.id}">Удалить</button></td></tr>`).join("")}</table>`
+    : '<p class="sub" style="margin:4px 0 0">Истории себестоимости пока нет.</p>';
 }
 const closeModal = () => { $("#modal").style.display = "none"; $("#modal").innerHTML = ""; };
 async function saveProduct(id, nm, patch) {
   const s = { ...cache[id].products.find((x) => x.nm_id === nm).settings, ...patch };
   await api(`/sellers/${id}/products`, "PUT", { nm_id: nm, buyout_pct: s.buyout_pct || 100,
     stock_days: s.stock_days, ai_enabled: s.ai_enabled, strategy: s.strategy, daily_budget: s.daily_budget,
-    cost_price: s.cost_price ?? null, target_drr: s.target_drr ?? null });
+    cost_price: s.cost_price ?? null, target_drr: s.target_drr ?? null, cost_from: s.cost_from || null });
   if (s.ai_enabled && dryRun) toast("ИИ-управление включено, но сервис в режиме советов (DRY_RUN): ставки в WB не отправляются.");
 }
 
@@ -755,6 +910,18 @@ const actions = {
   }); },
   logout() { logout(); },
   async "dash-days"(btn) { dashDays = Number(btn.dataset.d); await viewDashboard(Number(btn.dataset.id)); },
+  "dash-all"(btn) { dashAll = !dashAll; renderDashboard(Number(btn.dataset.id)); },
+  "dash-metric"(btn) { dashMetric = btn.dataset.m; renderDashboard(Number(btn.dataset.id)); },
+  "dash-sort"(th) {
+    const k = th.dataset.k; dashSort = { k, dir: dashSort.k === k ? -dashSort.dir : (k === "article" || k === "days_left" ? 1 : -1) };
+    $("#prodTable").innerHTML = productsTable(Number(th.dataset.id), dashData.d.products, isOwner());
+  },
+  async "supply-cover"(btn) { supplyCover = Number(btn.dataset.d); await viewSupply(Number(btn.dataset.id)); },
+  async "supply-advice"(btn) { await busy(btn, async () => {
+    const box = $("#supplyAdvice"); box.innerHTML = '<p class="note info">ИИ-менеджер изучает остатки и спрос по регионам — около минуты…</p>';
+    try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-top:12px">${md((await api(`/sellers/${btn.dataset.id}/supply-advice?cover=${supplyCover}`, "POST")).text)}</div>`; }
+    catch (e) { box.innerHTML = ""; throw e; }
+  }); },
   async "cost-template"(btn) { await busy(btn, async () => {
     const resp = await fetch(`/api/sellers/${btn.dataset.id}/costs/template`, { headers: { Authorization: "Bearer " + token } });
     if (!resp.ok) throw new Error("Не удалось скачать шаблон");
@@ -764,7 +931,7 @@ const actions = {
   "cost-upload"() { $("#costFile").click(); },
   async "cost-file"(input, id) {
     const file = input.files[0]; if (!file) return;
-    const fd = new FormData(); fd.append("file", file);
+    const fd = new FormData(); fd.append("file", file); if ($("#costFrom")?.value) fd.append("valid_from", $("#costFrom").value);
     try {
       const resp = await fetch(`/api/sellers/${id}/costs/import`, { method: "POST", headers: { Authorization: "Bearer " + token }, body: fd });
       const r = await resp.json().catch(() => ({}));
@@ -778,8 +945,10 @@ const actions = {
     view.querySelectorAll("[data-cost]").forEach((el) => { if (el.value !== el.defaultValue) costs[el.dataset.cost] = val(el); });
     view.querySelectorAll("[data-target]").forEach((el) => { if (el.value !== el.defaultValue) targets[el.dataset.target] = val(el); });
     if (!Object.keys(costs).length && !Object.keys(targets).length) return toast("Изменений нет");
-    await api(`/sellers/${id}/costs`, "PUT", { costs, targets });
-    cache[id] = null; await viewEconomics(id); toast(`Сохранено: ${Object.keys(costs).length + Object.keys(targets).length} изменений. Маржа и цели ДРР пересчитаны.`);
+    const from = $("#costFrom").value || mskToday();
+    await api(`/sellers/${id}/costs`, "PUT", { costs, targets, valid_from: from });
+    cache[id] = null; await viewEconomics(id);
+    toast(`Сохранено: ${Object.keys(costs).length + Object.keys(targets).length} изменений${Object.keys(costs).length ? `, себестоимость действует с ${ruDate(from)}` : ""}. Маржа и цели ДРР пересчитаны.`);
   }); },
   async "drr-advice"(btn) { await busy(btn, async () => {
     const box = $("#drrAdvice"); box.innerHTML = '<p class="note info">ИИ-менеджер изучает экономику товаров — около минуты…</p>';
@@ -811,11 +980,19 @@ const actions = {
   },
   "product-settings"(btn) { productModal(Number(btn.dataset.id), Number(btn.dataset.nm)); },
   "close-modal": closeModal,
+  async "del-cost"(btn) { await busy(btn, async () => {
+    if (!confirm("Удалить эту запись себестоимости? Дни её периода будут считаться по соседней цене.")) return;
+    await api(`/sellers/${btn.dataset.id}/costs/history/${btn.dataset.entry}`, "DELETE");
+    const id = Number(btn.dataset.id), nm = Number(btn.dataset.nm);
+    cache[id] = null; const cur = (await loadOverview(id)).products.find((x) => x.nm_id === nm);
+    if ($("#mCost")) $("#mCost").value = cur?.settings.cost_price ?? "";
+    await drawCostHistory(Number(btn.dataset.id), Number(btn.dataset.nm)); toast("Запись удалена, прибыль пересчитана.");
+  }); },
   async "save-product"(btn) { await busy(btn, async () => {
     const v = (sel) => $(sel).value === "" ? null : Number($(sel).value);
     await saveProduct(Number(btn.dataset.id), Number(btn.dataset.nm), { ai_enabled: $("#mAi").checked, strategy: $("#mStrategy").value,
       daily_budget: v("#mBudget"), buyout_pct: v("#mBuyout") ?? 100, stock_days: v("#mStock"),
-      ...(isOwner() ? { target_drr: v("#mTarget"), cost_price: v("#mCost") } : {}) });
+      ...(isOwner() ? { target_drr: v("#mTarget"), cost_price: v("#mCost"), cost_from: $("#mCostFrom").value || null } : {}) });
     closeModal(); await render(); toast("Сохранено. Советы пересчитаются при следующем обновлении данных.");
   }); },
   async decision(btn) { await busy(btn, async () => {
@@ -858,7 +1035,7 @@ const actions = {
   }); },
 };
 document.addEventListener("click", (e) => {
-  const el = e.target.closest("button[data-action]");
+  const el = e.target.closest("button[data-action], th[data-action]");
   if (el && actions[el.dataset.action]) actions[el.dataset.action](el);
   if (e.target.id === "modal") closeModal();
 });
@@ -893,6 +1070,7 @@ async function render() {
       if (parts[2] === "finance" && isOwner()) return await viewFinance(id);
       if (parts[2] === "economics" && isOwner()) return await viewEconomics(id);
       if (parts[2] === "ads") return await viewShop(id);
+      if (parts[2] === "supply") return await viewSupply(id);
       return await viewDashboard(id);
     }
     return await viewShops();

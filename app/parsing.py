@@ -130,7 +130,8 @@ def sales_days(orders: Any, sales: Any) -> list[dict]:
             return None
         return out.setdefault((nm, day), {
             "nm_id": nm, "day": day, "article": r.get("supplierArticle"), "orders_qty": 0,
-            "orders_sum": 0.0, "cancels": 0, "sales_qty": 0, "sales_sum": 0.0, "returns_qty": 0})
+            "orders_sum": 0.0, "cancels": 0, "sales_qty": 0, "sales_sum": 0.0, "returns_qty": 0,
+            "buyer_sum": 0.0, "fbs_qty": 0})
 
     for r in orders or []:
         x = row(r)
@@ -138,6 +139,9 @@ def sales_days(orders: Any, sales: Any) -> list[dict]:
             continue
         x["orders_qty"] += 1
         x["orders_sum"] += r.get("priceWithDisc") or 0
+        x["buyer_sum"] += r.get("finishedPrice") or 0  # цена для покупателя после СПП
+        if _is_fbs(r):
+            x["fbs_qty"] += 1
         if r.get("isCancel"):
             x["cancels"] += 1
     for r in sales or []:
@@ -150,6 +154,63 @@ def sales_days(orders: Any, sales: Any) -> list[dict]:
             x["sales_qty"] += 1
             x["sales_sum"] += r.get("forPay") or 0
     return list(out.values())
+
+
+def _is_fbs(order: dict) -> bool:
+    return str(order.get("warehouseType") or "").lower().startswith("склад продавца")
+
+
+def region_days(orders: Any) -> list[dict]:
+    """Заказы -> строки «товар × день × регион покупателя». Отменённые не считаются."""
+    out: dict[tuple, dict] = {}
+    for r in orders or []:
+        nm, day = r.get("nmId"), str(r.get("date") or "")[:10]
+        if nm is None or len(day) != 10 or r.get("isCancel"):
+            continue
+        okrug = (r.get("oblastOkrugName") or "").strip() or ("Другие страны" if (r.get("countryName") or "Россия") != "Россия" else "Не указан")
+        region = (r.get("regionName") or "").strip() or "Не указан"
+        x = out.setdefault((nm, day, okrug, region), {"nm_id": nm, "day": day, "okrug": okrug, "region": region,
+                                                      "orders_qty": 0, "orders_sum": 0.0, "fbs_qty": 0})
+        x["orders_qty"] += 1
+        x["orders_sum"] += r.get("priceWithDisc") or 0
+        x["fbs_qty"] += _is_fbs(r)
+    return list(out.values())
+
+
+def funnel_history(payload: Any) -> list[dict]:
+    """Ответ sales-funnel/products/history -> строки «товар × день»."""
+    out = []
+    for p in payload or []:
+        nm = (p.get("product") or {}).get("nmId")
+        if nm is None:
+            continue
+        for h in p.get("history") or []:
+            day = str(h.get("date") or "")[:10]
+            if len(day) != 10:
+                continue
+            out.append({"nm_id": nm, "day": day, "open_count": h.get("openCount") or 0,
+                        "cart_count": h.get("cartCount") or 0, "order_count": h.get("orderCount") or 0,
+                        "order_sum": h.get("orderSum") or 0, "buyout_count": h.get("buyoutCount") or 0,
+                        "buyout_sum": h.get("buyoutSum") or 0, "wishlist": h.get("addToWishlistCount") or 0})
+    return out
+
+
+def funnel_products(payload: Any) -> dict[int, dict]:
+    """Ответ sales-funnel/products -> {nm_id: {article, title, subject, wb, mp, balance_sum, rating, localization}}.
+    Остатки здесь — и на складах WB, и на складе продавца (FBS), в отличие от stocks-report."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    out = {}
+    for p in (data or {}).get("products") or []:
+        prod = p.get("product") or {}
+        nm = prod.get("nmId")
+        if nm is None:
+            continue
+        st = prod.get("stocks") or {}
+        sel = (p.get("statistic") or {}).get("selected") or {}
+        out[nm] = {"article": prod.get("vendorCode"), "title": prod.get("title"), "subject": prod.get("subjectName"),
+                   "wb": st.get("wb") or 0, "mp": st.get("mp") or 0, "balance_sum": st.get("balanceSum"),
+                   "rating": prod.get("feedbackRating"), "localization": sel.get("localizationPercent")}
+    return out
 
 
 def stocks(payload: Any) -> dict[int, dict]:
@@ -169,9 +230,13 @@ def stocks(payload: Any) -> dict[int, dict]:
     return out
 
 
-def ad_days(payload: Any) -> dict[tuple[int, str], float]:
-    """Ответ /adv/v3/fullstats -> {(nm_id, день): расход}."""
-    out: dict[tuple[int, str], float] = {}
+AD_DAY_FIELDS = {"spend": "sum", "views": "views", "clicks": "clicks", "orders": "orders", "atbs": "atbs",
+                 "order_sum": "sum_price"}
+
+
+def ad_days(payload: Any) -> dict[tuple[int, str], dict]:
+    """Ответ /adv/v3/fullstats -> {(nm_id, день): {spend, views, clicks, orders, atbs, order_sum}}."""
+    out: dict[tuple[int, str], dict] = {}
     for adv in payload or []:
         for day in adv.get("days") or []:
             d = str(day.get("date") or "")[:10]
@@ -180,6 +245,7 @@ def ad_days(payload: Any) -> dict[tuple[int, str], float]:
             for app in day.get("apps") or []:
                 for nm in app.get("nms") or app.get("nm") or []:
                     if nm.get("nmId") is not None:
-                        key = (nm["nmId"], d)
-                        out[key] = out.get(key, 0.0) + (nm.get("sum") or 0)
+                        x = out.setdefault((nm["nmId"], d), {k: 0 for k in AD_DAY_FIELDS})
+                        for k, src in AD_DAY_FIELDS.items():
+                            x[k] += nm.get(src) or 0
     return out

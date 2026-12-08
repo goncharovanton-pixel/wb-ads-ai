@@ -1,6 +1,7 @@
 """Себестоимость таблицей: шаблон Excel со всеми товарами и разбор заполненного файла (.xlsx или .csv)."""
 import csv
 import io
+from datetime import date, datetime
 from typing import Optional
 
 from openpyxl import Workbook, load_workbook
@@ -10,21 +11,26 @@ from openpyxl.worksheet.datavalidation import DataValidation
 HEAD_NM = "Артикул WB"
 HEAD_ART = "Артикул продавца"
 HEAD_COST = "Себестоимость единицы, ₽"
+HEAD_FROM = "Действует с (ДД.ММ.ГГГГ)"
 MAX_ROWS = 20000
 
 
 def template(rows: list[dict]) -> bytes:
-    """rows: [{"nm_id", "article", "cost_price"}]. Заполненные значения уже стоят в файле."""
+    """rows: [{"nm_id", "article", "cost_price", "cost_from"}]. Заполненные значения уже стоят в файле.
+
+    «Действует с»: пусто — дата, выбранная в панели при загрузке. Один товар может стоять в нескольких
+    строках с разными датами — так загружается вся история себестоимости."""
     wb = Workbook()
     ws = wb.active
     ws.title = "Себестоимость"
-    ws.append([HEAD_NM, HEAD_ART, HEAD_COST])
+    ws.append([HEAD_NM, HEAD_ART, HEAD_COST, HEAD_FROM])
     for c in ws[1]:
         c.font = Font(bold=True)
         c.fill = PatternFill("solid", fgColor="E8EEF9")
     for r in rows:
-        ws.append([r["nm_id"], r.get("article") or "", r.get("cost_price")])
-    ws.column_dimensions["A"].width, ws.column_dimensions["B"].width, ws.column_dimensions["C"].width = 16, 32, 26
+        ws.append([r["nm_id"], r.get("article") or "", r.get("cost_price"), _ru_date(r.get("cost_from"))])
+    for col, width in zip("ABCD", (16, 32, 26, 24)):
+        ws.column_dimensions[col].width = width
     ws.freeze_panes = "A2"
     dv = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0", allow_blank=True,
                         error="Себестоимость — число от 0", showErrorMessage=True)
@@ -33,6 +39,25 @@ def template(rows: list[dict]) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def _ru_date(iso: Optional[str]) -> Optional[str]:
+    return f"{iso[8:10]}.{iso[5:7]}.{iso[:4]}" if iso else None
+
+
+def _date(v) -> Optional[str]:
+    """Ячейка даты -> YYYY-MM-DD. Понимает дату Excel, 01.12.2026, 1.12.26, 2026-12-01."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    if isinstance(v, (datetime, date)):
+        return v.strftime("%Y-%m-%d")
+    s = str(v).strip().split(" ")[0]
+    for fmt in ("%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    raise ValueError(s)
 
 
 def _num(v) -> Optional[float]:
@@ -65,8 +90,8 @@ def _find(header: list, *needles) -> Optional[int]:
 def parse(content: bytes, filename: str, by_article: dict[str, int]) -> dict:
     """Читает файл. Товар ищется по артикулу WB, а если его нет — по артикулу продавца.
 
-    Возвращает {"costs": {nm_id: цена или None (стереть)}, "errors": [...], "skipped": n}.
-    Пустая ячейка себестоимости не меняет товар.
+    Возвращает {"entries": [{nm_id, cost, valid_from или None}], "costs": {nm_id: последняя цена},
+    "errors": [...], "skipped": n}. Пустая ячейка себестоимости не меняет товар.
     """
     rows = _rows_from(content, filename)
     head_i = next((i for i, r in enumerate(rows[:10]) if _find(r, "себестоим") is not None), None)
@@ -75,9 +100,10 @@ def parse(content: bytes, filename: str, by_article: dict[str, int]) -> dict:
     header = rows[head_i]
     i_cost, i_nm = _find(header, "себестоим"), _find(header, "артикул wb", "nm", "номенклатур")
     i_art = _find(header, "артикул продавца", "артикул поставщика", "vendor")
+    i_from = _find(header, "действует", "дата")
     if i_nm is None and i_art is None:
         raise ValueError("Нужна колонка «Артикул WB» или «Артикул продавца»")
-    costs, errors, skipped = {}, [], 0
+    entries, errors, skipped = [], [], 0
     for line, r in enumerate(rows[head_i + 1:], start=head_i + 2):
         cell = r[i_cost] if i_cost < len(r) else None
         nm = None
@@ -105,5 +131,13 @@ def parse(content: bytes, filename: str, by_article: dict[str, int]) -> dict:
         if value < 0 or value > 10_000_000:
             errors.append(f"Строка {line}: себестоимость {value:g} — вне разумных пределов")
             continue
-        costs[nm] = round(value, 2)
-    return {"costs": costs, "errors": errors[:50], "skipped": skipped}
+        day = None
+        if i_from is not None and i_from < len(r):
+            try:
+                day = _date(r[i_from])
+            except ValueError:
+                errors.append(f"Строка {line}: дата «{r[i_from]}» — нужен формат ДД.ММ.ГГГГ")
+                continue
+        entries.append({"nm_id": nm, "cost": round(value, 2), "valid_from": day})
+    return {"entries": entries, "costs": {e["nm_id"]: e["cost"] for e in entries},
+            "errors": errors[:50], "skipped": skipped}

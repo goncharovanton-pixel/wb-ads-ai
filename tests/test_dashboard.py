@@ -46,3 +46,10 @@ def test_short_sales_history_gives_no_comparison():
     r = build(sales, [], {}, 7, TODAY, None, sales_history_from="2026-11-28")
     assert r["prev_totals"]["orders_sum"] is None and r["delta"]["orders_sum"] is None
     assert r["previous"][0]["orders_sum"] is None and r["previous"][-1]["orders_sum"] == 800
+
+
+def test_profit_by_day_uses_cost_of_that_day():
+    sales = [_sale(1, "2026-12-02", 1000), _sale(1, "2026-12-08", 1000)]
+    margin = lambda day: 300.0 if day < "2026-12-05" else 210.0  # себестоимость выросла на 90 ₽ с 05.12
+    r = build(sales, [], {1: margin}, 7, TODAY, None)
+    assert r["current"][0]["profit"] == 300 and r["current"][-1]["profit"] == 210

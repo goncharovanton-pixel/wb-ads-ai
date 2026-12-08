@@ -25,6 +25,10 @@ ENDPOINTS = {
     # остатки на складах WB: API «Аналитика» (категория «Аналитика» в токене), 1 запрос в 20 с.
     # Старый GET statistics-api .../supplier/stocks WB отключил 23.06.2026.
     "st_stocks": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/stocks-report/wb-warehouses", 20.5),
+    # воронка карточек (API «Аналитика», 3 запроса в минуту, проверено 08.12.2026): по товарам за период —
+    # с остатками WB и склада продавца; по дням — до 20 товаров и не дальше 7 дней назад
+    "funnel":      ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v3/sales-funnel/products", 20.5),
+    "funnel_hist": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v3/sales-funnel/products/history", 20.5),
     # детальный отчёт о реализации (новая версия, старая v5 отключена WB)
     "fin_detailed": ("POST", "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed", 61.0),
     # поисковые кластеры
@@ -32,6 +36,10 @@ ENDPOINTS = {
     "nq_get_minus": ("POST", "/adv/v0/normquery/get-minus", 0.5),
     "nq_set_minus": ("POST", "/adv/v0/normquery/set-minus", 0.5),
 }
+
+
+# методы с общим лимитом: ждём по группе, а не по методу
+LIMIT_GROUP = {"st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics"}
 
 
 class WBError(Exception):
@@ -82,7 +90,7 @@ class WBClient:
         method, path, interval = ENDPOINTS[name]
         async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30) as http:
             for attempt in range(4):
-                await self._limiter.wait(name, interval)
+                await self._limiter.wait(LIMIT_GROUP.get(name, name), interval)
                 resp = await http.request(method, path, params=params, json=json)
                 if resp.status_code == 429 and attempt < 3:
                     retry = resp.headers.get("X-Ratelimit-Retry")
@@ -145,6 +153,25 @@ class WBClient:
             out += rows
             if len(rows) < page:
                 break
+        return out
+
+    async def funnel_products(self, start: str, end: str, page: int = 1000, max_pages: int = 20) -> dict:
+        """Воронка по всем товарам за период; ответ склеивается в один {"data": {"products": [...]}}."""
+        products = []
+        for i in range(max_pages):
+            data = await self._call("funnel", json={"selectedPeriod": {"start": start, "end": end},
+                                                    "limit": page, "offset": i * page}) or {}
+            part = (data.get("data") or {}).get("products") or []
+            products += part
+            if len(part) < page:
+                break
+        return {"data": {"products": products}}
+
+    async def funnel_history(self, nm_ids: list[int], start: str, end: str) -> list[dict]:
+        out = []
+        for part in _chunks(nm_ids, 20):
+            out += await self._call("funnel_hist", json={"selectedPeriod": {"start": start, "end": end},
+                                                         "nmIds": part, "aggregationLevel": "day"}) or []
         return out
 
     # ---- финансы (нужна категория «Финансы» в токене) ----

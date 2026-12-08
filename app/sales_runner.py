@@ -1,31 +1,49 @@
 """Продажи и остатки: сбор из API «Статистика» и сводка для пульта и менеджера."""
-from datetime import date, timedelta
+import logging
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
 from . import parsing, sales
 from .crypto import decrypt
-from .models import Item, Product, SaleDay, Seller, Stock
+from .models import FunnelDay, Item, Product, RegionDay, SaleDay, Seller, Stock
 from .wb_client import WBClient, WBError
 
 HISTORY_DAYS = 62  # 30 дней + прошлые 30 для сравнения в сводке
 BUYOUT_MIN_ORDERS = 10
+FUNNEL_DAYS = 7  # WB отдаёт воронку по дням не дальше 7 дней назад
+log = logging.getLogger("sales")
+_funnel_sync: dict[int, datetime] = {}
 
 
 async def sync_sales(session, seller: Seller) -> int:
     """Тянет заказы, выкупы и остатки. Возвращает число строк «товар × день»."""
     client = WBClient(decrypt(seller.token_enc), seller.id)
     date_from = (date.today() - timedelta(days=HISTORY_DAYS)).isoformat()
-    rows = parsing.sales_days(await client.stat_orders(date_from), await client.stat_sales(date_from))
+    orders = await client.stat_orders(date_from)
+    rows = parsing.sales_days(orders, await client.stat_sales(date_from))
     rows = [r for r in rows if r["day"] >= date_from]
+    regions = [r for r in parsing.region_days(orders) if r["day"] >= date_from]
     try:  # остатки — другой API (нужна категория «Аналитика»); без них продажи всё равно сохраняем
         stock = parsing.stocks(await client.stat_stocks())
     except WBError:
         stock = None
+    try:  # воронка за 7 дней: остатки и на складах WB, и на своём складе (FBS)
+        today = date.today()
+        funnel = parsing.funnel_products(await client.funnel_products(
+            (today - timedelta(days=FUNNEL_DAYS - 1)).isoformat(), today.isoformat()))
+    except WBError as e:
+        log.warning("воронка: %s", e)
+        funnel = None
+    if funnel:
+        stock = merge_stocks(stock or {}, funnel)
 
     await session.execute(delete(SaleDay).where(SaleDay.seller_id == seller.id, SaleDay.day >= date_from))
     for r in rows:
         session.add(SaleDay(seller_id=seller.id, **r))
+    await session.execute(delete(RegionDay).where(RegionDay.seller_id == seller.id, RegionDay.day >= date_from))
+    for r in regions:
+        session.add(RegionDay(seller_id=seller.id, **r))
     if stock is not None:  # при ошибке оставляем прошлые остатки, а не стираем их
         await session.execute(delete(Stock).where(Stock.seller_id == seller.id))
         for nm_id, s in stock.items():
@@ -47,6 +65,43 @@ async def sync_sales(session, seller: Seller) -> int:
         if p.get("buyout_pct_30") is not None and (p.get("orders_qty_30") or 0) >= BUYOUT_MIN_ORDERS:
             product.buyout_pct = max(5.0, min(100.0, p["buyout_pct_30"]))
     await session.commit()
+    return len(rows)
+
+
+def merge_stocks(report: dict[int, dict], funnel: dict[int, dict]) -> dict[int, dict]:
+    """Остаток товара = склады WB + склад продавца (из воронки). В пути к клиенту — из отчёта об остатках."""
+    out = {}
+    for nm in set(report) | set(funnel):
+        r, f = report.get(nm, {}), funnel.get(nm)
+        if f is None:
+            out[nm] = {**r, "wb_quantity": r.get("quantity"), "mp_quantity": None, "balance_sum": None}
+            continue
+        out[nm] = {"quantity": (f["wb"] or 0) + (f["mp"] or 0), "in_way": r.get("in_way", 0),
+                   "article": r.get("article") or f.get("article"), "subject": r.get("subject") or f.get("subject"),
+                   "wb_quantity": f["wb"], "mp_quantity": f["mp"], "balance_sum": f.get("balance_sum")}
+    return out
+
+
+async def sync_funnel(session, seller: Seller, min_interval_hours: float = 2) -> int:
+    """Воронка по дням за последние 7 дней (переходы, корзины, заказы, выкупы). WB даёт 3 запроса в минуту
+    и 20 товаров на запрос, поэтому не чаще раза в min_interval_hours."""
+    last = _funnel_sync.get(seller.id)
+    if min_interval_hours and last and datetime.now(timezone.utc) - last < timedelta(hours=min_interval_hours):
+        return 0
+    client = WBClient(decrypt(seller.token_enc), seller.id)
+    today = date.today()
+    start = (today - timedelta(days=FUNNEL_DAYS - 1)).isoformat()
+    nm_ids = sorted({s.nm_id for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller.id))).all()}
+                    | {r.nm_id for r in (await session.scalars(select(SaleDay).where(
+                        SaleDay.seller_id == seller.id, SaleDay.day >= (today - timedelta(days=30)).isoformat()))).all()})
+    if not nm_ids:
+        return 0
+    rows = parsing.funnel_history(await client.funnel_history(nm_ids, start, today.isoformat()))
+    await session.execute(delete(FunnelDay).where(FunnelDay.seller_id == seller.id, FunnelDay.day >= start))
+    for r in rows:
+        session.add(FunnelDay(seller_id=seller.id, **r))
+    await session.commit()
+    _funnel_sync[seller.id] = datetime.now(timezone.utc)
     return len(rows)
 
 

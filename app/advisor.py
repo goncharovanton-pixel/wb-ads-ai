@@ -48,6 +48,35 @@ async def drr_advice(rows: list[dict], profit_share: float) -> str:
     return await llm.chat(DRR_SYSTEM, [{"role": "user", "content": payload}], max_tokens=3000)
 
 
+SUPPLY_SYSTEM = (
+    "Ты менеджер по логистике магазина на Wildberries. Сервис уже посчитал план поставок на cover_days дней "
+    "по заказам за 30 дней: per_day — продаж в день, stock_wb — остаток на складах WB, stock_mp — на своём "
+    "складе (FBS), days_left — на сколько дней хватит всего остатка, ship_to_wb — сколько отгрузить на WB "
+    "из своего склада, lack — сколько не хватает (произвести или закупить), split — разбивка отгрузки по "
+    "федеральным округам покупателей пропорционально спросу, index — во сколько раз товар продаётся в округе "
+    "лучше, чем магазин в среднем, fbs_share — доля заказов магазина со своего склада. WB не отдаёт в API "
+    "разбивку по своим складам, поэтому совет — по округам: склад выбирается в этом округе. "
+    "Задача: сказать владельцу, что, сколько и куда везти и что производить в первую очередь. Правила: "
+    "1) цифры бери только из данных, ничего не выдумывай; 2) сначала товары A и B с days_left < 14; "
+    "3) если товар продаётся в основном со своего склада и остатка там хватает — объясни, когда есть смысл "
+    "везти на WB (ближе к покупателю в округах с большим спросом — быстрее доставка, выше в выдаче), но не "
+    "навязывай; 4) lack > 0 — в отдельный список «произвести/закупить» с количеством; 5) отметь округа, где "
+    "товар продаётся заметно лучше среднего (index ≥ 1,5). Формат: вывод в 2–3 предложения, таблица "
+    "«Артикул WB | артикул продавца | остаток WB / свой | хватит, дн. | отгрузить на WB | куда (округ: шт.) | "
+    "произвести» не больше чем по 15 главным товарам (остальные — одной строкой), затем 3 главных действия. "
+    "Пиши компактно: ячейки таблицы короткие. По-русски."
+)
+
+
+async def supply_advice(plan: dict) -> str:
+    keep = ("nm_id", "article", "abc", "orders_30", "per_day", "stock_wb", "stock_mp", "days_left", "need",
+            "ship_to_wb", "lack", "split")
+    data = {"cover_days": plan["cover_days"], "fbs_share": plan.get("fbs_share"), "shop_okrugs": plan["shop_okrugs"],
+            "products": [{k: r.get(k) for k in keep} for r in plan["products"][:80]]}
+    return await llm.chat(SUPPLY_SYSTEM, [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
+                          max_tokens=6000)
+
+
 async def advise(items: list[dict], decisions: list[dict], rule: dict) -> str:
     payload = json.dumps({"rule": _clean([rule])[0], "items": _clean(items[:150]), "decisions": _clean(decisions[:150])},
                          ensure_ascii=False, default=str)
