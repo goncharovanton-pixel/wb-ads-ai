@@ -140,3 +140,87 @@ def apply_strategy(rule: Rule, name: Optional[str]) -> Rule:
     r.target_drr, r.profit_share = min(100.0, r.target_drr), min(100.0, r.profit_share)
     r.step_pct = min(50.0, r.step_pct)
     return r
+
+
+# ---------- темп дневного бюджета (по замеру XWAY, docs/xway.md) ----------
+# Бюджет — главный регулятор: ставка растёт, пока расход отстаёт от плана на этот час и есть
+# куда расти, и откатывается, когда расход обгоняет план. Шаг 3–15 %, как у XWAY.
+
+# Вес каждого часа суток (МСК) в дневном расходе. Гипотеза по активности покупателей WB:
+# ночью мало, пик вечером. Позже заменить кривой заказов самого магазина.
+HOUR_WEIGHTS = (1.2, 0.7, 0.4, 0.3, 0.3, 0.5, 1.0, 1.8, 2.8, 3.6, 4.2, 4.6,
+                4.8, 4.9, 4.9, 4.9, 5.0, 5.2, 5.4, 5.7, 6.0, 5.8, 4.8, 3.0)
+PACE_LAG = 0.85    # расход ниже 85 % плана — поднимаем
+PACE_AHEAD = 1.10  # выше 110 % плана — снижаем
+PACE_MIN_STEP = 0.03
+
+
+def plan_share(hour: int, minute: int = 0) -> float:
+    """Какую долю дневного бюджета по плану пора потратить к этому времени (0..1)."""
+    hour, minute = max(0, min(23, hour)), max(0, min(59, minute))
+    done = sum(HOUR_WEIGHTS[:hour]) + HOUR_WEIGHTS[hour] * minute / 60.0
+    return done / sum(HOUR_WEIGHTS)
+
+
+def pace(payment_type: str, bid: float, min_bid: Optional[float], rule: Rule,
+         budget: float, spent_today: float, share: float, ceiling: Optional[float] = None) -> Result:
+    """Ставка по темпу расхода дневного бюджета товара.
+
+    ceiling — потолок по экономике товара (расчётная ставка из decide), если данных для неё хватает.
+    """
+    floor = min_bid or 0.0
+    cap = rule.max_cpc if payment_type == "cpc" else rule.max_cpm
+    by_economy = ceiling is not None and ceiling < cap
+    top = max(floor, min(cap, ceiling) if ceiling is not None else cap)
+    plan = budget * share
+    info = f"потрачено {spent_today:.0f} из {budget:g} ₽, по плану к этому часу {plan:.0f} ₽"
+
+    def to(new: float, reason: str) -> Result:
+        new = _round(max(floor, min(top, new)), payment_type)
+        return Result(None if new == bid else new, reason, top)
+
+    if spent_today >= budget:
+        if bid <= floor:
+            return Result(None, f"Дневной бюджет исчерпан ({info}), ставка уже на минимуме")
+        return to(floor, f"Дневной бюджет исчерпан ({info}) — ставка на минимум")
+    if bid > top:
+        return to(top, f"Ставка выше потолка {top:g} ₽" + (" по экономике товара" if by_economy else "")
+                  + " — опускаем")
+    if plan < budget * 0.02:
+        return Result(None, "Начало суток: по плану расход ещё почти нулевой")
+    ratio = spent_today / plan
+    pct = min(rule.step_pct / 100.0, max(PACE_MIN_STEP, abs(1 - ratio) * 0.5))
+    if ratio < PACE_LAG:
+        if bid >= top:
+            return Result(None, f"Расход отстаёт от плана ({info}), но ставка уже на потолке {top:g} ₽"
+                                + (" по экономике товара" if by_economy else ""), top)
+        return to(bid * (1 + pct), f"Расход отстаёт от плана: {info} — поднимаем на {pct * 100:.0f}%")
+    if ratio > PACE_AHEAD:
+        if bid <= floor:
+            return Result(None, f"Расход обгоняет план ({info}), но ставка уже на минимуме", top)
+        return to(bid * (1 - pct), f"Расход обгоняет план: {info} — снижаем на {pct * 100:.0f}%")
+    return Result(None, f"Расход идёт по плану ({info})", top)
+
+
+# ---------- раздельная оценка зон ----------
+
+def split_zones(total: Stats, search: Optional[Stats], zones: list[str]) -> dict[str, Stats]:
+    """Статистика кампании по зонам. WB отдаёт её общей на кампанию, но статистика поисковых
+    кластеров — это поиск, значит рекомендации = всё остальное. Без кластеров — {}: делить нечем."""
+    if set(zones) != {"search", "recommendations"}:
+        return {z: total for z in zones}
+    if search is None:
+        return {}
+    s = Stats(min(search.views, total.views), min(search.clicks, total.clicks),
+              min(search.orders, total.orders), min(search.spend, total.spend))
+    share = s.orders / total.orders if total.orders else 0.0
+    s.revenue = total.revenue * share
+    r = Stats(total.views - s.views, total.clicks - s.clicks, total.orders - s.orders,
+              round(total.spend - s.spend, 2), total.revenue - s.revenue)
+    return {"search": s, "recommendations": r}
+
+
+def idle_zone(zone: Stats, other_zones_orders: int, rule: Rule) -> bool:
+    """Зона набрала достаточно кликов без единого заказа, а у товара в другой зоне заказы есть:
+    её ставку — на минимум, бюджет уйдёт в зону с заказами."""
+    return zone.orders == 0 and zone.clicks >= rule.min_clicks and other_zones_orders > 0

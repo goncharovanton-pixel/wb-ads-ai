@@ -3,6 +3,7 @@ import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -20,21 +21,21 @@ from . import engine as eng
 from .config import settings
 from .crypto import encrypt
 from .db import engine, get_session
-from .models import (AdDay, Base, Cluster, ClusterAction, ClusterConfig, Decision, FinanceDay, Item,
-                     Product, SaleDay, Seller, Stock, User)
+from .models import (AdDay, Base, BidChange, Cluster, ClusterAction, ClusterConfig, Decision, FinanceDay, Item,
+                     Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("app")
 INDEX = Path(__file__).parent / "static" / "index.html"
 
 
-async def _loop():
+async def _loop(minutes: int, job, name: str):
     while True:
-        await asyncio.sleep(settings.cycle_minutes * 60)
+        await asyncio.sleep(max(1, minutes) * 60)
         try:
-            await runner.run_all()
+            await job()
         except Exception:
-            log.exception("плановый цикл упал")
+            log.exception("%s упал", name)
 
 
 def _ensure_columns(conn):
@@ -44,7 +45,8 @@ def _ensure_columns(conn):
         "products": {"ai_enabled": f"BOOLEAN DEFAULT {false}",
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
                      "cost_price": "FLOAT"},
-        "items": {"spend_today": "FLOAT DEFAULT 0"},
+        "items": {"spend_today": "FLOAT DEFAULT 0", "z_views": "INTEGER", "z_clicks": "INTEGER",
+                  "z_orders": "INTEGER", "z_spend": "FLOAT"},
         "finance_days": {"rebill": "FLOAT DEFAULT 0"},
     }
     insp = inspect(conn)
@@ -62,9 +64,11 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_columns)
-    task = asyncio.create_task(_loop())
+    tasks = [asyncio.create_task(_loop(settings.cycle_minutes, runner.run_all, "плановый цикл")),
+             asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок"))]
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(title="WB Ads AI", lifespan=lifespan)
@@ -166,6 +170,7 @@ async def login(body: LoginIn, session: AsyncSession = Depends(get_session)):
 @app.get("/api/state")
 async def state(user: Principal = Depends(auth)):
     return {"dry_run": settings.dry_run, "cycle_minutes": settings.cycle_minutes,
+            "bid_cycle_minutes": settings.bid_cycle_minutes,
             "ai": bool(settings.llm_api_key), "login": user.login, "role": user.role,
             "role_name": ROLES[user.role]}
 
@@ -222,7 +227,10 @@ def _campaigns(items) -> dict:
             "bid_type": it.bid_type, "payment_type": it.payment_type,
             "views": it.views, "clicks": it.clicks, "orders": it.orders, "spend": it.spend,
             "revenue": it.revenue, "spend_today": it.spend_today or 0.0, "placements": []})
-        camp["placements"].append({"placement": it.placement, "bid": it.bid, "min_bid": it.min_bid})
+        camp["placements"].append({"placement": it.placement, "bid": it.bid, "min_bid": it.min_bid,
+                                   "zone": None if it.z_views is None else {
+                                       "views": it.z_views, "clicks": it.z_clicks,
+                                       "orders": it.z_orders, "spend": it.z_spend}})
     return out
 
 
@@ -262,12 +270,23 @@ async def overview(seller_id: int, user: Principal = Depends(auth), session: Asy
         for nm in (await session.scalars(select(model.nm_id).where(
                 model.seller_id == seller_id, model.status == "proposed"))).all():
             pending[nm] = pending.get(nm, 0) + 1
+    since = now() - timedelta(hours=24)
+    external = set((await session.scalars(select(BidChange.nm_id).where(
+        BidChange.seller_id == seller_id, BidChange.source == "external",
+        BidChange.created_at >= since))).all())
+    t = runner.msk_now()
+    share = eng.plan_share(t.hour, t.minute)
     products_out = []
     for nm_id, camps in by_nm.items():
         p = settings_by_nm.get(nm_id)
+        totals = _totals(camps.values())
+        budget = p.daily_budget if p else None
         products_out.append({
-            "nm_id": nm_id, "campaigns": list(camps.values()), "totals": _totals(camps.values()),
-            "pending": pending.get(nm_id, 0),
+            "nm_id": nm_id, "campaigns": list(camps.values()), "totals": totals,
+            "pending": pending.get(nm_id, 0), "external_bids_24h": nm_id in external,
+            "pace": None if not budget else {
+                "budget": budget, "spent": round(totals["spend_today"], 2),
+                "plan": round(budget * share, 2), "share": round(share, 3)},
             "settings": {
                 "margin": p.margin if p else None, "buyout_pct": p.buyout_pct if p else 100.0,
                 "stock_days": p.stock_days if p else None,
@@ -360,32 +379,50 @@ async def _reset(session, seller):
 async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Собрать данные из кабинета и пересчитать ставки прямо сейчас."""
     seller = await seller_or_404(seller_id, session)
-    try:
-        rows = await runner.sync_seller(session, seller)
-        decisions = await runner.decide_seller(session, seller)
-    except Exception as e:
-        await session.rollback()
-        raise HTTPException(502, f"Не удалось получить данные WB: {e}")
-    result = {"rows": rows, "decisions": decisions, "clusters": 0, "cluster_actions": 0,
-              "cluster_error": None, "sales_rows": 0, "sales_error": None}
-    try:  # продажи и остатки: нужна категория «Статистика» в токене
-        result["sales_rows"] = await sales_runner.sync_sales(session, seller)
-    except Exception as e:
-        await _reset(session, seller)
-        result["sales_error"] = str(e)[:300]
-    result["finance_rows"], result["finance_error"] = 0, None
-    try:  # детальный отчёт о реализации: нужна категория «Финансы»
-        result["finance_rows"] = await finance_runner.sync_finance(session, seller, min_interval_hours=1)
-    except Exception as e:
-        await _reset(session, seller)
-        result["finance_error"] = str(e)[:300]
-    try:  # кластеры — отдельный шаг: их сбой не должен ломать основную синхронизацию
-        result["clusters"] = await cluster_runner.sync_clusters(session, seller)
-        result["cluster_actions"] = await cluster_runner.decide_clusters(session, seller)
-    except Exception as e:
-        await _reset(session, seller)
-        result["cluster_error"] = str(e)[:300]
+    async with runner.LOCK:  # не пересекаться с плановыми циклами
+        try:
+            rows = await runner.sync_seller(session, seller)
+        except Exception as e:
+            await session.rollback()
+            raise HTTPException(502, f"Не удалось получить данные WB: {e}")
+        result = {"rows": rows, "decisions": 0, "clusters": 0, "cluster_actions": 0,
+                  "cluster_error": None, "sales_rows": 0, "sales_error": None}
+        try:  # кластеры до ставок: по ним статистика делится на поиск и рекомендации
+            result["clusters"] = await cluster_runner.sync_clusters(session, seller)
+        except Exception as e:
+            await _reset(session, seller)
+            result["cluster_error"] = str(e)[:300]
+        try:
+            result["decisions"] = await runner.decide_seller(session, seller)
+        except Exception as e:
+            await session.rollback()
+            raise HTTPException(502, f"Не удалось посчитать ставки: {e}")
+        try:
+            result["cluster_actions"] = await cluster_runner.decide_clusters(session, seller)
+        except Exception as e:
+            await _reset(session, seller)
+            result["cluster_error"] = result["cluster_error"] or str(e)[:300]
+        try:  # продажи и остатки: нужна категория «Статистика» в токене
+            result["sales_rows"] = await sales_runner.sync_sales(session, seller)
+        except Exception as e:
+            await _reset(session, seller)
+            result["sales_error"] = str(e)[:300]
+        result["finance_rows"], result["finance_error"] = 0, None
+        try:  # детальный отчёт о реализации: нужна категория «Финансы»
+            result["finance_rows"] = await finance_runner.sync_finance(session, seller, min_interval_hours=1)
+        except Exception as e:
+            await _reset(session, seller)
+            result["finance_error"] = str(e)[:300]
     return result
+
+
+@app.get("/api/sellers/{seller_id}/bid-history", dependencies=[Depends(auth)])
+async def bid_history(seller_id: int, nm_id: int, session: AsyncSession = Depends(get_session)):
+    """История ставок товара по кампаниям: кто и когда менял, новые сверху."""
+    rows = (await session.scalars(select(BidChange).where(
+        BidChange.seller_id == seller_id, BidChange.nm_id == nm_id)
+        .order_by(BidChange.id.desc()).limit(300))).all()
+    return [as_dict(r) for r in rows]
 
 
 @app.get("/api/sellers/{seller_id}/items", dependencies=[Depends(auth)])

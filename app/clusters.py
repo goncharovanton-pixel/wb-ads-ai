@@ -11,7 +11,10 @@
   ],
   "no_order_spend_factor": 2.0,    # 0 — выключено; иначе: заказов нет, а потрачено
                                    # больше N допустимых стоимостей заказа
-  "keep_words": []                 # кластеры с этими словами не исключаются никогда
+  "keep_words": [],                # кластеры с этими словами не исключаются никогда
+  "relative_cr_factor": 3.0,       # 0 — выключено; иначе: конверсия клик→заказ кластера ниже
+                                   # средней по товару в кампании в N раз (как у XWAY)
+  "relative_min_clicks": 30        # с какого числа кликов кластеру можно верить
 }
 Границы min и max включаются. Метрика, которую нельзя посчитать (деление на ноль),
 условию не соответствует.
@@ -25,6 +28,8 @@ DEFAULT_CONFIG = {
                               {"metric": "ctr", "max": 1.0}], "words_any": []}],
     "no_order_spend_factor": 2.0,
     "keep_words": [],
+    "relative_cr_factor": 3.0,
+    "relative_min_clicks": 30,
 }
 
 METRICS = {
@@ -73,6 +78,15 @@ def _has_word(query: str, words) -> Optional[str]:
 
 def _fmt(v: float) -> str:
     return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def _times(x: float) -> str:
+    """«в 2,5 раза», «в 3 раза», «в 5 раз»."""
+    x = round(x, 1)
+    if x != int(x):
+        return f"{_fmt(x).replace('.', ',')} раза"
+    n = int(x)
+    return f"{n} раза" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else f"{n} раз"
 
 
 def _rule_reason(c: Cluster, rule: dict) -> Optional[str]:
@@ -151,18 +165,30 @@ def validate(config: dict) -> dict:
     factor = _number(config.get("no_order_spend_factor"), "Множитель расхода без заказов") or 0.0
     if factor < 0:
         raise ValueError("Множитель расхода без заказов не может быть отрицательным")
+    rel = _number(config.get("relative_cr_factor", DEFAULT_CONFIG["relative_cr_factor"]),
+                  "Конверсия ниже средней, во сколько раз") or 0.0
+    if rel < 0 or 0 < rel < 1:
+        raise ValueError("Конверсия ниже средней: 0 (выключено) или число от 1")
+    rel_clicks = _number(config.get("relative_min_clicks", DEFAULT_CONFIG["relative_min_clicks"]),
+                         "Кликов для оценки конверсии") or 0.0
+    if rel_clicks < 1:
+        raise ValueError("Кликов для оценки конверсии — от 1")
     return {
         "enabled": bool(config.get("enabled", True)),
         "rules": rules,
         "no_order_spend_factor": factor,
         "keep_words": _words(config.get("keep_words"), "Слова-исключения"),
+        "relative_cr_factor": rel,
+        "relative_min_clicks": int(rel_clicks),
     }
 
 
-def evaluate(c: Cluster, config: dict, allowed_cpo: Optional[float] = None) -> Optional[str]:
+def evaluate(c: Cluster, config: dict, allowed_cpo: Optional[float] = None,
+             avg_cr: Optional[float] = None) -> Optional[str]:
     """Причина исключения кластера или None, если его надо оставить.
 
     allowed_cpo — сколько можно потратить на один заказ по экономике товара, ₽.
+    avg_cr — средняя конверсия клик→заказ по всем кластерам товара в кампании (0..1).
     """
     if not config.get("enabled", True):
         return None
@@ -172,6 +198,13 @@ def evaluate(c: Cluster, config: dict, allowed_cpo: Optional[float] = None) -> O
     if factor and allowed_cpo and c.orders == 0 and c.spend >= factor * allowed_cpo:
         return (f"Потрачено {_fmt(c.spend)} ₽ без заказов — больше {_fmt(factor)} допустимых "
                 f"стоимостей заказа ({_fmt(allowed_cpo)} ₽)")
+    rel = config.get("relative_cr_factor") or 0
+    if rel and avg_cr and c.clicks >= (config.get("relative_min_clicks") or 1):
+        cr = c.orders / c.clicks
+        if cr * rel < avg_cr:
+            how = "ни одного заказа" if cr == 0 else f"конверсия {_fmt(cr * 100)} %, в {_times(avg_cr / cr)}"
+            return (f"{c.clicks} кликов: {how} ниже средней по товару ({_fmt(avg_cr * 100)} %)"
+                    if cr else f"{c.clicks} кликов и {how}, а средняя конверсия по товару {_fmt(avg_cr * 100)} %")
     for i, rule in enumerate(config.get("rules") or [], 1):
         reason = _rule_reason(c, rule)
         if reason:

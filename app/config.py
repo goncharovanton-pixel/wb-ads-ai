@@ -18,6 +18,8 @@ class Settings:
     dry_run: bool = _bool("DRY_RUN", True)
     # Как часто собирать данные и пересчитывать ставки
     cycle_minutes: int = int(os.getenv("CYCLE_MINUTES", "30"))
+    # быстрый цикл ставок: свежие ставки и расход за сегодня, темп бюджета (XWAY — 10–20 мин)
+    bid_cycle_minutes: int = int(os.getenv("BID_CYCLE_MINUTES", "10"))
     # ИИ-советник через OpenRouter (необязательно). Название модели — как на openrouter.ai/models
     llm_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
     llm_model: str = os.getenv("LLM_MODEL", "anthropic/claude-sonnet-4.5")

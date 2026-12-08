@@ -92,7 +92,9 @@ async function api(path, method = "GET", body) {
 }
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const num = (v, d = 0) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { maximumFractionDigits: d });
-const when = (t) => t ? new Date(t).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : "—";
+// Сервер хранит время в UTC, а SQLite отдаёт его без пояса: без «Z» браузер принял бы его за местное.
+const when = (t) => !t ? "—" : new Date(/T\d|\d \d/.test(t) && !/(Z|[+-]\d\d:?\d\d)$/.test(t) ? t.replace(" ", "T") + "Z" : t)
+  .toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" });
 const campType = (c) => c.payment_type === "cpc" ? "Оплата за клики" : c.bid_type === "unified" ? "Единая ставка" : "Ручная ставка";
 async function busy(btn, fn) {
   if (btn) btn.disabled = true;
@@ -168,6 +170,17 @@ async function viewShop(id) {
       : '<tr><td class="mute">Данных нет. Нажмите «Обновить данные».</td></tr>'}</table></div></section>`;
 }
 
+const SOURCE = { auto: ["автопилот", ""], user: ["вручную в сервисе", ""], external: ["вне сервиса", "warn"] };
+function historyBlock(rows) {
+  if (!rows.length) return "";
+  return `<details style="margin-top:10px"><summary class="mute" style="cursor:pointer;font-size:13px">История ставок: ${rows.length}</summary>
+    <div class="scroll"><table style="margin-top:6px"><tr><th>Когда</th><th>Зона</th><th class="num">Ставка, ₽</th><th>Кто</th><th>Почему</th></tr>
+    ${rows.slice(0, 50).map((h) => `<tr><td>${when(h.created_at)}</td><td>${ZONE[h.placement] || esc(h.placement)}</td>
+      <td class="num">${h.old_bid == null ? "" : num(h.old_bid, 2) + " → "}<b>${num(h.new_bid, 2)}</b></td>
+      <td><span class="chip ${SOURCE[h.source]?.[1] ?? "gray"}">${SOURCE[h.source]?.[0] ?? esc(h.source)}</span></td>
+      <td class="wrap mute" style="font-size:12.5px">${esc(h.reason || "")}</td></tr>`).join("")}</table></div></details>`;
+}
+
 async function viewProduct(id, nm) {
   const o = await loadOverview(id, true);
   const p = o.products.find((x) => x.nm_id === nm);
@@ -185,8 +198,9 @@ async function viewProduct(id, nm) {
         : '<p class="mute">Данных о продажах по товару нет.</p>'}</section>`;
     return;
   }
-  const [decisions, ca, clusters] = await Promise.all([
-    api(`/sellers/${id}/decisions`), api(`/sellers/${id}/cluster-actions`), api(`/sellers/${id}/clusters?nm_id=${nm}`)]);
+  const [decisions, ca, clusters, history] = await Promise.all([
+    api(`/sellers/${id}/decisions`), api(`/sellers/${id}/cluster-actions`), api(`/sellers/${id}/clusters?nm_id=${nm}`),
+    api(`/sellers/${id}/bid-history?nm_id=${nm}`)]);
   const pendingBids = decisions.filter((d) => d.nm_id === nm && d.status === "proposed");
   const adviceByCluster = {};
   ca.items.filter((a) => a.nm_id === nm && a.status === "proposed").forEach((a) => adviceByCluster[a.advert_id + "|" + a.norm_query] = a);
@@ -196,14 +210,24 @@ async function viewProduct(id, nm) {
     return `<div class="card"><div class="between"><h2 style="margin:0">${esc(c.name || "Кампания")} <span class="mute">#${c.advert_id}</span></h2>
         <span><span class="chip">${campType(c)}</span><span class="chip ${c.status === 9 ? "" : "gray"}">${c.status === 9 ? "Активна" : "Пауза"}</span></span></div>
       <table style="margin:10px 0">${c.placements.map((z) => `<tr><td>${ZONE[z.placement] || esc(z.placement)}</td>
-        <td class="num"><b>${num(z.bid, 2)} ₽</b></td><td class="mute">минимум WB: ${num(z.min_bid, 2)} ₽</td></tr>`).join("")}</table>
+        <td class="num"><b>${num(z.bid, 2)} ₽</b></td><td class="mute">минимум WB: ${num(z.min_bid, 2)} ₽</td>
+        <td class="mute" style="font-size:12.5px">${z.zone && c.placements.length > 1 ? `показы ${num(z.zone.views)} · клики ${num(z.zone.clicks)} · заказы ${num(z.zone.orders)} · ${num(z.zone.spend)} ₽` : ""}</td></tr>`).join("")}</table>
       <p class="mute" style="margin:0 0 8px;font-size:13px">Показы ${num(c.views)} · клики ${num(c.clicks)} · заказы ${num(c.orders)} · расход ${num(c.spend)} ₽ · сегодня ${num(c.spend_today)} ₽</p>
       ${advice.map((d) => `<div class="event"><span class="chip warn">совет</span>
         <div><b>${ZONE[d.placement] || esc(d.placement)}: ${num(d.old_bid, 2)} → <span class="${d.new_bid > d.old_bid ? "up" : "down"}">${num(d.new_bid, 2)} ₽</span></b><br><span class="mute">${esc(d.reason)}</span></div>
         <span><button class="small" data-action="decision" data-kind="decisions" data-do="apply" data-key="${d.id}">Применить</button>
           <button class="small ghost" data-action="decision" data-kind="decisions" data-do="reject" data-key="${d.id}">Нет</button></span></div>`).join("")
-        || '<p class="mute" style="margin:0;font-size:13px">Советов по ставке нет.</p>'}</div>`;
+        || '<p class="mute" style="margin:0;font-size:13px">Советов по ставке нет.</p>'}
+      ${historyBlock(history.filter((h) => h.advert_id === c.advert_id))}</div>`;
   });
+  const pace = p.pace ? (() => {
+    const g = p.pace, behind = g.spent < g.plan * 0.85, ahead = g.spent > g.plan * 1.1;
+    return `<p style="font-size:13px;margin:8px 0 0"><b>Темп бюджета:</b> потрачено ${num(g.spent)} из ${num(g.budget)} ₽, по плану к этому часу ${num(g.plan)} ₽
+      <span class="chip ${behind || ahead ? "warn" : ""}">${behind ? "отстаёт от плана" : ahead ? "обгоняет план" : "по плану"}</span>
+      <span class="mute">Сутки и план — по Москве. Ставка растёт, когда расход отстаёт, но не выше расчётной по экономике товара.</span></p>`;
+  })() : "";
+  const foreign = p.external_bids_24h ? `<p class="chip warn" style="display:block;border-radius:8px;padding:8px 10px;margin-top:10px;font-size:13px">
+    За сутки ставки этого товара меняли вне сервиса: в кабинете WB или другим сервисом, например XWAY. Не включайте ИИ-управление, пока товар ведёт другой сервис, иначе они будут спорить. Подробности — в истории ставок кампании.</p>` : "";
 
   const chead = `<tr><th>Кластер</th><th class="num">Показы</th><th class="num">Клики</th><th class="num">CTR %</th><th class="num">Корзины</th>
     <th class="num">Заказы</th><th class="num">Расход ₽</th><th class="num">Ср. позиция</th><th>Совет</th><th></th></tr>`;
@@ -222,7 +246,7 @@ async function viewProduct(id, nm) {
       <div class="between"><h1>Артикул ${nm} <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
         <div>${aiCell(o, p)}</div></div>
       <p class="mute" style="font-size:13px">${isOwner() ? `Себестоимость: ${p.settings.cost_price == null ? "не указана" : num(p.settings.cost_price) + " ₽"} · маржа: ${p.settings.margin == null ? "не указана" : num(p.settings.margin) + " ₽"} · ` : ""}выкуп: ${num(p.settings.buyout_pct)} % · остаток: ${p.settings.stock_days == null ? "не указан" : num(p.settings.stock_days, 1) + " дн."}</p>
-      ${totalsTiles(p.totals, p.settings.daily_budget)}</section>
+      ${totalsTiles(p.totals, p.settings.daily_budget)}${pace}${foreign}</section>
     <div class="grid">${camps.join("")}</div>
     <section><h2>Кластеры запросов: ${clusters.length}</h2><div class="scroll"><table>${crows.length ? chead + crows.join("")
       : '<tr><td class="mute">Кластеров нет: они есть только у кампаний с ручной ставкой в поиске и появляются после обновления данных.</td></tr>'}</table></div></section>`;
@@ -334,6 +358,8 @@ async function viewSettings(id) {
         <label class="inline"><input type="checkbox" id="ccEnabled"> Предлагать исключения</label>
         <label>Показов от<input type="number" id="ccViews"></label><label>и CTR до, %<input type="number" step="0.1" id="ccCtr"></label>
         <label title="Допустимая стоимость заказа считается из целей магазина">Расход без заказов, в допустимых стоимостях заказа (0 — выкл.)<input type="number" step="0.5" id="ccFactor"></label>
+        <label title="Средняя считается по всем кластерам товара в кампании">Конверсия ниже средней по товару, в N раз (0 — выкл.)<input type="number" step="0.5" id="ccRel"></label>
+        <label>при кликах от<input type="number" id="ccRelClicks"></label>
         <label style="flex:1;min-width:200px">Всегда исключать со словами (через запятую)<input id="ccBad"></label>
         <label style="flex:1;min-width:200px">Никогда не исключать со словами<input id="ccKeep"></label>
         <button class="ghost" data-action="cc-preview" data-id="${id}">Предпросмотр</button><button data-action="cc-save" data-id="${id}">Сохранить</button></div>
@@ -352,6 +378,7 @@ async function viewSettings(id) {
   const byWords = (c.rules || []).find((r) => !(r.conditions || []).length && (r.words_any || []).length);
   const cond = (m) => byMetric.conditions.find((x) => x.metric === m) || {};
   $("#ccEnabled").checked = !!c.enabled; $("#ccViews").value = cond("views").min ?? ""; $("#ccCtr").value = cond("ctr").max ?? "";
+  $("#ccRel").value = c.relative_cr_factor ?? 0; $("#ccRelClicks").value = c.relative_min_clicks ?? 30;
   $("#ccFactor").value = c.no_order_spend_factor ?? 0; $("#ccBad").value = byWords ? byWords.words_any.join(", ") : ""; $("#ccKeep").value = (c.keep_words || []).join(", ");
 }
 // Форма покрывает правило «показы + CTR» и правило по словам; более сложные наборы задаются через API.
@@ -360,7 +387,8 @@ function readClusterForm() {
   if ($("#ccViews").value !== "" && $("#ccCtr").value !== "")
     rules.push({ conditions: [{ metric: "views", min: Number($("#ccViews").value) }, { metric: "ctr", max: Number($("#ccCtr").value) }], words_any: [] });
   if (words("#ccBad").length) rules.push({ conditions: [], words_any: words("#ccBad") });
-  return { enabled: $("#ccEnabled").checked, rules, no_order_spend_factor: Number($("#ccFactor").value || 0), keep_words: words("#ccKeep") };
+  return { enabled: $("#ccEnabled").checked, rules, no_order_spend_factor: Number($("#ccFactor").value || 0), keep_words: words("#ccKeep"),
+    relative_cr_factor: Number($("#ccRel").value || 0), relative_min_clicks: Number($("#ccRelClicks").value || 30) };
 }
 
 async function drawUsers() {
@@ -378,7 +406,7 @@ function productModal(id, nm) {
     <label>Стратегия<select id="mStrategy">${Object.entries(o.strategies).map(([k, v]) => `<option value="${k}" ${k === s.strategy ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select></label>
     <p id="mAbout" class="mute" style="margin:-6px 0 0;font-size:13px"></p>
     <div class="row"><label>Дневной бюджет, ₽ (пусто — без лимита)<input type="number" id="mBudget" value="${s.daily_budget ?? ""}"></label></div>
-    <p class="mute" style="margin:-6px 0 0;font-size:13px">Когда расход за день достигает бюджета, сервис опускает ставки до минимума WB. Кампанию он пока не останавливает.</p>
+    <p class="mute" style="margin:-6px 0 0;font-size:13px">С бюджетом ставки ведутся по темпу расхода: на каждый час есть план, днём больше, ночью меньше. Отстаём от плана — ставка растёт, но не выше расчётной по экономике товара. Обгоняем — снижается. Бюджет исчерпан — ставки на минимум WB. Кампанию сервис пока не останавливает и бюджет кампании не пополняет.</p>
     <h2 style="margin:6px 0 0">Экономика товара</h2>
     <div class="row">${isOwner() ? `<label>Себестоимость единицы, ₽<input type="number" id="mCost" value="${s.cost_price ?? ""}"></label>
       <label>Маржа с единицы до рекламы, ₽<input type="number" id="mMargin" value="${s.margin ?? ""}"></label>` : ""}

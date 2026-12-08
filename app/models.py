@@ -80,6 +80,30 @@ class Item(Base):
     spend: Mapped[float] = mapped_column(Float, default=0.0)
     revenue: Mapped[float] = mapped_column(Float, default=0.0)
     spend_today: Mapped[Optional[float]] = mapped_column(Float, default=0.0, nullable=True)
+    # статистика именно этой зоны (поиск — по кластерам, рекомендации — остаток); None — не делится
+    z_views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    z_clicks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    z_orders: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    z_spend: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+
+class BidChange(Base):
+    """История ставок: кто, когда и как поменял ставку зоны.
+
+    source: auto — автопилот сервиса, user — кнопка «Применить», external — ставку поменяли вне
+    сервиса (в кабинете WB или другим сервисом), сервис заметил это при синхронизации.
+    """
+    __tablename__ = "bid_changes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    placement: Mapped[str] = mapped_column(String(20))
+    old_bid: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    new_bid: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(String(10))
+    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class Decision(Base):

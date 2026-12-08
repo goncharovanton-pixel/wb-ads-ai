@@ -76,6 +76,13 @@ async def build_actions(session, seller_id: int, config: Optional[dict] = None) 
     items = await _search_items(session, seller_id)
     found = (await session.scalars(select(Cluster).where(Cluster.seller_id == seller_id))).all()
 
+    sums: dict[tuple[int, int], list] = {}  # средняя конверсия клик→заказ товара в кампании
+    for c in found:
+        acc = sums.setdefault((c.advert_id, c.nm_id), [0, 0])
+        acc[0] += c.orders or 0
+        acc[1] += c.clicks or 0
+    avg_cr = {k: o / cl_ for k, (o, cl_) in sums.items() if o and cl_}
+
     out = []
     for c in found:
         item = items.get((c.advert_id, c.nm_id))
@@ -88,14 +95,16 @@ async def build_actions(session, seller_id: int, config: Optional[dict] = None) 
                 "spend": c.spend, "views": c.views, "clicks": c.clicks, "orders": c.orders}
         reason = cl.evaluate(
             cl.Cluster(c.norm_query, c.views, c.clicks, c.atbs, c.orders, c.spend),
-            config, eng.allowed_cpo(rule, eco, aov))
+            config, eng.allowed_cpo(rule, eco, aov), avg_cr.get((c.advert_id, c.nm_id)))
         if reason:
             out.append({**base, "kind": "exclude", "old_bid": None, "new_bid": None, "reason": reason})
             continue
+        r = eng.apply_strategy(rule, p.strategy if p else None)
+        if eco.stock_days is not None and eco.stock_days < r.low_stock_days:
+            continue  # мало остатка: ставку всей зоны уже снижает движок, совет на каждый кластер — шум
         if aov and item.payment_type == "cpm":
             res = eng.decide("cpm", item.bid, item.min_bid,
-                             eng.Stats(c.views, c.clicks, c.orders, c.spend, c.orders * aov),
-                             eng.apply_strategy(rule, p.strategy if p else None), eco)
+                             eng.Stats(c.views, c.clicks, c.orders, c.spend, c.orders * aov), r, eco)
             if res.new_bid is not None:
                 out.append({**base, "kind": "bid", "old_bid": item.bid, "new_bid": res.new_bid,
                             "reason": res.reason})
