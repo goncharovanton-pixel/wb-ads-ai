@@ -11,17 +11,17 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadF
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, inspect, select, text
+from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, budget, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, manager, market, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, budget, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, manager, market, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
 from .crypto import decrypt, encrypt
-from .db import engine, get_session
-from .models import (AdDay, Base, BidChange, BudgetRule, BudgetTopup, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .db import Session as SessionMaker, engine, get_session
+from .models import (AdDay, Base, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -29,9 +29,12 @@ log = logging.getLogger("app")
 INDEX = Path(__file__).parent / "static" / "index.html"
 
 
-async def _loop(minutes: int, job, name: str):
+async def _loop(minutes: int, job, name: str, first: float = None):
+    """first — через сколько минут первый запуск (по умолчанию через период)."""
+    delay = minutes if first is None else first
     while True:
-        await asyncio.sleep(max(1, minutes) * 60)
+        await asyncio.sleep(max(0.1, delay) * 60)
+        delay = minutes
         try:
             await job()
         except Exception:
@@ -93,7 +96,9 @@ async def lifespan(app: FastAPI):
     await _migrate_costs()
     tasks = [asyncio.create_task(_loop(settings.cycle_minutes, runner.run_all, "плановый цикл")),
              asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок")),
-             asyncio.create_task(_loop(24 * 60, _backup, "резервная копия"))]
+             asyncio.create_task(_loop(24 * 60, _backup, "резервная копия")),
+             # новости, уведомления, тарифы, комиссии, замеры WB: раз в час, первый раз через 2 минуты после запуска
+             asyncio.create_task(_loop(60, news_runner.run_all, "изменения WB", first=2))]
     await _backup()  # копия при каждом запуске: перед обновлением версии она особенно нужна
     yield
     for t in tasks:
@@ -678,6 +683,13 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
             out["stock"]["cost_value"] = round(sum((stocks.get(nm, {}).get("quantity") or 0) * c for nm, c in priced.items()), 2)
             out["stock"]["cost_covered"] = sum(1 for nm in priced if stocks.get(nm, {}).get("quantity"))
     out["alerts"] = dashboard.spp_alerts(spp_week) + digest["alerts"]
+    week_ago = (runner.msk_now() - timedelta(days=7)).strftime("%Y-%m-%d")
+    for e in (await session.scalars(select(WbEvent).where(  # важные изменения WB за неделю
+            WbEvent.seller_id == seller_id, WbEvent.date >= week_ago, WbEvent.importance >= 2,
+            WbEvent.relevant.is_not(False)).order_by(WbEvent.importance.desc(), WbEvent.date.desc()).limit(5))).all():
+        if e.kind == "penalty" and not user.is_owner:
+            continue
+        out["alerts"].append(f"WB, {e.date[8:10]}.{e.date[5:7]}: {e.title}" + (f" — {e.facts}" if e.facts and e.kind in ("news", "notice") else ""))
     out["stock_total"] = digest["stock_total"]
     out["out_of_stock"] = sum(1 for p in digest["products"] if (p.get("stock") or 0) == 0 and (p.get("orders_qty_30") or 0) > 0)
     out["low_stock"] = sorted(
@@ -1483,6 +1495,11 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
                             "products": [{k: r[k] for k in ("nm_id", "article", "abc", "per_day", "stock_wb", "stock_mp",
                                                             "days_left", "ship_to_wb", "lack", "split")}
                                          for r in plan["products"][:60]]}
+    since = (runner.msk_now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    events = [as_dict(e) for e in (await session.scalars(select(WbEvent).where(
+        WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()
+        if user.is_owner or e.kind != "penalty"]
+    digest["wb_changes_90d"] = wb_news.memory(events)
     if user.is_owner:  # руководителю менеджер отчитывается и по деньгам
         fin = await finance_runner.get_report(session, seller_id, 30)
         keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct",
@@ -1495,6 +1512,85 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
         return {"text": await manager.reply(digest, body.messages)}
     except Exception as e:
         raise HTTPException(502, str(e))
+
+
+# ---------- изменения WB: новости, уведомления, тарифы, комиссии, замеры ----------
+
+@app.get("/api/sellers/{seller_id}/wb-events")
+async def wb_events(seller_id: int, kind: str = "", important: bool = False, user: Principal = Depends(auth),
+                    session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    q = select(WbEvent).where(WbEvent.seller_id == seller_id)
+    if kind:
+        q = q.where(WbEvent.kind == kind)
+    if important:
+        q = q.where(WbEvent.importance >= 2, WbEvent.relevant.is_not(False))
+    else:
+        q = q.where(WbEvent.importance >= 1)  # шум (новые заказы и т. п.) не показываем
+    if not user.is_owner:  # суммы штрафов — финансы
+        q = q.where(WbEvent.kind != "penalty")
+    rows = (await session.scalars(q.order_by(WbEvent.date.desc()).limit(300))).all()
+    pending = await session.scalar(select(func.count(WbEvent.id)).where(
+        WbEvent.seller_id == seller_id, WbEvent.analyzed.is_(False)))
+    return {"events": [as_dict(r) for r in rows], "pending": pending, "ai": bool(settings.llm_api_key),
+            "errors": {news_runner.SOURCE_NAMES.get(k, k): v for k, v in news_runner.status.get(seller_id, {}).items()},
+            "kinds": wb_news.KIND_NAMES, "importance": wb_news.IMPORTANCE}
+
+
+_wb_sync_tasks: dict[int, asyncio.Task] = {}
+
+
+@app.post("/api/sellers/{seller_id}/wb-events/sync", dependencies=[Depends(owner)])
+async def wb_events_sync(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Собрать изменения WB сейчас, в фоне: у WB лимит 1 запрос в минуту на источник, это несколько минут."""
+    await seller_or_404(seller_id, session)
+    task = _wb_sync_tasks.get(seller_id)
+    if task and not task.done():
+        return {"started": False, "text": "Сбор уже идёт — обновите страницу через пару минут"}
+
+    async def job():
+        async with SessionMaker() as s:
+            seller = await s.get(Seller, seller_id)
+            try:
+                await news_runner.sync_seller(s, seller, force=True)
+            except Exception:
+                log.exception("сбор изменений WB")
+    _wb_sync_tasks[seller_id] = asyncio.create_task(job())
+    return {"started": True, "text": "Сбор запущен: займёт 3–5 минут, обновите страницу позже"}
+
+
+@app.get("/api/sellers/{seller_id}/tariffs")
+async def wb_tariffs(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Тарифы коробов по складам (сегодня и объявленные), изменение к прошлому снимку, комиссии наших категорий, замеры."""
+    await seller_or_404(seller_id, session)
+    today = runner.msk_now().date().isoformat()
+    days = sorted((await session.scalars(select(TariffWarehouse.day).where(
+        TariffWarehouse.seller_id == seller_id).distinct())).all())
+    cur = max((d for d in days if d <= today), default=None)
+    prev = max((d for d in days if cur and d < cur), default=None)
+    nxt = min((d for d in days if d > today), default=None)
+
+    async def snap(day):
+        return {r["warehouse"]: r for r in await news_runner._snapshot(session, seller_id, day)} if day else {}
+    c, p, n = await snap(cur), await snap(prev), await snap(nxt)
+    fields = ("delivery_base", "delivery_liter", "delivery_coef", "fbs_base", "fbs_liter", "fbs_coef",
+              "storage_base", "storage_liter", "storage_coef")
+    whs = [{"warehouse": w, "geo": r.get("geo"), **{f: r.get(f) for f in fields},
+            "prev": {f: p[w].get(f) for f in fields} if w in p else None,
+            "next": {f: n[w].get(f) for f in fields} if w in n else None} for w, r in c.items()]
+    whs.sort(key=lambda r: (r["fbs_coef"] is None, r["warehouse"]))
+    ours = await news_runner.our_subjects(session, seller_id)
+    comm = {r.subject: as_dict(r) for r in (await session.scalars(select(CommissionRate).where(
+        CommissionRate.seller_id == seller_id, CommissionRate.subject.in_(ours or [""])))).all()}
+    meas = []
+    for m in (await session.scalars(select(Measurement).where(Measurement.seller_id == seller_id)
+                                    .order_by(Measurement.dt.desc()).limit(200))).all():
+        d = as_dict(m)
+        if not user.is_owner:
+            d["penalty"] = d["reversal"] = None
+        meas.append(d)
+    return {"day": cur, "prev_day": prev, "next_day": nxt, "warehouses": whs,
+            "commissions": [comm[s] for s in ours if s in comm], "measurements": meas}
 
 
 # ---------- финансы (только руководитель) ----------

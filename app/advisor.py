@@ -147,3 +147,42 @@ async def advise(items: list[dict], decisions: list[dict], rule: dict) -> str:
     payload = json.dumps({"rule": _clean([rule])[0], "items": _clean(items[:150]), "decisions": _clean(decisions[:150])},
                          ensure_ascii=False, default=str)
     return await llm.chat(SYSTEM, [{"role": "user", "content": payload}])
+
+
+EVENTS_SYSTEM = (
+    "Ты аналитик магазина на Wildberries. Тебе дают профиль магазина и новости портала продавцов WB и "
+    "уведомления из кабинета. Для каждого сообщения определи: topic — одна тема из списка {topics}; "
+    "importance — 0 (шум: реклама сервисов WB, вебинары, поздравления), 1 (к сведению), 2 (важно: меняются "
+    "деньги, правила, сроки — нужно учесть), 3 (срочно: нужно действие владельца в ближайшие дни, штраф, "
+    "блокировка); relevant — касается ли это именно этого магазина (его категорий, модели FBS/FBO, рекламы, "
+    "API, которым он пользуется); facts — 1–3 предложения: что меняется, с какой даты, какие цифры и что "
+    "это значит для магазина. Только факты из текста, ничего не выдумывай; дат и цифр нет — не пиши их. "
+    "Ответ — только JSON-массив: [{{\"id\": ..., \"topic\": ..., \"importance\": ..., \"relevant\": true/false, "
+    "\"facts\": ...}}], по одному объекту на сообщение, без пояснений вокруг."
+)
+
+
+async def classify_events(profile: dict, events: list[dict], model: str = "") -> list[dict]:
+    """Разбор пачки новостей/уведомлений. events: [{id, kind, date, title, text, tags}]."""
+    from .wb_news import TOPICS
+    payload = json.dumps({"shop": profile, "messages": [
+        {"id": e["id"], "source": "новость WB" if e["kind"] == "news" else "уведомление кабинета",
+         "date": e.get("date"), "tags": e.get("tags"), "title": e.get("title"), "text": (e.get("text") or "")[:3000]}
+        for e in events]}, ensure_ascii=False)
+    raw = await llm.chat(EVENTS_SYSTEM.format(topics=", ".join(TOPICS)), [{"role": "user", "content": payload}],
+                         max_tokens=300 * len(events) + 200, model=model)
+    start, end = raw.find("["), raw.rfind("]")
+    if start < 0 or end <= start:
+        raise RuntimeError("ИИ вернул ответ не в формате JSON")
+    out = []
+    for item in json.loads(raw[start:end + 1]):
+        if not isinstance(item, dict) or "id" not in item:
+            continue
+        topic = item.get("topic") if item.get("topic") in TOPICS else "прочее"
+        try:
+            imp = max(0, min(3, int(item.get("importance", 1))))
+        except (TypeError, ValueError):
+            imp = 1
+        out.append({"id": item["id"], "topic": topic, "importance": imp, "relevant": bool(item.get("relevant", True)),
+                    "facts": str(item.get("facts") or "")[:1500]})
+    return out

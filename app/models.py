@@ -373,3 +373,94 @@ class RegionDay(Base):
     orders_qty: Mapped[int] = mapped_column(Integer, default=0)
     orders_sum: Mapped[float] = mapped_column(Float, default=0.0)
     fbs_qty: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class WbEvent(Base):
+    """Лента изменений WB: новости портала, уведомления кабинета и события, которые нашёл код
+    (тарифы, комиссии, замеры, штрафы за габариты).
+
+    kind: news / notice / tariff / commission / measure / penalty. importance: 0 — шум, 1 — к сведению,
+    2 — важно, 3 — срочно. relevant — касается ли этого магазина (решает ИИ, для событий кода — True).
+    facts — суть для владельца и ИИ-менеджера: что меняется, с какой даты, какие цифры.
+    """
+    __tablename__ = "wb_events"
+    __table_args__ = (UniqueConstraint("seller_id", "kind", "ext_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(12))
+    ext_id: Mapped[str] = mapped_column(String(80))
+    date: Mapped[str] = mapped_column(String(25))  # ISO, время МСК
+    title: Mapped[str] = mapped_column(Text, default="")
+    text: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    link: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    nm_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    topic: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    importance: Mapped[int] = mapped_column(Integer, default=1)
+    relevant: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    facts: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    analyzed: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class TariffWarehouse(Base):
+    """Тарифы WB для коробов по складу на день (₽; коэффициенты — %, уже учтены в ценах).
+    Хранится история по дням, чтобы видеть изменения; day в будущем — объявленный следующий тариф."""
+    __tablename__ = "tariff_warehouses"
+    __table_args__ = (UniqueConstraint("seller_id", "day", "warehouse"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    day: Mapped[str] = mapped_column(String(10), index=True)
+    warehouse: Mapped[str] = mapped_column(String(200))
+    geo: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    delivery_base: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # логистика FBO, первый литр
+    delivery_liter: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # доп. литр
+    delivery_coef: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    fbs_base: Mapped[Optional[float]] = mapped_column(Float, nullable=True)        # логистика FBS, первый литр
+    fbs_liter: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    fbs_coef: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    storage_base: Mapped[Optional[float]] = mapped_column(Float, nullable=True)    # хранение в день, первый литр
+    storage_liter: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    storage_coef: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+
+class CommissionRate(Base):
+    """Комиссия WB по предмету (категории) и модели продаж, % — последняя известная."""
+    __tablename__ = "commission_rates"
+    __table_args__ = (UniqueConstraint("seller_id", "subject_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    subject_id: Mapped[int] = mapped_column(Integer)
+    subject: Mapped[str] = mapped_column(String(200))
+    parent: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    fbs: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # Маркетплейс (FBS)
+    fbw: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # Склад WB (FBW)
+    dbs: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # Витрина (DBS) и Деливери WB
+    edbs: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    pickup: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    booking: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    updated_day: Mapped[str] = mapped_column(String(10))
+
+
+class Measurement(Base):
+    """Замер габаритов товара складом WB (kind=warehouse) или штраф за занижение габаритов (kind=penalty)."""
+    __tablename__ = "measurements"
+    __table_args__ = (UniqueConstraint("seller_id", "kind", "dim_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))
+    dim_id: Mapped[int] = mapped_column(BigInteger)
+    nm_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    subject: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    dt: Mapped[str] = mapped_column(String(25))
+    volume: Mapped[Optional[float]] = mapped_column(Float, nullable=True)       # по замеру, л
+    dims: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)      # Д×Ш×В по замеру, см
+    volume_card: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # по карточке, л
+    dims_card: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    prc_over: Mapped[Optional[float]] = mapped_column(Float, nullable=True)     # разница, %
+    penalty: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    reversal: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    is_valid: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    coef_from: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
+    coef_to: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
+    photo: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

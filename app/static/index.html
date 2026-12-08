@@ -201,13 +201,14 @@ const ICON = {
   pricing: '<path d="M3 12V4h8l10 10-8 8zM7.5 7.5h.01"/>',
   feed: '<path d="M4 6h16M4 12h16M4 18h10"/>',
   budgets: '<path d="M3 7h18v12H3zM3 7l3-3h12l3 3M16 13h2"/>',
+  wbnews: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/>',
   settings: '<path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 3l2-1-2-4-2 1-2-1-1-2h-4l-1 2-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4z"/>',
 };
 const NAV = [["dashboard", "Сводка", ""], ["sales", "Продажи и остатки", "/sales"], ["economics", "Себестоимость и ДРР", "/economics", true],
   ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["budgets", "Бюджеты кампаний", "/budgets", true], ["supply", "Поставки", "/supply"], ["pricing", "Цены и конкуренты", "/pricing"], ["manager", "ИИ-менеджер", "/manager"],
-  ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
+  ["wbnews", "Изменения WB", "/wb"], ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
 const TITLE = { dashboard: "Сводка", sales: "Продажи и остатки", economics: "Себестоимость и ДРР", finance: "Финансы",
-  products: "Реклама и ставки", budgets: "Бюджеты кампаний", supply: "Поставки", pricing: "Цены и конкуренты", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
+  products: "Реклама и ставки", budgets: "Бюджеты кампаний", supply: "Поставки", pricing: "Цены и конкуренты", manager: "ИИ-менеджер", wbnews: "Изменения WB", feed: "Лента событий", settings: "Настройки" };
 function sideNav(o, active) {
   const id = o.seller.id, side = $("#side");
   side.classList.remove("hidden");
@@ -942,6 +943,82 @@ async function viewBudgets(id) {
       ${logRows.join("") || '<tr><td class="mute" colspan="7">Пополнений ещё не было.</td></tr>'}</table></div></section>`;
 }
 
+/* ---------- изменения WB ---------- */
+let wbTab = "feed", wbImportant = true, wbKind = "", wbFilter = "";
+const IMP_CHIP = { 0: "gray", 1: "gray", 2: "warn", 3: "bad" };
+const dt = (s) => s ? `${s.slice(8, 10)}.${s.slice(5, 7)}.${s.slice(0, 4)}${s.length > 10 ? " " + s.slice(11, 16) : ""}` : "—";
+async function viewWbNews(id) {
+  const q = `kind=${wbKind}&important=${wbImportant}`;
+  const [o, ev, t] = await Promise.all([loadOverview(id), api(`/sellers/${id}/wb-events?${q}`), api(`/sellers/${id}/tariffs`)]);
+  const tabs = `<div class="seg">${[["feed", "Лента"], ["tariffs", "Тарифы и комиссии"], ["measure", "Замеры габаритов"]]
+    .map(([k, l]) => `<button class="${k === wbTab ? "on" : ""}" data-action="wb-tab" data-id="${id}" data-t="${k}">${l}</button>`).join("")}</div>`;
+  const extra = isOwner() ? `<button class="ghost" data-action="wb-sync" data-id="${id}">Собрать сейчас</button>` : "";
+  const errs = Object.entries(ev.errors || {});
+  const head = `${errs.length ? `<p class="note">Не удалось получить: ${errs.map(([k, v]) => `${esc(k)} — ${esc(v)}`).join("; ")}</p>` : ""}
+    ${!ev.ai ? '<p class="note">ИИ не подключён (OPENROUTER_API_KEY): новости и уведомления показаны без разбора.</p>'
+      : ev.pending ? `<p class="mute" style="font-size:13px">Ждут разбора ИИ: ${num(ev.pending)} — разбираются в часовом цикле.</p>` : ""}`;
+  let body = "";
+  if (wbTab === "feed") {
+    const kinds = `<div class="seg">${[["", "Все источники"], ...Object.entries(ev.kinds)].map(([k, l]) =>
+      `<button class="${k === wbKind ? "on" : ""}" data-action="wb-kind" data-id="${id}" data-k="${k}">${esc(l)}</button>`).join("")}</div>`;
+    const imp = `<div class="seg"><button class="${wbImportant ? "on" : ""}" data-action="wb-imp" data-id="${id}" data-v="1">Важные</button>
+      <button class="${wbImportant ? "" : "on"}" data-action="wb-imp" data-id="${id}" data-v="0">Все</button></div>`;
+    const cards = ev.events.map((e) => `<div style="padding:12px 0;border-bottom:1px solid var(--grid)">
+      <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><span class="mute" style="font-size:12.5px">${dt(e.date)}</span>
+        <span class="chip gray">${esc(ev.kinds[e.kind] || e.kind)}</span>${e.topic ? `<span class="chip">${esc(e.topic)}</span>` : ""}
+        <span class="chip ${IMP_CHIP[e.importance]}">${esc(ev.importance[e.importance])}</span>
+        ${e.relevant === false ? '<span class="chip gray">не про нас</span>' : ""}${e.analyzed ? "" : '<span class="chip gray">ждёт разбора</span>'}
+        ${e.nm_id ? `<a href="#/shop/${id}/product/${e.nm_id}" style="font-size:12.5px">арт. ${e.nm_id}</a>` : ""}</div>
+      <div style="margin:6px 0 4px"><b>${esc(e.title || "Без заголовка")}</b></div>
+      ${e.facts ? `<div>${esc(e.facts)}</div>` : ""}
+      ${e.text && e.text !== e.facts ? `<details style="margin-top:4px"><summary class="mute" style="font-size:13px;cursor:pointer">${e.facts ? "Полный текст" : esc(e.text.slice(0, 160)) + (e.text.length > 160 ? "…" : "")}</summary>
+        <div style="white-space:pre-wrap;font-size:13.5px;margin-top:6px">${esc(e.text)}</div></details>` : ""}
+      ${e.link ? `<a href="${esc(e.link)}" target="_blank" rel="noopener" style="font-size:13px">Открыть в кабинете WB →</a>` : ""}</div>`);
+    body = `<section><div class="between" style="flex-wrap:wrap;gap:8px">${imp}${kinds}</div>
+      <p class="sub" style="margin:10px 0 0">Новости портала продавцов и уведомления кабинета разбирает ИИ: тема, важность, касается ли магазина и суть. Изменения тарифов, комиссий и замеры находит код по данным WB. Всё важное за 90 дней знает ИИ-менеджер.</p>
+      ${cards.join("") || '<p class="mute">Пока ничего нет. Данные собираются раз в час' + (isOwner() ? " — или нажмите «Собрать сейчас»" : "") + ".</p>"}</section>`;
+  } else if (wbTab === "tariffs") {
+    const f = (v, d = 2) => v == null ? "—" : num(v, d);
+    const ch = (r, k) => { const p = r.prev && r.prev[k], v = r[k]; if (p == null || v == null || p === v) return ""; return ` <span class="${v > p ? "down" : "up"}" title="было ${p}">${v > p ? "▲" : "▼"}</span>`; };
+    const nx = (r, k) => r.next && r.next[k] != null && r.next[k] !== r[k] ? `<span class="${r.next[k] > r[k] ? "down" : "up"}">${k === "fbs_coef" ? "FBS" : "FBO"} ${num(r.next[k], 0)}%</span>` : "";
+    const rows = t.warehouses.filter((r) => !wbFilter || r.warehouse.toLowerCase().includes(wbFilter.toLowerCase())).map((r) => `<tr>
+      <td>${esc(r.warehouse)}<div class="mute" style="font-size:11.5px">${esc(r.geo || "")}</div></td>
+      <td class="num">${f(r.fbs_base)}</td><td class="num">${f(r.fbs_liter)}</td><td class="num">${f(r.fbs_coef, 0)}%${ch(r, "fbs_coef")}</td>
+      <td class="num">${f(r.delivery_base)}</td><td class="num">${f(r.delivery_liter)}</td><td class="num">${f(r.delivery_coef, 0)}%${ch(r, "delivery_coef")}</td>
+      <td class="num">${f(r.storage_base)}</td><td class="num">${f(r.storage_liter)}</td><td class="num">${f(r.storage_coef, 0)}%${ch(r, "storage_coef")}</td>
+      ${t.next_day ? `<td class="num">${nx(r, "fbs_coef")} ${nx(r, "delivery_coef")}</td>` : ""}</tr>`);
+    const cm = t.commissions.map((c) => `<tr><td>${esc(c.subject)}<div class="mute" style="font-size:11.5px">${esc(c.parent || "")}</div></td>
+      <td class="num">${f(c.fbs, 1)}</td><td class="num">${f(c.fbw, 1)}</td><td class="num">${f(c.dbs, 1)}</td><td>${dt(c.updated_day)}</td></tr>`);
+    body = `<section><div class="between"><h2 style="margin:0">Тарифы WB для коробов${t.day ? " на " + dt(t.day) : ""}</h2>
+        <input id="wbFilter" placeholder="Найти склад" value="${esc(wbFilter)}" style="width:220px"></div>
+      <p class="sub" style="margin:6px 0 10px">Логистика — за первый литр и каждый следующий, ₽; хранение — в день, ₽. Коэффициент склада уже учтён в ценах.
+        ${t.prev_day ? `▲▼ — изменение к ${dt(t.prev_day)}.` : ""} ${t.next_day ? `<b>WB объявил новые тарифы с ${dt(t.next_day)}</b> — в последней колонке коэффициенты FBS / FBO, если меняются.` : ""}
+        Магазин работает в основном со своего склада, поэтому главное — колонки FBS.</p>
+      <div class="scroll"><table><tr><th>Склад</th><th class="num">FBS, 1 л</th><th class="num">FBS, доп. л</th><th class="num">Коэф. FBS</th>
+        <th class="num">FBO, 1 л</th><th class="num">FBO, доп. л</th><th class="num">Коэф. FBO</th><th class="num">Хранение, 1 л</th><th class="num">доп. л</th><th class="num">Коэф. хран.</th>
+        ${t.next_day ? `<th class="num">С ${dt(t.next_day)}</th>` : ""}</tr>
+        ${rows.join("") || `<tr><td colspan="11" class="mute">Тарифов ещё нет — собираются раз в сутки.</td></tr>`}</table></div></section>
+    <section><h2>Комиссия WB по вашим категориям, %</h2><div class="scroll"><table><tr><th>Категория</th><th class="num">FBS</th><th class="num">FBW (склад WB)</th><th class="num">DBS</th><th>Обновлено</th></tr>
+      ${cm.join("") || '<tr><td colspan="5" class="mute">Нет данных: нужны продажи с категориями и сбор комиссий (раз в сутки).</td></tr>'}</table></div>
+      <p class="mute" style="font-size:13px;margin-bottom:0">Изменение комиссии или тарифа попадает в ленту и в память ИИ-менеджера.</p></section>`;
+  } else {
+    const m = t.measurements.map((r) => `<tr><td>${dt(r.dt)}</td><td><a href="#/shop/${id}/product/${r.nm_id}">${r.nm_id}</a><div class="mute" style="font-size:11.5px">${esc(r.subject || "")}</div></td>
+      <td>${r.kind === "penalty" ? '<span class="chip bad">штраф</span>' : '<span class="chip gray">замер</span>'}</td>
+      <td class="num">${r.volume == null ? "—" : num(r.volume, 2)}<div class="mute" style="font-size:11.5px">${esc(r.dims || "")}</div></td>
+      <td class="num">${r.volume_card == null ? "—" : num(r.volume_card, 2)}<div class="mute" style="font-size:11.5px">${esc(r.dims_card || "")}</div></td>
+      <td class="num">${r.prc_over == null ? "—" : "+" + num(r.prc_over, 1) + "%"}</td>
+      ${isOwner() ? `<td class="num">${r.penalty == null ? "—" : num(r.penalty)}${r.reversal ? `<div class="up" style="font-size:11.5px">сторно ${num(r.reversal)}</div>` : ""}</td>` : ""}
+      <td>${r.is_valid == null ? "" : r.is_valid ? "подтверждён" : "отменён"}</td><td>${r.photo ? `<a href="${esc(r.photo)}" target="_blank" rel="noopener">фото</a>` : ""}</td></tr>`);
+    body = `<section><h2>Замеры габаритов складами WB</h2>
+      <p class="sub" style="margin:-8px 0 10px">Замеры склада и штрафы за занижение габаритов за 90 дней. Если объём по замеру больше, чем в карточке, WB штрафует и считает логистику по повышенному коэффициенту — исправьте габариты в карточке.</p>
+      <div class="scroll"><table><tr><th>Дата</th><th>Артикул WB</th><th>Вид</th><th class="num">По замеру, л</th><th class="num">В карточке, л</th><th class="num">Разница</th>${isOwner() ? '<th class="num">Штраф, ₽</th>' : ""}<th>Статус</th><th></th></tr>
+      ${m.join("") || '<tr><td colspan="9" class="mute">Замеров нет (или ещё не собраны — раз в 6 часов). Нужна категория «Аналитика» в токене.</td></tr>'}</table></div></section>`;
+  }
+  view.innerHTML = shopHead(o, "wbnews", extra) + `<div style="margin-bottom:14px">${tabs}</div>` + head + body;
+  const fi = $("#wbFilter");
+  if (fi) fi.oninput = () => { wbFilter = fi.value; clearTimeout(fi._t); fi._t = setTimeout(async () => { await viewWbNews(id); const n = $("#wbFilter"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 300); };
+}
+
 let finDays = 30;
 async function viewFinance(id) {
   const [o, r] = await Promise.all([loadOverview(id), api(`/sellers/${id}/finance?days=${finDays}`)]);
@@ -1240,6 +1317,13 @@ const actions = {
     try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-bottom:14px">${md((await api(`/sellers/${btn.dataset.id}/drr-advice`, "POST")).text)}</div>`; }
     catch (e) { box.innerHTML = ""; throw e; }
   }); },
+  async "wb-tab"(btn) { wbTab = btn.dataset.t; await viewWbNews(Number(btn.dataset.id)); },
+  async "wb-kind"(btn) { wbKind = btn.dataset.k; await viewWbNews(Number(btn.dataset.id)); },
+  async "wb-imp"(btn) { wbImportant = btn.dataset.v === "1"; await viewWbNews(Number(btn.dataset.id)); },
+  "wb-sync"(btn) { busy(btn, async () => {
+    const r = await api(`/sellers/${btn.dataset.id}/wb-events/sync`, "POST");
+    toast(r.text);
+  }); },
   "budget-save"(btn) { busy(btn, async () => {
     const tr = btn.closest("tr"), v = (k) => tr.querySelector(`[data-b="${k}"]`);
     await api(`/sellers/${btn.dataset.id}/budgets/${btn.dataset.advert}`, "PUT", {
@@ -1427,6 +1511,7 @@ async function render() {
       if (parts[2] === "settings" && isOwner()) return await viewSettings(id);
       if (parts[2] === "finance" && isOwner()) return await viewFinance(id);
       if (parts[2] === "budgets" && isOwner()) return await viewBudgets(id);
+      if (parts[2] === "wb") return await viewWbNews(id);
       if (parts[2] === "economics" && isOwner()) return await viewEconomics(id);
       if (parts[2] === "ads") return await viewShop(id);
       if (parts[2] === "supply") return await viewSupply(id);

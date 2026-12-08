@@ -131,6 +131,32 @@ async def main():
         if b is not None:
             print(f"         кампаний с бюджетом: {len(b)}; пример: {list(b.items())[:3]}")
 
+    print("\nИзменения WB (новости и тарифы — любой токен; уведомления — персональный или сервисный токен):")
+    from datetime import datetime, timezone
+    from . import wb_news
+    news = await step("Новости портала продавцов за 7 дней", client.news(date_from=(end - timedelta(days=7)).isoformat()))
+    if news is not None:
+        print(f"         новостей: {len(news)}; поля: {sorted(news[0]) if news else '—'}")
+    notes = await step("Уведомления кабинета", client.notifications(10))
+    if notes is not None:
+        print(f"         уведомлений: {len(notes)}; поля: {sorted(notes[0]) if notes else '—'}")
+        for n in notes[:5]:
+            print(f"         · {n.get('title')}")
+    box = await step("Тарифы для коробов на сегодня", client.tariffs_box(end.isoformat()))
+    if box is not None:
+        rows = wb_news.tariff_rows(box)
+        print(f"         складов: {len(rows)}; следующие тарифы с: {box.get('dtNextBox') or '—'}; пример: {rows[:1]}")
+    comm = await step("Комиссии по категориям", client.commissions())
+    if comm is not None:
+        print(f"         категорий: {len(comm)}; поля: {sorted(comm[0]) if comm else '—'}")
+    now = datetime.now(timezone.utc)
+    a, b = (now - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ"), now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for title, call in (("Замеры склада за 90 дней", client.warehouse_measurements(a, b)),
+                        ("Штрафы за занижение габаритов за 90 дней", client.measurement_penalties(a, b))):
+        data = await step(title, call)
+        if data is not None:
+            print(f"         записей: {len(data)}; поля: {sorted(data[0]) if data else '—'}")
+
     print("\nИтог:", "всё читается, можно подключать кабинет в панели." if ok
           else "есть расхождения — пришлите этот вывод, поправлю клиент.")
 

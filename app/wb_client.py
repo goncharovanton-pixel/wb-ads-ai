@@ -41,6 +41,15 @@ ENDPOINTS = {
     "funnel_hist": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v3/sales-funnel/products/history", 20.5),
     # детальный отчёт о реализации (новая версия, старая v5 отключена WB)
     "fin_detailed": ("POST", "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed", 61.0),
+    # новости и уведомления портала продавцов (API «Общее»), 1 запрос в минуту
+    "news":        ("GET", "https://common-api.wildberries.ru/api/communications/v2/news", 61.0),
+    "notices":     ("GET", "https://common-api.wildberries.ru/api/communications/v1/notifications", 61.0),
+    # тарифы: короба (логистика и хранение по складам) — 60/мин, комиссии по категориям — 1/мин
+    "tariff_box":  ("GET", "https://common-api.wildberries.ru/api/v1/tariffs/box", 1.0),
+    "tariff_comm": ("GET", "https://common-api.wildberries.ru/api/v1/tariffs/commission", 61.0),
+    # замеры габаритов (отчёты «Аналитики»): замеры склада и штрафы за занижение габаритов, 1/мин каждый
+    "measure_wh":  ("GET", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/warehouse-measurements", 61.0),
+    "measure_pen": ("GET", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/measurement-penalties", 61.0),
     # поисковые кластеры
     "nq_stats":     ("POST", "/adv/v0/normquery/stats",     6.5),
     "nq_get_minus": ("POST", "/adv/v0/normquery/get-minus", 0.5),
@@ -172,6 +181,46 @@ class WBClient:
     async def start(self, advert_id: int):
         """Запуск кампании в статусе 4 (готова) или 11 (пауза)."""
         await self._call("start", params={"id": advert_id})
+
+    # ---- новости, уведомления, тарифы, замеры ----
+
+    async def news(self, date_from: str = "", from_id: int = 0) -> list[dict]:
+        """Новости портала продавцов (до 100 за запрос): с даты YYYY-MM-DD или начиная с ID новости."""
+        params = {"fromID": from_id} if from_id else {"from": date_from}
+        return _rows(await self._call("news", params=params))
+
+    async def notifications(self, limit: int = 100) -> list[dict]:
+        """Уведомления кабинета, новые сверху. Только персональный или сервисный токен, только продавцы из РФ."""
+        return _rows(await self._call("notices", params={"limit": limit, "timezone": "Europe/Moscow"}))
+
+    async def tariffs_box(self, day: str) -> dict:
+        """Тарифы для коробов на дату: {"dtNextBox", "dtTillMax", "warehouseList": [...]}."""
+        data = await self._call("tariff_box", params={"date": day}) or {}
+        return ((data.get("response") or {}).get("data")) or data.get("data") or {}
+
+    async def commissions(self) -> list[dict]:
+        """Комиссия WB по предметам и моделям продаж, %."""
+        data = await self._call("tariff_comm", params={"locale": "ru"}) or {}
+        return data.get("report") or []
+
+    async def _report(self, name: str, date_from: str, date_to: str, page: int = 1000, max_pages: int = 10) -> list[dict]:
+        out = []
+        for i in range(max_pages):
+            data = await self._call(name, params={"dateFrom": date_from, "dateTo": date_to,
+                                                  "limit": page, "offset": i * page}) or {}
+            part = (data.get("data") or {}).get("reports") or []
+            out += part
+            if len(part) < page:
+                break
+        return out
+
+    async def warehouse_measurements(self, date_from: str, date_to: str) -> list[dict]:
+        """Замеры габаритов товаров на складах WB (даты в RFC3339)."""
+        return await self._report("measure_wh", date_from, date_to)
+
+    async def measurement_penalties(self, date_from: str, date_to: str) -> list[dict]:
+        """Удержания за занижение габаритов: замер склада против габаритов карточки, сумма штрафа."""
+        return await self._report("measure_pen", date_from, date_to)
 
     # ---- продажи и остатки (нужна категория «Статистика» в том же токене) ----
 

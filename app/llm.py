@@ -4,7 +4,7 @@ import httpx
 from .config import settings
 
 
-async def chat(system: str, messages: list[dict], max_tokens: int = 1500) -> str:
+async def chat(system: str, messages: list[dict], max_tokens: int = 1500, model: str = "") -> str:
     """Ответ модели. Пустой ответ (бывает у провайдера) повторяется один раз, потом — понятная ошибка."""
     if not settings.llm_api_key:
         raise RuntimeError("Не задан OPENROUTER_API_KEY")
@@ -15,7 +15,7 @@ async def chat(system: str, messages: list[dict], max_tokens: int = 1500) -> str
                 resp = await http.post(
                     "https://openrouter.ai/api/v1/chat/completions",
                     headers={"Authorization": f"Bearer {settings.llm_api_key}"},
-                    json={"model": settings.llm_model, "max_tokens": max_tokens,
+                    json={"model": model or settings.llm_model, "max_tokens": max_tokens,
                           "messages": [{"role": "system", "content": system}] + messages})
         except (httpx.ConnectError, httpx.ProxyError) as e:
             where = f"сервер-посредник {settings.llm_proxy.split('@')[-1]}" if settings.llm_proxy else "openrouter.ai"
