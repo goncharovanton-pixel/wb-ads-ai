@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, cluster_runner, costs, dashboard, finance, finance_runner, manager, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, cluster_runner, costs, dashboard, finance, finance_runner, manager, market, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
@@ -65,9 +65,10 @@ def _ensure_columns(conn):
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
                      "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
                      "recommended_drr": "FLOAT", "price_strategy": "VARCHAR(20) DEFAULT 'monitor'",
-                     "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT"},
+                     "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT", "pack_qty": "FLOAT"},
+        "competitors": {"pack_qty": "FLOAT", "source": "VARCHAR(20) DEFAULT 'manual'"},
         "sale_days": {"buyer_sum": "FLOAT DEFAULT 0", "fbs_qty": "INTEGER DEFAULT 0", "subject": "VARCHAR(200)"},
-        "stocks": {"wb_quantity": "INTEGER", "mp_quantity": "INTEGER", "balance_sum": "FLOAT"},
+        "stocks": {"wb_quantity": "INTEGER", "mp_quantity": "INTEGER", "balance_sum": "FLOAT", "title": "VARCHAR(300)"},
         "ad_days": {"views": "INTEGER DEFAULT 0", "clicks": "INTEGER DEFAULT 0", "orders": "INTEGER DEFAULT 0",
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
         "items": {"spend_today": "FLOAT DEFAULT 0", "z_views": "INTEGER", "z_clicks": "INTEGER",
@@ -982,8 +983,12 @@ async def _pricing(session, seller_id: int) -> dict:
     comps: dict[int, list] = {}
     for c in (await session.scalars(select(Competitor).where(Competitor.seller_id == seller_id)
                                     .order_by(Competitor.site_price))).all():
-        comps.setdefault(c.nm_id, []).append({"id": c.id, "comp_nm_id": c.comp_nm_id, "title": c.title,
-                                              "site_price": c.site_price, "price_at": c.price_at, "note": c.note})
+        ours = products.get(c.nm_id)
+        comps.setdefault(c.nm_id, []).append({
+            "id": c.id, "comp_nm_id": c.comp_nm_id, "title": c.title, "site_price": c.site_price, "price_at": c.price_at,
+            "note": c.note, "pack_qty": c.pack_qty, "source": c.source or "manual",
+            # цена конкурента в пересчёте на наше количество в упаковке
+            "eq_price": market.equivalent(c.site_price, c.pack_qty, ours.pack_qty if ours else None)})
     out = []
     for nm in sorted(set(price) | set(comps), key=lambda n: -(price.get(n, [0, 0])[1])):
         p, e = products.get(nm), econ.get(nm) or {}
@@ -996,10 +1001,12 @@ async def _pricing(session, seller_id: int) -> dict:
                  "offset_rub": p.price_offset_rub if p else None, "offset_pct": p.price_offset_pct if p else None,
                  "min_margin_pct": p.min_margin_pct if p and p.min_margin_pct is not None else 10.0,
                  "max_price": p.max_price if p else None}
-        rec = pricing.recommend(our, spp_map.get(subject), comps.get(nm, []), prule, econ_in, tax, drr)
+        rec = pricing.recommend(our, spp_map.get(subject), [{"site_price": c["eq_price"]} for c in comps.get(nm, [])],
+                                prule, econ_in, tax, drr)
         out.append({"nm_id": nm, "article": (info.get(nm) or {}).get("article"), "abc": (info.get(nm) or {}).get("abc"),
                     "subject": subject, "spp": spp_map.get(subject), "orders_7": price.get(nm, [0])[0],
-                    "rule": prule, "drr_target": drr, "competitors": comps.get(nm, []), **rec})
+                    "rule": prule, "drr_target": drr, "competitors": comps.get(nm, []),
+                    "pack_qty": p.pack_qty if p else None, **rec})
     return {"strategies": pricing.STRATEGIES, "tax_label": taxes.label(tax), "spp": spp_map, "products": out}
 
 
@@ -1020,6 +1027,8 @@ class CompetitorIn(BaseModel):
     site_price: Optional[float] = Field(default=None, gt=0, le=10_000_000)
     title: Optional[str] = Field(default=None, max_length=300)
     note: Optional[str] = Field(default=None, max_length=500)
+    pack_qty: Optional[float] = Field(default=None, gt=0, le=1_000_000)
+    source: str = Field(default="manual", pattern="^(manual|ai)$")
 
 
 def _comp_nm(text_: str) -> int:
@@ -1045,12 +1054,15 @@ async def add_competitor(seller_id: int, body: CompetitorIn, session: AsyncSessi
         row.site_price, row.price_at = body.site_price, now()
     row.title = body.title or row.title
     row.note = body.note or row.note
+    row.pack_qty = body.pack_qty or row.pack_qty
+    row.source = row.source if row.id else body.source
     await session.commit()
     return as_dict(row)
 
 
 class CompetitorPatch(BaseModel):
     site_price: Optional[float] = Field(default=None, gt=0, le=10_000_000)
+    pack_qty: Optional[float] = Field(default=None, gt=0, le=1_000_000)
     title: Optional[str] = Field(default=None, max_length=300)
     note: Optional[str] = Field(default=None, max_length=500)
 
@@ -1066,6 +1078,8 @@ async def patch_competitor(seller_id: int, cid: int, body: CompetitorPatch, sess
         row.title = body.title
     if body.note is not None:
         row.note = body.note
+    if body.pack_qty is not None:
+        row.pack_qty = body.pack_qty
     await session.commit()
     return as_dict(row)
 
@@ -1100,6 +1114,136 @@ async def put_price_rule(seller_id: int, body: PriceRuleIn, session: AsyncSessio
     p.min_margin_pct, p.max_price = body.min_margin_pct, body.max_price
     await session.commit()
     return {"ok": True}
+
+
+# ---------- подбор конкурентов ИИ по выдаче WB из браузера владельца ----------
+
+_cards: dict[tuple, tuple] = {}  # (seller, nm) -> (когда, карточка) — API «Контент» не дёргаем чаще раза в сутки
+
+
+async def _our_card(session, seller: Seller, nm_id: int) -> dict:
+    """Наш товар для ИИ: карточка из API «Контент» (если есть доступ) или название из воронки; цена на сайте за 7 дней."""
+    key = (seller.id, nm_id)
+    hit = _cards.get(key)
+    if hit is None or (now() - hit[0]).total_seconds() > 86400:
+        try:
+            hit = (now(), await wb_client.card(decrypt(seller.token_enc), nm_id))
+        except Exception:
+            hit = (now(), None)
+        _cards[key] = hit
+    st = await session.scalar(select(Stock).where(Stock.seller_id == seller.id, Stock.nm_id == nm_id))
+    p = await session.scalar(select(Product).where(Product.seller_id == seller.id, Product.nm_id == nm_id))
+    since = (runner.msk_now().date() - timedelta(days=6)).isoformat()
+    rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller.id, SaleDay.nm_id == nm_id,
+                                                        SaleDay.day >= since))).all()
+    qty = sum(r.orders_qty or 0 for r in rows)
+    paid = sum(r.buyer_sum or 0 for r in rows)
+    out = {"nm": nm_id, "article": (st.article if st else None) or next((r.article for r in rows if r.article), None),
+           "title": st.title if st else None, "subject": (st.subject if st else None) or next((r.subject for r in rows if r.subject), None),
+           "site_price": round(paid / qty) if qty and paid else None, "pack_qty": p.pack_qty if p else None,
+           "card": hit[1], "card_note": None if hit[1] else "нет доступа к API «Контент»: только название и артикул"}
+    return out
+
+
+async def _save_pack_qty(session, seller_id: int, nm_id: int, qty) -> None:
+    try:
+        qty = float(qty)
+    except (TypeError, ValueError):
+        return
+    if not 0 < qty <= 1_000_000:
+        return
+    p = await session.scalar(select(Product).where(Product.seller_id == seller_id, Product.nm_id == nm_id))
+    if p is None:
+        p = Product(seller_id=seller_id, nm_id=nm_id)
+        session.add(p)
+    if not p.pack_qty:
+        p.pack_qty = qty
+        await session.commit()
+
+
+class NmIn(BaseModel):
+    nm_id: int
+
+
+@app.post("/api/sellers/{seller_id}/competitor-queries", dependencies=[Depends(auth)])
+async def competitor_queries(seller_id: int, body: NmIn, session: AsyncSession = Depends(get_session)):
+    """ИИ составляет поисковые запросы WB и признаки аналога; ссылки открывает владелец у себя в браузере."""
+    seller = await seller_or_404(seller_id, session)
+    our = await _our_card(session, seller, body.nm_id)
+    try:
+        r = await advisor.competitor_queries(our)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    await _save_pack_qty(session, seller_id, body.nm_id, r.get("our_pack_qty"))
+    qs = [str(q)[:200] for q in (r.get("queries") or []) if str(q).strip()][:6]
+    return {"our": our, "features": [str(f)[:200] for f in (r.get("features") or [])][:8],
+            "our_pack_qty": r.get("our_pack_qty"), "queries": [{"q": q, "url": market.search_url(q)} for q in qs]}
+
+
+class CaptureIn(BaseModel):
+    nm_id: Optional[int] = None  # для какого нашего товара подбираем; без него — только обновить цены известных
+    url: str = Field(default="", max_length=2000)
+    items: list = Field(max_length=market.MAX_ITEMS * 2)
+
+
+@app.post("/api/sellers/{seller_id}/market-capture", dependencies=[Depends(auth)])
+async def market_capture(seller_id: int, body: CaptureIn, session: AsyncSession = Depends(get_session)):
+    """Снимок страницы WB, который владелец отправил закладкой из своего браузера.
+    1) Обновляет цены уже добавленных конкурентов, если они есть на странице.
+    2) Для выбранного товара ИИ отбирает аналоги среди остальных карточек; цены и цену за штуку считает код."""
+    seller = await seller_or_404(seller_id, session)
+    items = market.clean_items(body.items)
+    if not items:
+        raise HTTPException(422, "На странице не нашлось карточек WB")
+    prices = {i["nm"]: market.site_price(i["text"]) for i in items}
+    updated = 0
+    known = (await session.scalars(select(Competitor).where(Competitor.seller_id == seller_id,
+                                                            Competitor.comp_nm_id.in_(list(prices))))).all()
+    for c in known:
+        v = prices.get(c.comp_nm_id)
+        if v and v != c.site_price:
+            c.site_price, c.price_at = v, now()
+            updated += 1
+        elif v:
+            c.price_at = now()  # цена подтверждена свежей
+    await session.commit()
+    out = {"items": len(items), "updated": updated, "query": market.query_from_url(body.url), "candidates": []}
+    if not body.nm_id:
+        return out
+    own = {s.nm_id for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all()}
+    own |= {nm for nm in (await session.scalars(select(SaleDay.nm_id).where(SaleDay.seller_id == seller_id).distinct())).all()}
+    have = {c.comp_nm_id for c in known if c.nm_id == body.nm_id}
+    pool = [i for i in items if i["nm"] not in own and i["nm"] not in have and prices.get(i["nm"])][:120]
+    if not pool:
+        out["note"] = "Новых карточек с ценой нет: все уже в конкурентах или это ваши товары"
+        return out
+    our = await _our_card(session, seller, body.nm_id)
+    try:
+        ai = await advisor.match_competitors(our, pool)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    await _save_pack_qty(session, seller_id, body.nm_id, ai.get("our_pack_qty"))
+    our_qty = our.get("pack_qty") or ai.get("our_pack_qty")
+    verdict = {}
+    for v in ai.get("items") or []:
+        try:
+            verdict[int(v.get("nm"))] = v
+        except (TypeError, ValueError):
+            continue
+    for i in pool:
+        v = verdict.get(i["nm"], {})
+        q = v.get("pack_qty") if isinstance(v.get("pack_qty"), (int, float)) and v.get("pack_qty") > 0 else None
+        price = prices[i["nm"]]
+        out["candidates"].append({"nm": i["nm"], "title": str(v.get("title") or i["text"][:80])[:120], "site_price": price,
+                                  "pack_qty": q, "unit_price": market.per_unit(price, q),
+                                  "eq_price": market.equivalent(price, q, our_qty), "analog": bool(v.get("analog")),
+                                  "score": v.get("score") if isinstance(v.get("score"), (int, float)) else None,
+                                  "reason": str(v.get("reason") or "")[:200]})
+    out["candidates"].sort(key=lambda c: (not c["analog"], -(c["score"] or 0)))
+    out["our"] = {k: our.get(k) for k in ("nm", "article", "title", "site_price")}
+    out["our_pack_qty"] = our_qty
+    out["our_unit_price"] = market.per_unit(our.get("site_price"), our_qty)
+    return out
 
 
 @app.post("/api/sellers/{seller_id}/pricing-advice", dependencies=[Depends(owner)])

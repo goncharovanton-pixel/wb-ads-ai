@@ -93,6 +93,7 @@ class Product(Base):
     price_offset_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     min_margin_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     max_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    pack_qty: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # штук в упаковке — для цены за штуку
 
 
 class Competitor(Base):
@@ -107,6 +108,8 @@ class Competitor(Base):
     site_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     price_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     note: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    pack_qty: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    source: Mapped[str] = mapped_column(String(20), default="manual")  # manual / ai
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -247,6 +250,7 @@ class Stock(Base):
     wb_quantity: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # на складах WB
     mp_quantity: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # на складе продавца (FBS)
     balance_sum: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # остаток по цене продажи, ₽
+    title: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)  # название карточки (воронка)
 
 
 class User(Base):

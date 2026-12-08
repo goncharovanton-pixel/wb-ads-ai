@@ -8,6 +8,8 @@
 import asyncio
 import time
 
+from typing import Optional
+
 import httpx
 
 BASE = "https://advert-api.wildberries.ru"
@@ -241,3 +243,18 @@ async def check_scopes(token: str) -> dict:
     keys = list(SCOPES)
     res = await asyncio.gather(*(one(SCOPES[k][1]) for k in keys))
     return dict(zip(keys, res))
+
+
+async def card(token: str, nm_id: int) -> Optional[dict]:
+    """Карточка своего товара (API «Контент»): название, предмет, характеристики, габариты. None — нет доступа."""
+    async with httpx.AsyncClient(timeout=30) as http:
+        r = await http.post("https://content-api.wildberries.ru/content/v2/get/cards/list", headers={"Authorization": token},
+                            json={"settings": {"cursor": {"limit": 10}, "filter": {"textSearch": str(nm_id), "withPhoto": -1}}})
+    if r.status_code != 200:
+        return None
+    for c in r.json().get("cards") or []:
+        if c.get("nmID") == nm_id:
+            return {"title": c.get("title"), "subject": c.get("subjectName"), "brand": c.get("brand"),
+                    "description": (c.get("description") or "")[:800], "dimensions": c.get("dimensions"),
+                    "characteristics": {x.get("name"): x.get("value") for x in c.get("characteristics") or []}}
+    return None

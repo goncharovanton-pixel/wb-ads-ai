@@ -78,7 +78,8 @@ def merge_stocks(report: dict[int, dict], funnel: dict[int, dict]) -> dict[int, 
             continue
         out[nm] = {"quantity": (f["wb"] or 0) + (f["mp"] or 0), "in_way": r.get("in_way", 0),
                    "article": r.get("article") or f.get("article"), "subject": r.get("subject") or f.get("subject"),
-                   "wb_quantity": f["wb"], "mp_quantity": f["mp"], "balance_sum": f.get("balance_sum")}
+                   "wb_quantity": f["wb"], "mp_quantity": f["mp"], "balance_sum": f.get("balance_sum"),
+                   "title": (f.get("title") or "")[:300] or None}
     return out
 
 

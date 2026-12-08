@@ -562,6 +562,9 @@ async function viewPricing(id) {
         поэтому цена продавца конкурента ≈ его цена на сайте / (1 − СПП категории) — по нашей СПП за 7 дней. Стратегия задаёт цель на сайте (дешевле самого дешёвого, средней и т. п.),
         а нижняя граница — экономика товара: цена, при которой маржа покрывает цель ДРР и минимальную маржу. Ниже неё сервис цену не предлагает, без себестоимости — не снижает.
         Цены конкурентов вносятся вручную: WB закрыл публичные данные карточек от автоматических запросов. Менять цену в WB сервис пока не может: в токене нет категории «Цены и скидки».</p>
+      <p class="sub" style="margin:8px 0 0">Подбор конкурентов ИИ: перетащите кнопку <a class="chip" href="${esc(bookmarklet())}" title="Перетащите на панель закладок"
+        onclick="event.preventDefault();toast('Перетащите эту кнопку на панель закладок браузера')">Отправить в WB Ads AI</a> на панель закладок браузера.
+        Затем откройте у товара «Конкуренты» → «Составить поисковые запросы», перейдите по запросу на WB и нажмите закладку.</p>
       <div id="pricingAdvice" class="ai-text"></div></section>
     <section><div class="scroll"><table class="ptable"><tr><th></th><th>Товар</th><th class="num">Наша цена</th><th class="num">На сайте</th><th class="num">Конкуренты на сайте</th>
       <th class="num" title="Цена на сайте самого дешёвого / (1 − СПП)">Их цена без СПП</th>${owner ? '<th class="num">Нижняя граница</th>' : ""}<th>Стратегия</th><th class="num">Предлагаю</th><th class="num">Изменение</th>
@@ -570,18 +573,20 @@ async function viewPricing(id) {
 function priceDetail(id, r, d, owner) {
   const ago = (t) => { if (!t) return "—"; const days = (Date.now() - new Date(String(t).match(/Z|\+/) ? t : t + "Z")) / 864e5; return days < 1 ? "сегодня" : `${Math.floor(days)} дн. назад`; };
   const list = r.competitors.map((c) => `<tr><td><a href="https://www.wildberries.ru/catalog/${c.comp_nm_id}/detail.aspx" target="_blank" rel="noopener noreferrer">${c.comp_nm_id} ↗</a></td>
-      <td class="wrap">${esc(c.title || "")}</td>
+      <td class="wrap">${esc(c.title || "")}${c.source === "ai" ? ' <span class="chip">ИИ</span>' : ""}</td>
       <td class="num"><input type="number" min="1" step="1" value="${c.site_price ?? ""}" data-comp-price="${c.id}" style="width:100px;text-align:right"></td>
+      <td class="num">${c.pack_qty ? num(c.pack_qty) : "—"}${c.eq_price != null && c.eq_price !== c.site_price ? `<div class="mute" style="font-size:11.5px">≈ ${num(c.eq_price)} ₽ за наше кол-во</div>` : ""}</td>
       <td class="${c.price_at && (Date.now() - new Date(String(c.price_at).match(/Z|\+/) ? c.price_at : c.price_at + "Z")) / 864e5 > 3 ? "down" : "mute"}">${ago(c.price_at)}</td>
       <td class="num"><button class="small ghost" data-action="comp-save" data-id="${id}" data-c="${c.id}">Сохранить цену</button> <button class="small ghost" data-action="comp-del" data-id="${id}" data-c="${c.id}">Удалить</button></td></tr>`).join("");
   const ru = r.rule;
   return `<div class="card" style="box-shadow:none;margin:6px 0 10px">
     <h3 style="margin:0 0 8px">Конкуренты товара ${esc(r.article || r.nm_id)}</h3>
-    ${list ? `<table><tr><th>Артикул WB</th><th>Название</th><th class="num">Цена на сайте, ₽</th><th>Обновлена</th><th></th></tr>${list}</table>` : '<p class="mute">Конкурентов пока нет.</p>'}
+    ${list ? `<table><tr><th>Артикул WB</th><th>Название</th><th class="num">Цена на сайте, ₽</th><th class="num">Штук</th><th>Обновлена</th><th></th></tr>${list}</table>` : '<p class="mute">Конкурентов пока нет.</p>'}
     <div class="row" style="margin-top:10px"><label style="flex:1;min-width:220px">Ссылка на карточку или артикул WB<input id="cComp" placeholder="wildberries.ru/catalog/123456789/detail.aspx"></label>
       <label>Цена на сайте, ₽<input type="number" min="1" id="cPrice" style="width:110px"></label><label style="flex:1;min-width:160px">Название (необязательно)<input id="cTitle"></label>
       <button data-action="comp-add" data-id="${id}" data-nm="${r.nm_id}">Добавить</button></div>
     <p class="sub" style="margin:4px 0 0">Цену берите с карточки на сайте — ту, что видит покупатель (со СПП).</p>
+    ${competitorFinder(id, r)}
     ${owner ? `<h3 style="margin:16px 0 8px">Стратегия цены</h3><div class="row">
       <label>Стратегия<select id="pStrategy">${Object.entries(d.strategies).map(([k, v]) => `<option value="${k}" ${k === ru.strategy ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
       <label>Дешевле на, ₽<input type="number" min="0" id="pOffRub" value="${ru.offset_rub ?? ""}" style="width:90px"></label>
@@ -589,6 +594,81 @@ function priceDetail(id, r, d, owner) {
       <label title="Сверх цели ДРР ${num(r.drr_target, 1)}%">Мин. маржа после рекламы, % цены<input type="number" min="0" step="1" id="pMinMargin" value="${ru.min_margin_pct ?? 10}" style="width:90px"></label>
       <label>Потолок цены, ₽<input type="number" min="1" id="pMax" value="${ru.max_price ?? ""}" style="width:100px"></label>
       <button data-action="price-rule" data-id="${id}" data-nm="${r.nm_id}">Сохранить стратегию</button></div>` : ""}</div>`;
+}
+
+/* ---------- подбор конкурентов: закладка в браузере владельца -> ИИ ---------- */
+// Закладка запускается на странице WB, которую владелец открыл сам: собирает видимые карточки (артикул + текст)
+// и передаёт их в открытую вкладку панели через postMessage. Сервер сайт WB не опрашивает.
+function bookmarklet() {
+  const P = location.origin;
+  const src = `(function(){var P=${JSON.stringify(P)},seen={},items=[];
+function multi(el){var q={},n=0;el.querySelectorAll('a[href*="/catalog/"]').forEach(function(x){var z=(x.getAttribute('href')||'').match(/\\/catalog\\/(\\d{5,12})\\//);if(z&&!q[z[1]]){q[z[1]]=1;n++}});return n>1}
+function add(nm,el){if(seen[nm])return;seen[nm]=1;var t=el?(el.innerText||''):'';items.push({nm:+nm,text:t.replace(/\\s+/g,' ').slice(0,600)})}
+var m=location.pathname.match(/\\/catalog\\/(\\d{5,12})\\/detail/);if(m)add(m[1],document.querySelector('main')||document.body);
+document.querySelectorAll('a[href*="/catalog/"]').forEach(function(a){var r=(a.getAttribute('href')||'').match(/\\/catalog\\/(\\d{5,12})\\/detail/);if(!r)return;
+var base=a.closest('article')||a.parentElement||a,el=base,best=base;for(var i=0;i<5&&el&&el!==document.body&&!multi(el);i++){if((el.innerText||'').indexOf('\\u20bd')>=0){best=el;break}el=el.parentElement}add(r[1],best)});
+if(!items.length){alert('WB Ads AI: на странице не найдено карточек товаров');return}
+var w=window.open(P+'/#/capture','wbads_capture'),n=0,t=setInterval(function(){try{w.postMessage({type:'wbads-capture',url:location.href,items:items.slice(0,300)},P)}catch(e){}if(++n>60)clearInterval(t)},500);
+window.addEventListener('message',function(e){if(e.origin===P&&e.data==='wbads-ok')clearInterval(t)})})()`;
+  return "javascript:" + encodeURIComponent(src.replace(/\n/g, ""));
+}
+let captured = null, captureResult = null;
+window.addEventListener("message", (e) => {
+  if (!/^https:\/\/([a-z0-9-]+\.)*wildberries\.ru$/.test(e.origin) || !e.data || e.data.type !== "wbads-capture") return;
+  try { e.source.postMessage("wbads-ok", e.origin); } catch (err) {}
+  if (captured && captured.url === e.data.url && captured.items.length === (e.data.items || []).length) return;
+  captured = { url: String(e.data.url || "").slice(0, 2000), items: Array.isArray(e.data.items) ? e.data.items.slice(0, 600) : [] };
+  captureResult = null;
+  if (location.hash.startsWith("#/capture") && token) render();
+});
+function captureTarget() { try { return JSON.parse(localStorage.getItem("wbads_capture") || "null"); } catch (e) { return null; } }
+async function viewCapture() {
+  const sellers = await api("/sellers");
+  const tgt = captureTarget() || {}, id = tgt.id || (sellers[0] && sellers[0].id);
+  if (!id) { view.innerHTML = '<section><p>Сначала подключите кабинет.</p></section>'; return; }
+  if (!captured) {
+    view.innerHTML = `<section><h2>Подбор конкурентов</h2><p>Ждём данные со страницы WB…</p>
+      <p class="mute">Откройте поиск или карточку на wildberries.ru и нажмите закладку «Отправить в WB Ads AI». Как её установить — на экране
+      <a href="#/shop/${id}/pricing">«Цены и конкуренты»</a>.</p></section>`;
+    return;
+  }
+  const d = await api(`/sellers/${id}/pricing`);
+  const nm = tgt.nm || (d.products[0] && d.products[0].nm_id);
+  const opts = d.products.map((p) => `<option value="${p.nm_id}" ${p.nm_id === nm ? "selected" : ""}>${esc(p.article || p.nm_id)} · ${esc(p.subject || "")}</option>`).join("");
+  const r = captureResult;
+  const rub = (v) => v == null ? "—" : num(v) + " ₽";
+  const cand = r && r.candidates.length ? `<div class="scroll"><table><tr><th></th><th>Артикул WB</th><th>Название</th><th class="num">Цена на сайте</th><th class="num">Штук</th>
+      <th class="num">За штуку</th><th class="num" title="Цена конкурента в пересчёте на наше количество в упаковке">На наше кол-во</th><th>ИИ</th></tr>
+    ${r.candidates.map((c) => `<tr><td><input type="checkbox" data-cand="${c.nm}" ${c.analog ? "checked" : ""}></td>
+      <td><a href="https://www.wildberries.ru/catalog/${c.nm}/detail.aspx" target="_blank" rel="noopener noreferrer">${c.nm} ↗</a></td>
+      <td class="wrap">${esc(c.title)}</td><td class="num">${rub(c.site_price)}</td><td class="num">${c.pack_qty == null ? "—" : num(c.pack_qty)}</td>
+      <td class="num">${c.unit_price == null ? "—" : num(c.unit_price, 2) + " ₽"}</td><td class="num">${c.analog ? `<b>${rub(c.eq_price)}</b>` : "—"}</td>
+      <td class="wrap">${c.analog ? `<span class="chip ok">аналог ${c.score == null ? "" : num(c.score) + "%"}</span>` : '<span class="chip gray">не аналог</span>'}
+        <div class="mute" style="font-size:12px">${esc(c.reason)}</div></td></tr>`).join("")}</table></div>
+    <div class="row" style="margin-top:10px"><button data-action="cand-add" data-id="${id}" data-nm="${r.nm}">Добавить отмеченных в конкуренты</button></div>` : "";
+  view.innerHTML = `<section><h2>Подбор конкурентов</h2>
+    <p>Со страницы WB получено карточек: <b>${num(captured.items.length)}</b>${r && r.query ? ` · запрос «${esc(r.query)}»` : ""}.
+      ${r ? `Цены уже добавленных конкурентов обновлены: ${num(r.updated)}.` : ""}</p>
+    <div class="row"><label style="flex:1;min-width:260px">Наш товар<select id="capNm">${opts}</select></label>
+      <button data-action="cap-run" data-id="${id}">Подобрать аналоги с ИИ</button>
+      <button class="ghost" data-action="cap-prices" data-id="${id}">Только обновить цены</button></div>
+    ${r && r.our ? `<p class="sub">Наш товар: ${esc(r.our.title || r.our.article || r.our.nm)} — на сайте ${rub(r.our.site_price)}${r.our_pack_qty ? `, ${num(r.our_pack_qty)} шт. в упаковке, ${num(r.our_unit_price, 2)} ₽ за штуку` : ""}.</p>` : ""}
+    ${r && r.note ? `<p class="mute">${esc(r.note)}</p>` : ""}${cand}
+    ${r && !r.candidates.length && !r.note ? '<p class="mute">Новых карточек нет.</p>' : ""}</section>`;
+}
+async function captureSend(btn, withAi) {
+  const id = Number(btn.dataset.id), nm = Number($("#capNm").value);
+  localStorage.setItem("wbads_capture", JSON.stringify({ id, nm }));
+  captureResult = await api(`/sellers/${id}/market-capture`, "POST", { nm_id: withAi ? nm : null, url: captured.url, items: captured.items });
+  captureResult.nm = nm; captureResult.candidates = captureResult.candidates || [];
+  await viewCapture();
+}
+function competitorFinder(id, r) {
+  return `<h3 style="margin:16px 0 6px">Подбор с ИИ</h3>
+    <p class="sub" style="margin:0 0 8px">ИИ составит поисковые запросы по карточке товара. Откройте запрос — поиск WB откроется в вашем браузере — и нажмите закладку
+«Отправить в WB Ads AI» (кнопка для панели закладок — в начале страницы). Карточки со страницы придут сюда, ИИ отберёт аналоги и посчитает цену за штуку; повторная отправка той же страницы обновит цены.</p>
+    <div class="row"><button class="ghost" data-action="comp-queries" data-id="${id}" data-nm="${r.nm_id}">Составить поисковые запросы</button>
+      ${r.pack_qty ? `<span class="mute">в упаковке ${num(r.pack_qty)} шт.</span>` : ""}</div><div id="cqBox"></div>`;
 }
 
 /* ---------- поставки ---------- */
@@ -1133,6 +1213,27 @@ const actions = {
   },
   "product-settings"(btn) { productModal(Number(btn.dataset.id), Number(btn.dataset.nm)); },
   "close-modal": closeModal,
+  async "comp-queries"(btn) { await busy(btn, async () => {
+    const id = Number(btn.dataset.id), nm = Number(btn.dataset.nm);
+    $("#cqBox").innerHTML = '<p class="note info">ИИ изучает карточку…</p>';
+    try {
+      const r = await api(`/sellers/${id}/competitor-queries`, "POST", { nm_id: nm });
+      $("#cqBox").innerHTML = `${r.our.card ? "" : `<p class="mute" style="font-size:12.5px">${esc(r.our.card_note)}</p>`}
+        ${r.features.length ? `<p style="margin:6px 0">Признаки аналога: ${r.features.map((f) => `<span class="chip gray">${esc(f)}</span>`).join("")}</p>` : ""}
+        <div class="row">${r.queries.map((q) => `<a class="chip" href="${esc(q.url)}" target="_blank" rel="noopener noreferrer" data-cap-id="${id}" data-cap-nm="${nm}">${esc(q.q)} ↗</a>`).join("")}</div>`;
+      localStorage.setItem("wbads_capture", JSON.stringify({ id, nm }));
+    } catch (e) { $("#cqBox").innerHTML = ""; throw e; }
+  }); },
+  async "cap-run"(btn) { await busy(btn, () => captureSend(btn, true)); },
+  async "cap-prices"(btn) { await busy(btn, () => captureSend(btn, false)); },
+  async "cand-add"(btn) { await busy(btn, async () => {
+    const id = Number(btn.dataset.id), nm = Number(btn.dataset.nm);
+    const pick = captureResult.candidates.filter((c) => view.querySelector(`[data-cand="${c.nm}"]`).checked);
+    if (!pick.length) return toast("Отметьте хотя бы одного");
+    for (const c of pick) await api(`/sellers/${id}/competitors`, "POST", { nm_id: nm, comp: String(c.nm), site_price: c.site_price,
+      title: c.title.slice(0, 300), pack_qty: c.pack_qty, source: "ai" });
+    toast(`Добавлено конкурентов: ${pick.length}`); priceOpen = nm; location.hash = `#/shop/${id}/pricing`;
+  }); },
   async "check-token"(btn) { await busy(btn, async () => drawScopes((await api(`/sellers/${btn.dataset.id}/token`)).scopes)); },
   async "save-token"(btn) { await busy(btn, async () => {
     const v = $("#newTok").value.trim(); if (v.length < 20) return toast("Вставьте токен целиком");
@@ -1256,6 +1357,7 @@ async function render() {
   }
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   try {
+    if (parts[0] === "capture") return await viewCapture();
     if (parts[0] === "shop" && parts[1]) {
       const id = Number(parts[1]);
       if (parts[2] === "product") return await viewProduct(id, Number(parts[3]));
