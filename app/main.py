@@ -14,14 +14,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, budget, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, manager, market, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, budget, budget_runner, cluster_runner, costs, dashboard, finance, finance_runner, llm, manager, market, memory, news_runner, wb_news, pricing, runner, sales_runner, supply, taxes, wb_client
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
 from .crypto import decrypt, encrypt
 from .db import Session as SessionMaker, engine, get_session
-from .models import (AdDay, Base, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .models import (AdDay, AiLog, Base, MemoryNote, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -207,7 +207,7 @@ async def login(body: LoginIn, session: AsyncSession = Depends(get_session)):
 async def state(user: Principal = Depends(auth)):
     return {"dry_run": settings.dry_run, "cycle_minutes": settings.cycle_minutes,
             "bid_cycle_minutes": settings.bid_cycle_minutes,
-            "ai": bool(settings.llm_api_key), "login": user.login, "role": user.role,
+            "ai": bool(settings.llm_api_key), "ai_model": memory.model_name(), "login": user.login, "role": user.role,
             "role_name": ROLES[user.role]}
 
 
@@ -1028,12 +1028,17 @@ async def supply_view(seller_id: int, cover: int = 30, session: AsyncSession = D
 
 
 @app.post("/api/sellers/{seller_id}/supply-advice", dependencies=[Depends(auth)])
-async def supply_advice(seller_id: int, cover: int = 30, session: AsyncSession = Depends(get_session)):
+async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depends(auth),
+                        session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
+    cover = max(7, min(90, cover))
     try:
-        return {"text": await advisor.supply_advice(await _supply_plan(session, seller_id, max(7, min(90, cover))))}
+        text = await advisor.supply_advice(await _supply_plan(session, seller_id, cover),
+                                           memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "supply", user.login, f"Что, сколько и куда везти (запас на {cover} дней)", text)
+    return {"text": text}
 
 
 # ---------- цены и конкуренты ----------
@@ -1327,12 +1332,14 @@ async def market_capture(seller_id: int, body: CaptureIn, session: AsyncSession 
 
 
 @app.post("/api/sellers/{seller_id}/pricing-advice", dependencies=[Depends(owner)])
-async def pricing_advice(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def pricing_advice(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     try:
-        return {"text": await advisor.pricing_advice(await _pricing(session, seller_id))}
+        text = await advisor.pricing_advice(await _pricing(session, seller_id), memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "pricing", user.login, "Совет по ценам относительно конкурентов", text)
+    return {"text": text}
 
 
 @app.post("/api/sellers/{seller_id}/drr-advice", dependencies=[Depends(owner)])
@@ -1345,9 +1352,11 @@ async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session
         r["subject"] = subjects.get(r["nm_id"])
         r["spp"] = spp_map.get(r["subject"])
     try:
-        return {"text": await advisor.drr_advice(rows, meta["profit_share"])}
+        text = await advisor.drr_advice(rows, meta["profit_share"], memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "drr", "owner", "Цели ДРР по товарам", text)
+    return {"text": text}
 
 
 @app.get("/api/sellers/{seller_id}/decisions", dependencies=[Depends(auth)])
@@ -1393,9 +1402,11 @@ async def advice(seller_id: int, session: AsyncSession = Depends(get_session)):
     decs = [as_dict(d) for d in (await session.scalars(
         select(Decision).where(Decision.seller_id == seller_id, Decision.status == "proposed"))).all()]
     try:
-        return {"text": await advisor.advise(its, decs, rule)}
+        text = await advisor.advise(its, decs, rule, memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "ads", None, "Разбор рекламы: что работает, что сливает бюджет", text)
+    return {"text": text}
 
 
 # ---------- кластеры запросов ----------
@@ -1483,6 +1494,138 @@ async def sales_digest(seller_id: int, session: AsyncSession = Depends(get_sessi
     return await sales_runner.get_digest(session, seller_id)
 
 
+# ---------- долгая память ИИ-менеджера (не зависит от модели) ----------
+
+async def _memory_ctx(session, seller_id: int) -> dict:
+    notes = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id))).all()]
+    logs = [as_dict(l) for l in (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
+                                                        .order_by(AiLog.id.desc()).limit(memory.MAX_LOG))).all()]
+    return memory.context(notes, logs)
+
+
+_extract_tasks: set = set()
+
+
+async def _remember(seller_id: int, kind: str, user: Optional[str], question: str, answer: str) -> None:
+    """Записать в журнал, что сделал ИИ, и в фоне вынести из этого долгие факты и решения в память."""
+    async with SessionMaker() as s:
+        log_row = AiLog(seller_id=seller_id, kind=kind, user=user, question=question[:8000], answer=answer[:20000],
+                        model=memory.model_name())
+        s.add(log_row)
+        await s.commit()
+        log_id = log_row.id
+
+    async def job():
+        try:
+            async with SessionMaker() as s:
+                existing = [n.text for n in (await s.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id))).all()]
+                for n in await memory.extract(existing, kind, question, answer, model=settings.llm_fast_model):
+                    s.add(MemoryNote(seller_id=seller_id, source="ai", log_id=log_id, **n))
+                await s.commit()
+        except Exception:
+            log.exception("память менеджера: не удалось вынести записи")
+    t = asyncio.create_task(job())
+    _extract_tasks.add(t)
+    t.add_done_callback(_extract_tasks.discard)
+
+
+class NoteIn(BaseModel):
+    kind: str = Field("fact", pattern="^(fact|decision|rule|lesson)$")
+    text: str = Field(min_length=3, max_length=1000)
+    nm_id: Optional[int] = None
+    pinned: bool = False
+
+
+@app.get("/api/sellers/{seller_id}/memory", dependencies=[Depends(auth)])
+async def memory_list(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    notes = (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id)
+                                   .order_by(MemoryNote.pinned.desc(), MemoryNote.id.desc()))).all()
+    logs = (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
+                                  .order_by(AiLog.id.desc()).limit(50))).all()
+    return {"notes": [as_dict(n) for n in notes], "log": [as_dict(l) for l in logs], "kinds": memory.KINDS,
+            "sources": memory.SOURCES, "log_kinds": memory.KIND_LABELS, "model": memory.model_name()}
+
+
+@app.post("/api/sellers/{seller_id}/memory", dependencies=[Depends(owner)])
+async def memory_add(seller_id: int, body: NoteIn, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    n = MemoryNote(seller_id=seller_id, source="owner", **body.model_dump())
+    session.add(n)
+    await session.commit()
+    return as_dict(n)
+
+
+@app.put("/api/sellers/{seller_id}/memory/{note_id}", dependencies=[Depends(owner)])
+async def memory_edit(seller_id: int, note_id: int, body: NoteIn, session: AsyncSession = Depends(get_session)):
+    n = await session.get(MemoryNote, note_id)
+    if n is None or n.seller_id != seller_id:
+        raise HTTPException(404, "Запись не найдена")
+    for k, v in body.model_dump().items():
+        setattr(n, k, v)
+    await session.commit()
+    return as_dict(n)
+
+
+@app.delete("/api/sellers/{seller_id}/memory/{note_id}", dependencies=[Depends(owner)])
+async def memory_delete(seller_id: int, note_id: int, session: AsyncSession = Depends(get_session)):
+    n = await session.get(MemoryNote, note_id)
+    if n is None or n.seller_id != seller_id:
+        raise HTTPException(404, "Запись не найдена")
+    await session.delete(n)
+    await session.commit()
+    return {"ok": True}
+
+
+@app.get("/api/sellers/{seller_id}/memory/export", dependencies=[Depends(owner)])
+async def memory_export(seller_id: int, format: str = "json", session: AsyncSession = Depends(get_session)):
+    """Файл памяти для переноса или для любой другой модели: JSON (загружается обратно) или Markdown (досье)."""
+    seller = await seller_or_404(seller_id, session)
+    notes = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id)
+                                                         .order_by(MemoryNote.pinned.desc(), MemoryNote.id))).all()]
+    logs = [as_dict(l) for l in (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
+                                                        .order_by(AiLog.id.desc()).limit(500))).all()]
+    since = (runner.msk_now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    changes = wb_news.memory([as_dict(e) for e in (await session.scalars(select(WbEvent).where(
+        WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()])
+    day = runner.msk_now().strftime("%Y-%m-%d")
+    if format == "md":
+        body = memory.export_markdown(seller.name, notes, logs, changes)
+        return Response(body, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="memory-{seller_id}-{day}.md"'})
+    import json as _json
+    body = _json.dumps(memory.export_json(seller.name, notes, logs, changes), ensure_ascii=False, indent=1)
+    return Response(body, media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="memory-{seller_id}-{day}.json"'})
+
+
+@app.post("/api/sellers/{seller_id}/memory/import", dependencies=[Depends(owner)])
+async def memory_import(seller_id: int, file: UploadFile = File(...), session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    import json as _json
+    try:
+        data = _json.loads((await file.read()).decode("utf-8"))
+        existing = [n.text for n in (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id))).all()]
+        new = memory.import_notes(data, existing)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise HTTPException(400, f"Не удалось прочитать файл памяти: {e}")
+    for n in new:
+        session.add(MemoryNote(seller_id=seller_id, **n))
+    await session.commit()
+    return {"added": len(new)}
+
+
+@app.get("/api/sellers/{seller_id}/manager/history", dependencies=[Depends(auth)])
+async def manager_history(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Последние разговоры этого пользователя с менеджером — чтобы чат не пропадал при перезагрузке."""
+    rows = (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id, AiLog.kind == "chat",
+                                                      AiLog.user == user.login).order_by(AiLog.id.desc()).limit(15))).all()
+    out = []
+    for r in reversed(rows):
+        out += [{"role": "user", "content": r.question}, {"role": "assistant", "content": r.answer}]
+    return out
+
+
 @app.post("/api/sellers/{seller_id}/manager")
 async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(auth),
                        session: AsyncSession = Depends(get_session)):
@@ -1508,10 +1651,14 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
         digest["finance_30d"] = {"period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
                                  "missing_cost": fin["missing_cost"],
                                  "products": [{k: p[k] for k in keep} for p in fin["products"][:150]]}
+    digest["memory"] = await _memory_ctx(session, seller_id)
     try:
-        return {"text": await manager.reply(digest, body.messages)}
+        text = await manager.reply(digest, body.messages)
     except Exception as e:
         raise HTTPException(502, str(e))
+    question = next((str(m.get("content") or "") for m in reversed(body.messages) if m.get("role") == "user"), "")
+    await _remember(seller_id, "chat", user.login, question, text)
+    return {"text": text}
 
 
 # ---------- изменения WB: новости, уведомления, тарифы, комиссии, замеры ----------

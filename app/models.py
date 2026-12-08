@@ -464,3 +464,35 @@ class Measurement(Base):
     coef_from: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
     coef_to: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
     photo: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class AiLog(Base):
+    """Журнал работы ИИ: каждый вопрос к менеджеру и каждый совет (ДРР, поставки, цены, реклама) — с ответом
+    и моделью. Не зависит от провайдера: при смене модели новая видит, что делал менеджер раньше."""
+    __tablename__ = "ai_log"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20))  # chat / drr / supply / pricing / ads
+    user: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    question: Mapped[str] = mapped_column(Text, default="")
+    answer: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class MemoryNote(Base):
+    """Долгая память ИИ-менеджера: факты о магазине, решения и договорённости владельца, правила, выводы.
+
+    source: owner — записал владелец, ai — менеджер вынес из разговора или совета (владелец может удалить),
+    import — перенесено из файла памяти. pinned — всегда передаётся модели первой.
+    """
+    __tablename__ = "memory_notes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(12), default="fact")  # fact / decision / rule / lesson
+    text: Mapped[str] = mapped_column(Text)
+    nm_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    source: Mapped[str] = mapped_column(String(10), default="owner")
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    log_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # из какого разговора
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

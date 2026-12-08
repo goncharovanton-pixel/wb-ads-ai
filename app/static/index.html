@@ -955,7 +955,7 @@ async function viewWbNews(id) {
   const extra = isOwner() ? `<button class="ghost" data-action="wb-sync" data-id="${id}">Собрать сейчас</button>` : "";
   const errs = Object.entries(ev.errors || {});
   const head = `${errs.length ? `<p class="note">Не удалось получить: ${errs.map(([k, v]) => `${esc(k)} — ${esc(v)}`).join("; ")}</p>` : ""}
-    ${!ev.ai ? '<p class="note">ИИ не подключён (OPENROUTER_API_KEY): новости и уведомления показаны без разбора.</p>'
+    ${!ev.ai ? '<p class="note">ИИ не подключён (LLM_API_KEY): новости и уведомления показаны без разбора.</p>'
       : ev.pending ? `<p class="mute" style="font-size:13px">Ждут разбора ИИ: ${num(ev.pending)} — разбираются в часовом цикле.</p>` : ""}`;
   let body = "";
   if (wbTab === "feed") {
@@ -1100,18 +1100,46 @@ function drawScopes(list) {
 
 const chats = {};
 async function viewManager(id) {
-  const o = await loadOverview(id);
-  chats[id] = chats[id] || [];
+  const [o, mem] = await Promise.all([loadOverview(id), api(`/sellers/${id}/memory`)]);
+  if (!chats[id]) chats[id] = await api(`/sellers/${id}/manager/history`).catch(() => []);
   view.innerHTML = shopHead(o, "manager") + `<section><h2>Виртуальный менеджер</h2>
     <p class="mute" style="margin-top:0;font-size:13px">Отвечает по заказам, выкупам, остаткам и рекламе из последнего обновления данных. Только читает: в кабинете ничего не меняет.</p>
-    ${aiReady ? "" : '<p class="down">Не задан OPENROUTER_API_KEY — менеджер не сможет ответить.</p>'}
+    ${aiReady ? "" : '<p class="down">Не задан ключ ИИ (LLM_API_KEY) — менеджер не сможет ответить.</p>'}
     <div class="chat" id="chat"></div>
     <div class="row" style="margin-top:12px"><input id="ask" style="flex:1;min-width:220px" placeholder="Например: что с продажами за неделю и что пополнить?">
       <button data-action="ask-manager" data-id="${id}">Спросить</button></div>
     <div class="row" style="margin-top:8px">${["Как прошла неделя?", "Что скоро закончится на складе?", "Где реклама тратит впустую?", "Какие товары растут, а какие падают?"]
-      .map((q) => `<button class="small plain" data-action="quick-ask" data-id="${id}" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div></section>`;
+      .map((q) => `<button class="small plain" data-action="quick-ask" data-id="${id}" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div></section>
+    ${memorySection(id, mem)}`;
   drawChat(id);
+  const mf = $("#memFile"); if (mf) mf.onchange = () => actions["mem-file"](mf, id);
   $("#ask").onkeydown = (e) => { if (e.key === "Enter") actions["ask-manager"]($('[data-action="ask-manager"]')); };
+}
+const NOTE_CHIP = { decision: "", rule: "warn", fact: "gray", lesson: "gray" };
+function memorySection(id, m) {
+  const own = isOwner();
+  const notes = m.notes.map((n) => `<tr><td><span class="chip ${NOTE_CHIP[n.kind]}">${esc(m.kinds[n.kind] || n.kind)}</span>${n.pinned ? " 📌" : ""}</td>
+    <td>${esc(n.text)}${n.nm_id ? ` <a href="#/shop/${id}/product/${n.nm_id}" class="mute">арт. ${n.nm_id}</a>` : ""}</td>
+    <td class="mute" style="font-size:12.5px;white-space:nowrap">${esc(m.sources[n.source] || n.source)}<br>${when(n.created_at)}</td>
+    ${own ? `<td style="white-space:nowrap"><button class="small plain" data-action="mem-pin" data-id="${id}" data-n="${n.id}" data-p="${n.pinned ? 0 : 1}" title="${n.pinned ? "Открепить" : "Закрепить: всегда передаётся модели первой"}">${n.pinned ? "открепить" : "закрепить"}</button>
+      <button class="small plain" data-action="mem-del" data-id="${id}" data-n="${n.id}">удалить</button></td>` : ""}</tr>`);
+  const log = m.log.slice(0, 15).map((l) => `<details style="padding:6px 0;border-bottom:1px solid var(--grid)"><summary style="cursor:pointer">
+    <span class="mute" style="font-size:12.5px">${when(l.created_at)} · ${esc(m.log_kinds[l.kind] || l.kind)}${l.user ? " · " + esc(l.user) : ""} · ${esc(l.model || "")}</span><br>${esc((l.question || "").slice(0, 200))}</summary>
+    <div style="margin-top:6px">${md(l.answer || "")}</div></details>`);
+  return `<section><div class="between"><h2 style="margin:0">Память менеджера</h2>
+      ${own ? `<div class="row"><button class="small plain" data-action="mem-export" data-id="${id}" data-f="md">Скачать досье (Markdown)</button>
+        <button class="small plain" data-action="mem-export" data-id="${id}" data-f="json">Скачать файл памяти (JSON)</button>
+        <button class="small plain" data-action="mem-import" data-id="${id}">Загрузить файл памяти</button><input type="file" id="memFile" accept=".json" class="hidden"></div>` : ""}</div>
+    <p class="sub" style="margin:6px 0 10px">Опыт менеджера хранится в базе сервиса, а не в модели. Сейчас работает <b>${esc(m.model)}</b>; при смене модели или провайдера (GPT, DeepSeek и др.) новая модель сразу получит эти записи и журнал прошлых советов.
+      После каждого разговора и совета менеджер сам выносит сюда решения, правила и факты — лишнее удалите. Решения и правила владельца модель обязана выполнять.</p>
+    ${own ? `<div class="row" style="margin-bottom:10px"><select id="memKind">${Object.entries(m.kinds).map(([k, v]) => `<option value="${k}" ${k === "decision" ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+      <input id="memText" style="flex:1;min-width:260px" placeholder="Например: XWAY отключили 08.12, все кампании ведёт сервис">
+      <input id="memNm" type="number" placeholder="Артикул WB (необяз.)" style="width:170px">
+      <button data-action="mem-add" data-id="${id}">Запомнить</button></div>` : ""}
+    <div class="scroll"><table><tr><th>Вид</th><th>Запись</th><th>Кто, когда</th>${own ? "<th></th>" : ""}</tr>
+      ${notes.join("") || `<tr><td colspan="4" class="mute">Пока пусто. Записи появятся после разговоров с менеджером${own ? " — или добавьте главное сами" : ""}.</td></tr>`}</table></div>
+    <h3 style="margin:18px 0 6px">Журнал работы ИИ</h3>
+    ${log.join("") || '<p class="mute">Вопросов и советов ещё не было.</p>'}</section>`;
 }
 function drawChat(id) {
   const box = $("#chat");
@@ -1324,6 +1352,38 @@ const actions = {
     const r = await api(`/sellers/${btn.dataset.id}/wb-events/sync`, "POST");
     toast(r.text);
   }); },
+  "mem-add"(btn) { busy(btn, async () => {
+    const text = $("#memText").value.trim(); if (!text) return toast("Напишите, что запомнить");
+    const nm = Number($("#memNm").value) || null;
+    await api(`/sellers/${btn.dataset.id}/memory`, "POST", { kind: $("#memKind").value, text, nm_id: nm });
+    toast("Запомнил"); await viewManager(Number(btn.dataset.id));
+  }); },
+  "mem-del"(btn) { busy(btn, async () => {
+    if (!confirm("Удалить запись из памяти менеджера?")) return;
+    await api(`/sellers/${btn.dataset.id}/memory/${btn.dataset.n}`, "DELETE"); await viewManager(Number(btn.dataset.id));
+  }); },
+  "mem-pin"(btn) { busy(btn, async () => {
+    const m = await api(`/sellers/${btn.dataset.id}/memory`), n = m.notes.find((x) => x.id === Number(btn.dataset.n));
+    await api(`/sellers/${btn.dataset.id}/memory/${n.id}`, "PUT", { kind: n.kind, text: n.text, nm_id: n.nm_id, pinned: btn.dataset.p === "1" });
+    await viewManager(Number(btn.dataset.id));
+  }); },
+  async "mem-export"(el) {
+    const resp = await fetch(`/api/sellers/${el.dataset.id}/memory/export?format=${el.dataset.f}`, { headers: { Authorization: "Bearer " + token } });
+    if (!resp.ok) return toast("Не удалось выгрузить память");
+    const a = document.createElement("a"); a.href = URL.createObjectURL(await resp.blob());
+    a.download = (resp.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "memory." + el.dataset.f; a.click();
+  },
+  "mem-import"() { $("#memFile").click(); },
+  async "mem-file"(input, id) {
+    const file = input.files[0]; if (!file) return;
+    const fd = new FormData(); fd.append("file", file);
+    try {
+      const resp = await fetch(`/api/sellers/${id}/memory/import`, { method: "POST", headers: { Authorization: "Bearer " + token }, body: fd });
+      const r = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(typeof r.detail === "string" ? r.detail : "Ошибка загрузки");
+      toast(`Добавлено записей: ${r.added}`); await viewManager(id);
+    } catch (e) { toast(e.message); } finally { input.value = ""; }
+  },
   "budget-save"(btn) { busy(btn, async () => {
     const tr = btn.closest("tr"), v = (k) => tr.querySelector(`[data-b="${k}"]`);
     await api(`/sellers/${btn.dataset.id}/budgets/${btn.dataset.advert}`, "PUT", {

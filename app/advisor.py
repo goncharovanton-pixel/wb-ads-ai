@@ -4,8 +4,17 @@
 тратиться по проверяемой формуле. Модель только читает цифры и советует.
 """
 import json
+from typing import Optional
 
 from . import llm
+
+
+def with_memory(system: str, memory: Optional[dict]) -> str:
+    """Добавляет к заданию долгую память менеджера (memory.context): решения владельца, факты, прошлые советы."""
+    if not memory or not (memory.get("notes") or memory.get("recent_work")):
+        return system
+    from .memory import PROMPT_RULES
+    return system + "\n\n" + PROMPT_RULES + "\n\nmemory:\n" + json.dumps(memory, ensure_ascii=False)
 
 SYSTEM = (
     "Ты аналитик рекламы на Wildberries. Тебе дают строки «кампания × товар × зона» со "
@@ -42,12 +51,12 @@ DRR_SYSTEM = (
 )
 
 
-async def drr_advice(rows: list[dict], profit_share: float) -> str:
+async def drr_advice(rows: list[dict], profit_share: float, memory: Optional[dict] = None) -> str:
     keep = ("nm_id", "article", "subject", "abc", "revenue", "units", "price", "spp", "cost_price", "tax_unit",
             "margin_unit", "margin_pct", "breakeven_drr", "recommended_drr", "fact_drr", "manual_drr", "stock_days", "buyout_pct")
     data = [{k: r.get(k) for k in keep} for r in rows[:120]]
     payload = json.dumps({"profit_share": profit_share, "products": data}, ensure_ascii=False, default=str)
-    return await llm.chat(DRR_SYSTEM, [{"role": "user", "content": payload}], max_tokens=3000)
+    return await llm.chat(with_memory(DRR_SYSTEM, memory), [{"role": "user", "content": payload}], max_tokens=3000)
 
 
 SUPPLY_SYSTEM = (
@@ -70,12 +79,12 @@ SUPPLY_SYSTEM = (
 )
 
 
-async def supply_advice(plan: dict) -> str:
+async def supply_advice(plan: dict, memory: Optional[dict] = None) -> str:
     keep = ("nm_id", "article", "abc", "orders_30", "per_day", "stock_wb", "stock_mp", "days_left", "need",
             "ship_to_wb", "lack", "split")
     data = {"cover_days": plan["cover_days"], "fbs_share": plan.get("fbs_share"), "shop_okrugs": plan["shop_okrugs"],
             "products": [{k: r.get(k) for k in keep} for r in plan["products"][:80]]}
-    return await llm.chat(SUPPLY_SYSTEM, [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
+    return await llm.chat(with_memory(SUPPLY_SYSTEM, memory), [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
                           max_tokens=6000)
 
 
@@ -132,7 +141,7 @@ async def match_competitors(our: dict, items: list[dict]) -> dict:
     return _json(await llm.chat(MATCH_SYSTEM, [{"role": "user", "content": payload}], max_tokens=8000))
 
 
-async def pricing_advice(data: dict) -> str:
+async def pricing_advice(data: dict, memory: Optional[dict] = None) -> str:
     keep = ("nm_id", "article", "abc", "subject", "spp", "orders_7", "our_price", "our_site_price", "comp_min",
             "comp_avg", "comp_count", "comp_min_seller", "floor", "price", "site_price", "margin", "margin_now",
             "change_pct", "drr_target", "reason", "rule")
@@ -140,13 +149,13 @@ async def pricing_advice(data: dict) -> str:
                                                            "price_at": c["price_at"]} for c in p["competitors"][:10]])
             for p in data["products"][:60]]
     payload = json.dumps({"tax": data["tax_label"], "products": rows}, ensure_ascii=False, default=str)
-    return await llm.chat(PRICING_SYSTEM, [{"role": "user", "content": payload}], max_tokens=5000)
+    return await llm.chat(with_memory(PRICING_SYSTEM, memory), [{"role": "user", "content": payload}], max_tokens=5000)
 
 
-async def advise(items: list[dict], decisions: list[dict], rule: dict) -> str:
+async def advise(items: list[dict], decisions: list[dict], rule: dict, memory: Optional[dict] = None) -> str:
     payload = json.dumps({"rule": _clean([rule])[0], "items": _clean(items[:150]), "decisions": _clean(decisions[:150])},
                          ensure_ascii=False, default=str)
-    return await llm.chat(SYSTEM, [{"role": "user", "content": payload}])
+    return await llm.chat(with_memory(SYSTEM, memory), [{"role": "user", "content": payload}])
 
 
 EVENTS_SYSTEM = (
