@@ -4,8 +4,17 @@
 тратиться по проверяемой формуле. Модель только читает цифры и советует.
 """
 import json
+from typing import Optional
 
 from . import llm
+
+
+def with_memory(system: str, memory: Optional[dict]) -> str:
+    """Добавляет к заданию долгую память менеджера (memory.context): решения владельца, факты, прошлые советы."""
+    if not memory or not (memory.get("notes") or memory.get("recent_work")):
+        return system
+    from .memory import PROMPT_RULES
+    return system + "\n\n" + PROMPT_RULES + "\n\nmemory:\n" + json.dumps(memory, ensure_ascii=False)
 
 SYSTEM = (
     "Ты аналитик рекламы на Wildberries. Тебе дают строки «кампания × товар × зона» со "
@@ -42,12 +51,12 @@ DRR_SYSTEM = (
 )
 
 
-async def drr_advice(rows: list[dict], profit_share: float) -> str:
+async def drr_advice(rows: list[dict], profit_share: float, memory: Optional[dict] = None) -> str:
     keep = ("nm_id", "article", "subject", "abc", "revenue", "units", "price", "spp", "cost_price", "tax_unit",
             "margin_unit", "margin_pct", "breakeven_drr", "recommended_drr", "fact_drr", "manual_drr", "stock_days", "buyout_pct")
     data = [{k: r.get(k) for k in keep} for r in rows[:120]]
     payload = json.dumps({"profit_share": profit_share, "products": data}, ensure_ascii=False, default=str)
-    return await llm.chat(DRR_SYSTEM, [{"role": "user", "content": payload}], max_tokens=3000)
+    return await llm.chat(with_memory(DRR_SYSTEM, memory), [{"role": "user", "content": payload}], max_tokens=3000)
 
 
 SUPPLY_SYSTEM = (
@@ -66,16 +75,22 @@ SUPPLY_SYSTEM = (
     "товар продаётся заметно лучше среднего (index ≥ 1,5). Формат: вывод в 2–3 предложения, таблица "
     "«Артикул WB | артикул продавца | остаток WB / свой | хватит, дн. | отгрузить на WB | куда (округ: шт.) | "
     "произвести» не больше чем по 15 главным товарам (остальные — одной строкой), затем 3 главных действия. "
-    "Пиши компактно: ячейки таблицы короткие. По-русски."
+    "Пиши компактно: ячейки таблицы короткие. По-русски. Если есть requests — это заявки на поставку, которые "
+    "ты подготовил по этому плану (код посчитал товары и количество по округам и выбрал склад с самой дешёвой "
+    "логистикой в округе): в конце дай раздел «Заявки на поставку» — по каждой округ, склад, сколько штук и "
+    "почему туда; напомни, что черновик поставки в кабинете WB появится только после подтверждения "
+    "руководителем, а склад и дату он выберет при планировании поставки в кабинете."
 )
 
 
-async def supply_advice(plan: dict) -> str:
+async def supply_advice(plan: dict, memory: Optional[dict] = None, requests: Optional[list] = None) -> str:
     keep = ("nm_id", "article", "abc", "orders_30", "per_day", "stock_wb", "stock_mp", "days_left", "need",
             "ship_to_wb", "lack", "split")
     data = {"cover_days": plan["cover_days"], "fbs_share": plan.get("fbs_share"), "shop_okrugs": plan["shop_okrugs"],
             "products": [{k: r.get(k) for k in keep} for r in plan["products"][:80]]}
-    return await llm.chat(SUPPLY_SYSTEM, [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
+    if requests:
+        data["requests"] = [{k: r.get(k) for k in ("okrug", "warehouse", "qty", "items")} for r in requests]
+    return await llm.chat(with_memory(SUPPLY_SYSTEM, memory), [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
                           max_tokens=6000)
 
 
@@ -168,7 +183,7 @@ async def chat_reply(history: list[dict], product: dict | None, shop: str, style
     return _json(await llm.chat(CHAT_SYSTEM, [{"role": "user", "content": payload}], max_tokens=700, model=settings.reply_model))
 
 
-async def pricing_advice(data: dict) -> str:
+async def pricing_advice(data: dict, memory: Optional[dict] = None) -> str:
     keep = ("nm_id", "article", "abc", "subject", "spp", "orders_7", "our_price", "our_site_price", "comp_min",
             "comp_avg", "comp_count", "comp_min_seller", "floor", "price", "site_price", "margin", "margin_now",
             "change_pct", "drr_target", "reason", "rule")
@@ -176,10 +191,108 @@ async def pricing_advice(data: dict) -> str:
                                                            "price_at": c["price_at"]} for c in p["competitors"][:10]])
             for p in data["products"][:60]]
     payload = json.dumps({"tax": data["tax_label"], "products": rows}, ensure_ascii=False, default=str)
-    return await llm.chat(PRICING_SYSTEM, [{"role": "user", "content": payload}], max_tokens=5000)
+    return await llm.chat(with_memory(PRICING_SYSTEM, memory), [{"role": "user", "content": payload}], max_tokens=5000)
 
 
-async def advise(items: list[dict], decisions: list[dict], rule: dict) -> str:
+async def advise(items: list[dict], decisions: list[dict], rule: dict, memory: Optional[dict] = None) -> str:
     payload = json.dumps({"rule": _clean([rule])[0], "items": _clean(items[:150]), "decisions": _clean(decisions[:150])},
                          ensure_ascii=False, default=str)
-    return await llm.chat(SYSTEM, [{"role": "user", "content": payload}])
+    return await llm.chat(with_memory(SYSTEM, memory), [{"role": "user", "content": payload}])
+
+
+EVENTS_SYSTEM = (
+    "Ты аналитик магазина на Wildberries. Тебе дают профиль магазина и новости портала продавцов WB и "
+    "уведомления из кабинета. Для каждого сообщения определи: topic — одна тема из списка {topics}; "
+    "importance — 0 (шум: реклама сервисов WB, вебинары, поздравления), 1 (к сведению), 2 (важно: меняются "
+    "деньги, правила, сроки — нужно учесть), 3 (срочно: нужно действие владельца в ближайшие дни, штраф, "
+    "блокировка); relevant — касается ли это именно этого магазина (его категорий, модели FBS/FBO, рекламы, "
+    "API, которым он пользуется); facts — 1–3 предложения: что меняется, с какой даты, какие цифры и что "
+    "это значит для магазина. Только факты из текста, ничего не выдумывай; дат и цифр нет — не пиши их. "
+    "Ответ — только JSON-массив: [{{\"id\": ..., \"topic\": ..., \"importance\": ..., \"relevant\": true/false, "
+    "\"facts\": ...}}], по одному объекту на сообщение, без пояснений вокруг."
+)
+
+
+async def classify_events(profile: dict, events: list[dict], model: str = "") -> list[dict]:
+    """Разбор пачки новостей/уведомлений. events: [{id, kind, date, title, text, tags}]."""
+    from .wb_news import TOPICS
+    payload = json.dumps({"shop": profile, "messages": [
+        {"id": e["id"], "source": "новость WB" if e["kind"] == "news" else "уведомление кабинета",
+         "date": e.get("date"), "tags": e.get("tags"), "title": e.get("title"), "text": (e.get("text") or "")[:3000]}
+        for e in events]}, ensure_ascii=False)
+    raw = await llm.chat(EVENTS_SYSTEM.format(topics=", ".join(TOPICS)), [{"role": "user", "content": payload}],
+                         max_tokens=300 * len(events) + 200, model=model)
+    start, end = raw.find("["), raw.rfind("]")
+    if start < 0 or end <= start:
+        raise RuntimeError("ИИ вернул ответ не в формате JSON")
+    out = []
+    for item in json.loads(raw[start:end + 1]):
+        if not isinstance(item, dict) or "id" not in item:
+            continue
+        topic = item.get("topic") if item.get("topic") in TOPICS else "прочее"
+        try:
+            imp = max(0, min(3, int(item.get("importance", 1))))
+        except (TypeError, ValueError):
+            imp = 1
+        out.append({"id": item["id"], "topic": topic, "importance": imp, "relevant": bool(item.get("relevant", True)),
+                    "facts": str(item.get("facts") or "")[:1500]})
+    return out
+
+
+BRIEF_SYSTEM = (
+    "Ты ИИ-менеджер магазина на Wildberries и каждый день даёшь владельцу советы на сводке. Все цифры уже "
+    "посчитаны кодом — не пересчитывай и не выдумывай. Данные: costs_30d — куда уходит выручка за 30 дней по "
+    "финотчёту WB (комиссия, логистика, хранение, штрафы, реклама, налоги, себестоимость — в ₽ и % выручки); "
+    "fulfillment — сравнение своего склада (FBS) и склада WB (FBO) по каждому товару на единицу: комиссии по "
+    "моделям, логистика по тарифам складов, хранение, выгода в ₽ на штуку и в месяц, verdict, best_warehouse — "
+    "где логистика дешевле всего, best_okrugs — где товар покупают больше среднего; supply — что скоро "
+    "закончится и сколько везти; wb_changes — изменения WB (тарифы, комиссии, замеры, новости); sales_factors — "
+    "что влияет на продажи магазина (within — сравнение дней товара, lift; across — связь между товарами; "
+    "problems — товары с флагами: скрыт из каталога, не было в наличии, низкий рейтинг, только свой склад); memory — "
+    "решения и правила владельца и прошлые советы. Напиши по-русски, коротко, по разделам: "
+    "1) «Главное сегодня» — 2–3 пункта. 2) «Что везти на склады WB» — товары с verdict «на склад WB»: артикул, "
+    "сколько штук (ship_to_wb), в какие округа, выгода в месяц; напомни, что доставка со склада WB быстрее и "
+    "обычно поднимает конверсию — это не учтено в цифрах; если есть supply_requests — это заявки на поставку, "
+    "которые ты подготовил (округ, склад с самой дешёвой логистикой, товары и штуки): перечисли их и скажи, что "
+    "они ждут подтверждения руководителя в разделе «Поставки». 3) «Что оставить на своём складе» — и почему. "
+    "4) «Структура расходов» — какая статья самая тяжёлая и как её разгрузить: распределить товары между FBS и "
+    "FBO, сменить склад на более дешёвый, проверить габариты (замеры и штрафы), не держать медленные товары "
+    "на WB, рекламу — к целям ДРР; цель — не зависеть от одной статьи и одного склада. 5) «Что мешает "
+    "продажам» — товары из sales_factors.problems со срочными флагами и что сделать; если по within видно, что "
+    "склады WB или цена заметно двигают заказы, — скажи с цифрой и уверенностью. 6) «Риски» — "
+    "объявленные изменения тарифов и комиссий. Где данных нет (нет габаритов, себестоимости, тарифов) — "
+    "скажи одной строкой, что заполнить. Новые товары в ассортимент не предлагай: данных о рынке нет."
+)
+
+
+async def brief(data: dict, memory: Optional[dict] = None) -> str:
+    return await llm.chat(with_memory(BRIEF_SYSTEM, memory),
+                          [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}], max_tokens=3500)
+
+
+FACTORS_SYSTEM = (
+    "Ты аналитик магазина на Wildberries и раз в неделю разбираешь, от чего на самом деле зависят его продажи. "
+    "Все цифры посчитаны кодом — не пересчитывай и не выдумывай. Данные: prior — что известно о выдаче WB "
+    "(скорость доставки, конверсия и выкуп, цена, отзывы, реклама, карточка) — это гипотезы, проверь их на "
+    "магазине; within — сравнение дней одного и того же товара: lift — во сколько раз больше заказов в дни «a», "
+    "чем в дни «b» (1,3 — на 30 % больше), products и days — на скольких товарах и днях, confidence — "
+    "уверенность; across — связь признака с продажами между товарами (rho Спирмена от −1 до 1; это связь, а не "
+    "причина: отзывы могут быть и следствием продаж), leaders и others — медианы у лидеров продаж и остальных; "
+    "problems — товары с флагами; leaders — лучшие товары; lessons — выводы, которые уже записаны в памяти; "
+    "memory — решения владельца и прошлые советы. Ответ — только JSON-объект: "
+    "{\"summary\": \"markdown для владельца: 1) что сейчас сильнее всего влияет на продажи магазина — по "
+    "убыванию, с цифрами и уверенностью; 2) почему лидеры продаются лучше остальных; 3) 3–5 конкретных шагов "
+    "с артикулами (развезти по складам WB, поднять рейтинг, вернуть в каталог, поправить карточку, цену); "
+    "4) каких данных не хватает для выводов\", "
+    "\"lessons\": [{\"text\": \"одно предложение: вывод о магазине с цифрой и уверенностью, например «В этом "
+    "магазине дни с остатком на складах WB дают на 35 % больше заказов, чем только свой склад (12 товаров, "
+    "уверенность средняя)»\", \"nm_id\": число или null, \"replaces\": \"точный текст старого вывода из lessons, "
+    "который этот уточняет или опровергает, или null\"}]}. В lessons — только выводы с уверенностью не ниже "
+    "средней или сильной связью между товарами, не больше 6; то, что уже записано и подтвердилось, не "
+    "повторяй; если новые данные противоречат старому выводу — замени его (replaces). Нечего записать — []."
+)
+
+
+async def learn_factors(data: dict, memory: Optional[dict] = None) -> str:
+    return await llm.chat(with_memory(FACTORS_SYSTEM, memory),
+                          [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}], max_tokens=3500)

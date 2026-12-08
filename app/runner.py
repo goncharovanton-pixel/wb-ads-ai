@@ -316,3 +316,9 @@ async def pace_all():
             except Exception:
                 log.exception("bid cycle, seller %s", sid)
                 await session.rollback()
+            try:
+                from .budget_runner import topup_seller  # здесь, чтобы не было циклического импорта
+                await topup_seller(session, seller)
+            except Exception:
+                log.exception("budget top-up, seller %s", sid)
+                await session.rollback()

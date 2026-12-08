@@ -119,3 +119,23 @@ def test_report_days_keys_fit_finance_table():
     row = report_days([{"nmId": 1, "rrDate": "2026-11-20", "docTypeName": "Продажа",
                         "sellerOperName": "Продажа", "quantity": 1, "forPay": "1"}])[0]
     assert set(row) <= cols, set(row) - cols
+
+
+def test_deductions_split_by_kind():
+    """Удержания за рекламу с баланса и за кредит WB не вычитаются из прибыли, прочие — вычитаются."""
+    from app.finance import deduction_kind, deduction_types
+    rows = [
+        {"nmId": 0, "rrDate": "2026-11-20", "deduction": "500", "bonusTypeName": "Оказание услуг «ВБ.Продвижение»"},
+        {"nmId": 0, "rrDate": "2026-11-20", "deduction": "1000", "bonusTypeName": "Удержание в счёт погашения кредита"},
+        {"nmId": 0, "rrDate": "2026-11-20", "deduction": "70", "bonusTypeName": "Платная подписка «Джем»"},
+        {"nmId": 1, "rrDate": "2026-11-20", "docTypeName": "Продажа", "sellerOperName": "Продажа",
+         "quantity": 1, "retailAmount": "1000", "forPay": "800"},
+    ]
+    days = report_days(rows)
+    shop = next(d for d in days if d["nm_id"] == 0)
+    assert (shop["deduction_ads"], shop["deduction_loan"], shop["deduction"]) == (500, 1000, 70)
+    rep = profit_report(days, {1: 300}, {1: 100})
+    assert rep["totals"]["profit"] == 800 - 300 - 100 - 70  # ни реклама с баланса, ни кредит не вычтены
+    assert rep["totals"]["deduction_loan"] == 1000 and rep["totals"]["deduction_ads"] == 500
+    assert deduction_kind("Займ на развитие") == "deduction_loan" and deduction_kind("Штраф") == "deduction"
+    assert {t["kind"] for t in deduction_types(rows)} == {"deduction_ads", "deduction_loan", "deduction"}

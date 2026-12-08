@@ -1,4 +1,5 @@
 """Веб-приложение: API и панель управления."""
+import json
 import asyncio
 import hmac
 import logging
@@ -11,17 +12,17 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadF
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, inspect, select, text
+from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import advisor, backup, cluster_runner, comms, comms_runner, costs, dashboard, finance, finance_runner, manager, market, pricing, runner, sales_runner, supply, taxes, wb_client
+from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
 from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
 from .crypto import decrypt, encrypt
-from .db import engine, get_session
-from .models import (AdDay, Base, BidChange, Chat, ChatMessage, Review, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .db import Session as SessionMaker, engine, get_session
+from .models import (Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -29,9 +30,12 @@ log = logging.getLogger("app")
 INDEX = Path(__file__).parent / "static" / "index.html"
 
 
-async def _loop(minutes: int, job, name: str):
+async def _loop(minutes: int, job, name: str, first: float = None):
+    """first — через сколько минут первый запуск (по умолчанию через период)."""
+    delay = minutes if first is None else first
     while True:
-        await asyncio.sleep(max(1, minutes) * 60)
+        await asyncio.sleep(max(0.1, delay) * 60)
+        delay = minutes
         try:
             await job()
         except Exception:
@@ -65,7 +69,9 @@ def _ensure_columns(conn):
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
                      "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
                      "recommended_drr": "FLOAT", "price_strategy": "VARCHAR(20) DEFAULT 'monitor'",
-                     "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT", "pack_qty": "FLOAT"},
+                     "price_offset_rub": "FLOAT", "price_offset_pct": "FLOAT", "min_margin_pct": "FLOAT", "max_price": "FLOAT", "pack_qty": "FLOAT",
+                     "volume_l": "FLOAT", "volume_source": "VARCHAR(20)", "barcodes": "TEXT"},
+        "rules": {"fbs_cost_unit": "FLOAT DEFAULT 0", "supply_cost_liter": "FLOAT DEFAULT 0", "wb_cover_days": "INTEGER DEFAULT 30"},
         "competitors": {"pack_qty": "FLOAT", "source": "VARCHAR(20) DEFAULT 'manual'"},
         "sale_days": {"buyer_sum": "FLOAT DEFAULT 0", "fbs_qty": "INTEGER DEFAULT 0", "subject": "VARCHAR(200)"},
         "stocks": {"wb_quantity": "INTEGER", "mp_quantity": "INTEGER", "balance_sum": "FLOAT", "title": "VARCHAR(300)"},
@@ -73,7 +79,7 @@ def _ensure_columns(conn):
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
         "items": {"spend_today": "FLOAT DEFAULT 0", "z_views": "INTEGER", "z_clicks": "INTEGER",
                   "z_orders": "INTEGER", "z_spend": "FLOAT"},
-        "finance_days": {"rebill": "FLOAT DEFAULT 0"},
+        "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0"},
         "sellers": {"reviews_mode": "VARCHAR(10) DEFAULT 'draft'", "reviews_auto_min": "INTEGER DEFAULT 4",
                     "reviews_days": "INTEGER DEFAULT 30", "reply_style": "TEXT", "chat_mode": "VARCHAR(10) DEFAULT 'draft'",
                     "chat_next": "BIGINT"},
@@ -97,6 +103,9 @@ async def lifespan(app: FastAPI):
     tasks = [asyncio.create_task(_loop(settings.cycle_minutes, runner.run_all, "плановый цикл")),
              asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок")),
              asyncio.create_task(_loop(24 * 60, _backup, "резервная копия")),
+             # новости, уведомления, тарифы, комиссии, замеры WB: раз в час, первый раз через 2 минуты после запуска
+             asyncio.create_task(_loop(60, news_runner.run_all, "изменения WB", first=2)),
+             asyncio.create_task(_loop(60, _daily_briefs, "советы на сводке", first=20)),
              asyncio.create_task(_loop(settings.comms_minutes, comms_runner.run_all, "отзывы и чаты"))]
     await _backup()  # копия при каждом запуске: перед обновлением версии она особенно нужна
     yield
@@ -211,7 +220,7 @@ async def login(body: LoginIn, session: AsyncSession = Depends(get_session)):
 async def state(user: Principal = Depends(auth)):
     return {"dry_run": settings.dry_run, "cycle_minutes": settings.cycle_minutes,
             "bid_cycle_minutes": settings.bid_cycle_minutes,
-            "ai": bool(settings.llm_api_key), "login": user.login, "role": user.role,
+            "ai": bool(settings.llm_api_key), "ai_model": memory.model_name(), "login": user.login, "role": user.role,
             "role_name": ROLES[user.role]}
 
 
@@ -518,6 +527,69 @@ async def items(seller_id: int, session: AsyncSession = Depends(get_session)):
     return out
 
 
+# ---- автопополнение бюджета кампаний (только руководитель: это деньги) ----
+
+@app.get("/api/sellers/{seller_id}/budgets", dependencies=[Depends(owner)])
+async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Кампании с остатком бюджета (живой запрос к WB), правила пополнения, деньги на счёте и журнал."""
+    seller = await seller_or_404(seller_id, session)
+    camps: dict[int, dict] = {}
+    for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
+        c = camps.setdefault(int(it.advert_id), {"advert_id": int(it.advert_id), "name": it.name, "status": it.status,
+                                                 "spend_today": 0.0, "nm_ids": []})
+        c["spend_today"] += it.spend_today or 0
+        if it.nm_id not in c["nm_ids"]:
+            c["nm_ids"].append(it.nm_id)
+    rules = {int(r.advert_id): as_dict(r) for r in (await session.scalars(
+        select(BudgetRule).where(BudgetRule.seller_id == seller_id))).all()}
+    error, balance, totals = None, {}, {}
+    ids = [a for a, c in camps.items() if c["status"] in budget.TOPUP_STATUSES]
+    try:
+        client = wb_client.WBClient(decrypt(seller.token_enc), seller.id)
+        balance = await client.balance()
+        totals = await client.budgets(ids) if ids else {}
+    except wb_client.WBError as e:
+        error = f"WB не ответил: {e}"
+    for a, c in camps.items():
+        c["budget"] = totals.get(a)
+        c["spend_today"] = round(c["spend_today"], 2)
+        c["rule"] = rules.get(a) or {"advert_id": a, "enabled": False, "threshold": 500.0, "amount": 1000.0,
+                                     "daily_cap": 3000.0, "source": 1, "start_after": False}
+        c["topped_today"] = await budget_runner.topped_today(session, seller_id, a)
+    log_rows = (await session.scalars(select(BudgetTopup).where(BudgetTopup.seller_id == seller_id)
+                                      .order_by(BudgetTopup.id.desc()).limit(100))).all()
+    return {"campaigns": sorted(camps.values(), key=lambda c: (c["status"] not in budget.TOPUP_STATUSES, -c["spend_today"])),
+            "balance": {k: balance.get(k) for k in ("balance", "net", "bonus")}, "error": error,
+            "sources": {k: v[0] for k, v in budget.SOURCES.items()}, "min_deposit": budget.MIN_DEPOSIT,
+            "dry_run": settings.dry_run, "log": [as_dict(r) for r in log_rows]}
+
+
+class BudgetRuleIn(BaseModel):
+    enabled: bool = False
+    threshold: float = Field(500.0, ge=0)
+    amount: float = Field(1000.0, ge=0)
+    daily_cap: float = Field(3000.0, ge=0)
+    source: int = 1
+    start_after: bool = False
+
+
+@app.put("/api/sellers/{seller_id}/budgets/{advert_id}", dependencies=[Depends(owner)])
+async def put_budget_rule(seller_id: int, advert_id: int, body: BudgetRuleIn, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    data = body.model_dump()
+    err = budget.check_rule(data)
+    if err:
+        raise HTTPException(400, err)
+    rule = await session.get(BudgetRule, (seller_id, advert_id))
+    if rule is None:
+        rule = BudgetRule(seller_id=seller_id, advert_id=advert_id)
+        session.add(rule)
+    for k, v in data.items():
+        setattr(rule, k, v)
+    await session.commit()
+    return as_dict(rule)
+
+
 @app.get("/api/sellers/{seller_id}/rule", dependencies=[Depends(auth)])
 async def get_rule(seller_id: int, session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
@@ -625,6 +697,13 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
             out["stock"]["cost_value"] = round(sum((stocks.get(nm, {}).get("quantity") or 0) * c for nm, c in priced.items()), 2)
             out["stock"]["cost_covered"] = sum(1 for nm in priced if stocks.get(nm, {}).get("quantity"))
     out["alerts"] = dashboard.spp_alerts(spp_week) + digest["alerts"]
+    week_ago = (runner.msk_now() - timedelta(days=7)).strftime("%Y-%m-%d")
+    for e in (await session.scalars(select(WbEvent).where(  # важные изменения WB за неделю
+            WbEvent.seller_id == seller_id, WbEvent.date >= week_ago, WbEvent.importance >= 2,
+            WbEvent.relevant.is_not(False)).order_by(WbEvent.importance.desc(), WbEvent.date.desc()).limit(5))).all():
+        if e.kind == "penalty" and not user.is_owner:
+            continue
+        out["alerts"].append(f"WB, {e.date[8:10]}.{e.date[5:7]}: {e.title}" + (f" — {e.facts}" if e.facts and e.kind in ("news", "notice") else ""))
     out["stock_total"] = digest["stock_total"]
     out["out_of_stock"] = sum(1 for p in digest["products"] if (p.get("stock") or 0) == 0 and (p.get("orders_qty_30") or 0) > 0)
     out["low_stock"] = sorted(
@@ -642,6 +721,9 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
         return out
     fin = await finance_runner.get_report(session, seller_id, days)
     out["structure"] = dashboard.revenue_structure(fin["totals"], fin["shop_costs"])
+    pen = {p["nm_id"]: p["penalty"] for p in fin["products"] if p.get("penalty")}
+    for p in out["products"]:  # штрафы товара по финотчёту за тот же период
+        p["penalty"] = pen.get(p["nm_id"])
     out["finance_period"] = fin["period"]
     t = fin["totals"]
     net = t.get("net_qty") or 0
@@ -652,7 +734,9 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
         "logistics_unit": round(((t.get("logistics") or 0) + (t.get("rebill") or 0)) / net, 1) if net > 0 else None,
         # хранение и штрафы WB часто начисляет на магазин целиком (без товара) — их тоже считаем
         "storage": round((t.get("storage") or 0) + (fin["shop_costs"].get("storage") or 0), 2),
-        "penalty": round((t.get("penalty") or 0) + (fin["shop_costs"].get("penalty") or 0), 2), "cogs": t.get("cogs"), "profit": t.get("profit"),
+        "penalty": round((t.get("penalty") or 0) + (fin["shop_costs"].get("penalty") or 0), 2),
+        "penalty_pct": round(((t.get("penalty") or 0) + (fin["shop_costs"].get("penalty") or 0)) / t["revenue"] * 100, 2) if t.get("revenue") else None,
+        "deduction": round((t.get("deduction") or 0) + (fin["shop_costs"].get("deduction") or 0), 2), "cogs": t.get("cogs"), "profit": t.get("profit"),
         "margin_pct": t.get("margin_pct"), "tax": t.get("tax"), "tax_label": t.get("tax_label"),
         "tax_pct_profit": t.get("tax_pct_profit"), "tax_pct_revenue": t.get("tax_pct_revenue"),
         "roi": round(t["profit"] / t["cogs"] * 100, 1) if t.get("cogs") and not fin["missing_cost"] else None,
@@ -950,6 +1034,151 @@ async def _supply_plan(session, seller_id: int, cover_days: int) -> dict:
     return out
 
 
+# ---------- свой склад или склад WB (fulfillment.py) и ежедневные советы менеджера ----------
+
+async def _fulfillment(session, seller_id: int, with_finance: bool = True) -> dict:
+    """Сравнение FBS и FBO по каждому товару: данные собирает здесь, считает fulfillment.compare."""
+    plan = await _supply_plan(session, seller_id, 30)
+    rule = await runner.get_rule(session, seller_id)
+    params = {"fbs_cost_unit": rule.fbs_cost_unit or 0, "supply_cost_liter": rule.supply_cost_liter or 0,
+              "wb_cover_days": rule.wb_cover_days or 30}
+    since = (runner.msk_now().date() - timedelta(days=29)).isoformat()
+    agg: dict[int, dict] = {}
+    for r in (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id, SaleDay.day >= since))).all():
+        a = agg.setdefault(r.nm_id, {"qty": 0, "sum": 0.0, "fbs": 0, "subject": None})
+        a["qty"] += r.orders_qty or 0
+        a["sum"] += r.orders_sum or 0
+        a["fbs"] += r.fbs_qty or 0
+        a["subject"] = a["subject"] or r.subject
+    comm = {c.subject: {"fbs": c.fbs, "fbw": c.fbw} for c in (await session.scalars(
+        select(CommissionRate).where(CommissionRate.seller_id == seller_id))).all()}
+    today = runner.msk_now().date().isoformat()
+    tday = await session.scalar(select(func.max(TariffWarehouse.day)).where(
+        TariffWarehouse.seller_id == seller_id, TariffWarehouse.day <= today))
+    tariffs = await news_runner._snapshot(session, seller_id, tday) if tday else []
+    vols = {p.nm_id: (p.volume_l, p.volume_source) for p in (await session.scalars(
+        select(Product).where(Product.seller_id == seller_id))).all()}
+    fact = {}
+    if with_finance:  # фактическая логистика на штуку по финотчёту — для сверки с тарифной оценкой
+        for p in (await finance_runner.get_report(session, seller_id, 30))["products"]:
+            if (p.get("net_qty") or 0) >= 3:
+                fact[p["nm_id"]] = round(((p.get("logistics") or 0) + (p.get("rebill") or 0)) / p["net_qty"], 1)
+    rows = []
+    by_nm = {r["nm_id"]: r for r in plan["products"]}
+    info = _product_info((await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all(), [])
+    for nm in set(by_nm) | set(agg):
+        a = agg.get(nm) or {}
+        r = by_nm.get(nm) or {"nm_id": nm, "article": (info.get(nm) or {}).get("article"), "stock": None,
+                              "stock_wb": None, "stock_mp": None, "ship_to_wb": None, "best_okrugs": []}
+        if not a.get("qty") and not r.get("stock"):
+            continue
+        rows.append(fulfillment.compare({
+            "nm_id": nm, "article": r["article"], "subject": a.get("subject"),
+            # скорость — по всем заказам за 30 дней (в плане поставок — только заказы с известным регионом)
+            "price": round(a["sum"] / a["qty"], 2) if a.get("qty") else None,
+            "per_day": round(a.get("qty", 0) / 30, 2),
+            "fbs_share": round(a["fbs"] / a["qty"] * 100) if a.get("qty") else None,
+            "volume": (vols.get(r["nm_id"]) or (None, None))[0], "volume_source": (vols.get(r["nm_id"]) or (None, None))[1],
+            "stock_wb": r["stock_wb"], "stock_mp": r["stock_mp"], "ship_to_wb": r["ship_to_wb"],
+            "best_okrugs": [o["okrug"] for o in r["best_okrugs"]], "logistics_fact": fact.get(nm)},
+            comm.get(a.get("subject")), tariffs, params))
+    order = {"на склад WB": 0, "без разницы": 1, "свой склад": 2, "нет данных": 3}
+    rows.sort(key=lambda x: (order[x["verdict"]], -(x["saving_month"] or 0), -(x["per_day"] or 0)))
+    return {"rows": rows, "summary": fulfillment.summary(rows), "params": params, "tariff_day": tday,
+            "fbs_share": plan.get("fbs_share"), "has_commissions": bool(comm), "has_tariffs": bool(tariffs)}
+
+
+@app.get("/api/sellers/{seller_id}/fulfillment", dependencies=[Depends(owner)])
+async def fulfillment_view(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    return await _fulfillment(session, seller_id)
+
+
+class FulfillmentParams(BaseModel):
+    fbs_cost_unit: float = Field(0, ge=0, le=10000)
+    supply_cost_liter: float = Field(0, ge=0, le=1000)
+    wb_cover_days: int = Field(30, ge=7, le=120)
+
+
+@app.put("/api/sellers/{seller_id}/fulfillment-params", dependencies=[Depends(owner)])
+async def fulfillment_params(seller_id: int, body: FulfillmentParams, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    rule = await runner.get_rule(session, seller_id)
+    for k, v in body.model_dump().items():
+        setattr(rule, k, v)
+    await session.commit()
+    return body.model_dump()
+
+
+def _fulfillment_compact(f: dict, limit: int = 30) -> dict:
+    keep = ("nm_id", "article", "subject", "price", "per_day", "fbs_share", "volume", "volume_source", "stock_wb",
+            "stock_mp", "ship_to_wb", "best_okrugs", "fbs_unit", "fbo_unit", "saving_unit", "saving_month", "verdict",
+            "why", "parts", "logistics_fact")
+    return {"summary": f["summary"], "params": f["params"], "shop_fbs_share_pct": f["fbs_share"],
+            "tariff_day": f["tariff_day"], "products": [{k: r.get(k) for k in keep} for r in f["rows"][:limit]]}
+
+
+async def _brief_data(session, seller_id: int) -> dict:
+    fin = await finance_runner.get_report(session, seller_id, 30)
+    plan = await _supply_plan(session, seller_id, 30)
+    since = (runner.msk_now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    events = [as_dict(e) for e in (await session.scalars(select(WbEvent).where(
+        WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()]
+    t = fin["totals"]
+    return {"costs_30d": {**dashboard.revenue_structure(t, fin["shop_costs"]), "ads": t.get("ads"),
+                          "missing_cost_products": len(fin["missing_cost"]), "tax_label": t.get("tax_label")},
+            "fulfillment": _fulfillment_compact(await _fulfillment(session, seller_id)),
+            "supply": {"totals": plan["totals"], "fbs_share": plan.get("fbs_share"),
+                       "soon_out": [{k: r[k] for k in ("nm_id", "article", "per_day", "stock_wb", "stock_mp", "days_left",
+                                                       "ship_to_wb", "lack")}
+                                    for r in plan["products"] if r["days_left"] is not None and r["days_left"] < 14][:20]},
+            "wb_changes": wb_news.memory(events, limit=25),
+            "sales_factors": factors.compact(await factors_runner.build(session, seller_id), top=15),
+            "supply_requests": [{k: r[k] for k in ("okrug", "warehouse", "qty", "items")}
+                                for r in await _propose_supply(session, seller_id)]}
+
+
+async def _make_brief(seller_id: int, user: Optional[str]) -> str:
+    async with SessionMaker() as s:
+        text = await advisor.brief(await _brief_data(s, seller_id), memory=await _memory_ctx(s, seller_id))
+    await _remember(seller_id, "brief", user, "Советы на сводке: склады WB или свой, расходы, риски", text)
+    return text
+
+
+@app.get("/api/sellers/{seller_id}/brief", dependencies=[Depends(owner)])
+async def brief_get(seller_id: int, session: AsyncSession = Depends(get_session)):
+    row = await session.scalar(select(AiLog).where(AiLog.seller_id == seller_id, AiLog.kind == "brief")
+                               .order_by(AiLog.id.desc()).limit(1))
+    return {"text": row.answer if row else None, "created_at": row.created_at if row else None,
+            "model": row.model if row else None, "ai": bool(settings.llm_api_key)}
+
+
+@app.post("/api/sellers/{seller_id}/brief", dependencies=[Depends(owner)])
+async def brief_make(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    try:
+        return {"text": await _make_brief(seller_id, user.login)}
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+async def _daily_briefs():
+    """Раз в день, после 8:00 МСК, свежие советы на сводку — если ИИ подключён и сегодня их ещё не было."""
+    now = runner.msk_now()
+    if not settings.llm_api_key or now.hour < 8:
+        return
+    start = datetime(now.year, now.month, now.day, tzinfo=runner.MSK).astimezone(timezone.utc)
+    async with SessionMaker() as s:
+        seller_ids = (await s.scalars(select(Seller.id))).all()
+        done = set((await s.scalars(select(AiLog.seller_id).where(AiLog.kind == "brief", AiLog.created_at >= start))).all())
+    for sid in seller_ids:
+        if sid not in done:
+            try:
+                await _make_brief(sid, None)
+            except Exception:
+                log.exception("советы на сводке, seller %s", sid)
+
+
 @app.get("/api/sellers/{seller_id}/supply", dependencies=[Depends(auth)])
 async def supply_view(seller_id: int, cover: int = 30, session: AsyncSession = Depends(get_session)):
     """План поставок: сколько нужно на cover дней, сколько отгрузить на WB и в какие округа."""
@@ -958,12 +1187,146 @@ async def supply_view(seller_id: int, cover: int = 30, session: AsyncSession = D
 
 
 @app.post("/api/sellers/{seller_id}/supply-advice", dependencies=[Depends(auth)])
-async def supply_advice(seller_id: int, cover: int = 30, session: AsyncSession = Depends(get_session)):
+async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depends(auth),
+                        session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
+    cover = max(7, min(90, cover))
+    reqs = await _propose_supply(session, seller_id)  # менеджер сразу готовит заявки — на подтверждение
     try:
-        return {"text": await advisor.supply_advice(await _supply_plan(session, seller_id, max(7, min(90, cover))))}
+        text = await advisor.supply_advice(await _supply_plan(session, seller_id, cover),
+                                           memory=await _memory_ctx(session, seller_id), requests=reqs)
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "supply", user.login, f"Что, сколько и куда везти (запас на {cover} дней)", text)
+    return {"text": text}
+
+
+# ---------- заявки на поставку на склады WB (supply_requests.py) ----------
+
+def _supply_req(r: SupplyRequest) -> dict:
+    d = as_dict(r)
+    d["items"] = json.loads(r.items or "[]")
+    d["alternatives"] = json.loads(r.alternatives or "[]")
+    d["qty"] = sum(int(i.get("qty") or 0) for i in d["items"])
+    return d
+
+
+async def _propose_supply(session, seller_id: int) -> list[dict]:
+    """Новые заявки по плану поставок (запас на wb_cover_days дней) вместо прежних неподтверждённых."""
+    rule = await runner.get_rule(session, seller_id)
+    plan = await _supply_plan(session, seller_id, rule.wb_cover_days or 30)
+    ful = await _fulfillment(session, seller_id, with_finance=False)
+    day = await session.scalar(select(func.max(TariffWarehouse.day)).where(
+        TariffWarehouse.seller_id == seller_id, TariffWarehouse.day <= runner.msk_now().date().isoformat()))
+    tariffs = [as_dict(t) for t in (await session.scalars(select(TariffWarehouse).where(
+        TariffWarehouse.seller_id == seller_id, TariffWarehouse.day == day))).all()] if day else []
+    reqs = supply_requests.propose(plan, ful["rows"], tariffs)
+    await session.execute(delete(SupplyRequest).where(SupplyRequest.seller_id == seller_id,
+                                                      SupplyRequest.status == "proposed", SupplyRequest.source == "ai"))
+    for r in reqs:
+        session.add(SupplyRequest(seller_id=seller_id, okrug=r["okrug"], warehouse=r["warehouse"], reason=r["reason"],
+                                  alternatives=json.dumps(r["alternatives"], ensure_ascii=False),
+                                  items=json.dumps(r["items"], ensure_ascii=False), source="ai"))
+    await session.commit()
+    return reqs
+
+
+@app.get("/api/sellers/{seller_id}/supply-requests", dependencies=[Depends(auth)])
+async def supply_requests_list(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    rows = (await session.scalars(select(SupplyRequest).where(SupplyRequest.seller_id == seller_id)
+                                  .order_by(SupplyRequest.id.desc()).limit(50))).all()
+    return {"requests": [_supply_req(r) for r in rows], "dry_run": settings.dry_run}
+
+
+@app.post("/api/sellers/{seller_id}/supply-requests/propose", dependencies=[Depends(auth)])
+async def supply_requests_propose(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Менеджер составляет заявки по плану поставок. В WB ничего не отправляется."""
+    await seller_or_404(seller_id, session)
+    reqs = await _propose_supply(session, seller_id)
+    return {"count": len(reqs), "qty": sum(r["qty"] for r in reqs)}
+
+
+class SupplyReqIn(BaseModel):
+    warehouse: Optional[str] = Field(None, max_length=120)
+    items: list[dict]
+
+
+async def _open_request(rid: int, session) -> SupplyRequest:
+    r = await session.get(SupplyRequest, rid)
+    if r is None or r.status != "proposed":
+        raise HTTPException(404, "Заявка не найдена или уже обработана")
+    return r
+
+
+@app.put("/api/supply-requests/{rid}", dependencies=[Depends(owner)])
+async def supply_request_edit(rid: int, body: SupplyReqIn, session: AsyncSession = Depends(get_session)):
+    """Руководитель правит количество и склад перед подтверждением."""
+    r = await _open_request(rid, session)
+    old = {i["nm_id"]: i for i in json.loads(r.items or "[]")}
+    items = []
+    for it in body.items:
+        nm, qty = int(it.get("nm_id") or 0), int(it.get("qty") or 0)
+        if nm in old and qty > 0:
+            items.append({**old[nm], "qty": min(qty, 100000)})
+    r.items = json.dumps(items, ensure_ascii=False)
+    r.warehouse = body.warehouse or r.warehouse
+    r.source = "owner"  # правленную руководителем заявку новый расчёт не заменит
+    await session.commit()
+    return _supply_req(r)
+
+
+@app.post("/api/supply-requests/{rid}/approve")
+async def supply_request_approve(rid: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    """Подтверждение руководителя: создать в кабинете WB черновик поставки с товарами заявки."""
+    r = await _open_request(rid, session)
+    if settings.dry_run:
+        raise HTTPException(409, "Включён DRY_RUN: в WB ничего не отправляется. Поставьте DRY_RUN=false и "
+                                 "перезапустите сервис — черновик создастся по этой же заявке.")
+    seller = await seller_or_404(r.seller_id, session)
+    items = json.loads(r.items or "[]")
+    products = {p.nm_id: p for p in (await session.scalars(select(Product).where(
+        Product.seller_id == r.seller_id, Product.nm_id.in_([i["nm_id"] for i in items])))).all()}
+    barcodes = {nm: supply_requests.parse_barcodes(p.barcodes) for nm, p in products.items()}
+    client = wb_client.WBClient(decrypt(seller.token_enc), seller.id)
+    if any(not barcodes.get(i["nm_id"]) for i in items):  # штрихкодов ещё нет — берём из карточек сейчас
+        try:
+            cards = await client.cards_dimensions()
+        except wb_client.WBError as e:
+            raise HTTPException(502, f"Не удалось получить штрихкоды из карточек (категория «Контент»): {e}")
+        for i in items:
+            barcodes[i["nm_id"]] = barcodes.get(i["nm_id"]) or (cards.get(i["nm_id"]) or {}).get("skus") or []
+    rows, missing, warnings = supply_requests.draft_items(items, barcodes)
+    if missing or not rows:
+        raise HTTPException(409, "Черновик не создан: " + ("; ".join(missing) or "в заявке нет товаров"))
+    try:
+        draft_id = await client.draft_create()
+        bad = await client.draft_add(draft_id, rows)
+        if bad:  # WB не добавил ничего: убираем пустой черновик
+            await client.draft_delete(draft_id)
+            raise wb_client.WBError("WB отклонил штрихкоды: " + "; ".join(
+                f"{b.get('sku')} — {(b.get('error') or {}).get('detail') or (b.get('error') or {}).get('title')}" for b in bad))
+    except wb_client.WBError as e:
+        r.status, r.error = "failed", str(e)[:1000]
+        r.decided_by, r.decided_at = user.login, datetime.now(timezone.utc)
+        await session.commit()
+        raise HTTPException(502, f"WB не принял черновик: {e}")
+    r.status, r.draft_id, r.error = "sent", draft_id, "; ".join(warnings) or None
+    r.decided_by, r.decided_at = user.login, datetime.now(timezone.utc)
+    await session.commit()
+    await _remember(r.seller_id, "supply", user.login, f"Руководитель подтвердил заявку на поставку в {r.okrug}",
+                    f"Создан черновик поставки в WB {draft_id}: {sum(int(i['qty']) for i in items)} шт., "
+                    f"рекомендованный склад {r.warehouse or 'не выбран'}. Позиции: "
+                    + ", ".join(f"{i.get('article') or i['nm_id']} — {i['qty']} шт." for i in items))
+    return _supply_req(r)
+
+
+@app.post("/api/supply-requests/{rid}/reject")
+async def supply_request_reject(rid: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    r = await _open_request(rid, session)
+    r.status, r.decided_by, r.decided_at = "rejected", user.login, datetime.now(timezone.utc)
+    await session.commit()
+    return _supply_req(r)
 
 
 # ---------- цены и конкуренты ----------
@@ -1379,12 +1742,14 @@ async def market_capture(seller_id: int, body: CaptureIn, session: AsyncSession 
 
 
 @app.post("/api/sellers/{seller_id}/pricing-advice", dependencies=[Depends(owner)])
-async def pricing_advice(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def pricing_advice(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     try:
-        return {"text": await advisor.pricing_advice(await _pricing(session, seller_id))}
+        text = await advisor.pricing_advice(await _pricing(session, seller_id), memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "pricing", user.login, "Совет по ценам относительно конкурентов", text)
+    return {"text": text}
 
 
 @app.post("/api/sellers/{seller_id}/drr-advice", dependencies=[Depends(owner)])
@@ -1397,9 +1762,11 @@ async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session
         r["subject"] = subjects.get(r["nm_id"])
         r["spp"] = spp_map.get(r["subject"])
     try:
-        return {"text": await advisor.drr_advice(rows, meta["profit_share"])}
+        text = await advisor.drr_advice(rows, meta["profit_share"], memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "drr", "owner", "Цели ДРР по товарам", text)
+    return {"text": text}
 
 
 @app.get("/api/sellers/{seller_id}/decisions", dependencies=[Depends(auth)])
@@ -1445,9 +1812,11 @@ async def advice(seller_id: int, session: AsyncSession = Depends(get_session)):
     decs = [as_dict(d) for d in (await session.scalars(
         select(Decision).where(Decision.seller_id == seller_id, Decision.status == "proposed"))).all()]
     try:
-        return {"text": await advisor.advise(its, decs, rule)}
+        text = await advisor.advise(its, decs, rule, memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
+    await _remember(seller_id, "ads", None, "Разбор рекламы: что работает, что сливает бюджет", text)
+    return {"text": text}
 
 
 # ---------- кластеры запросов ----------
@@ -1535,6 +1904,138 @@ async def sales_digest(seller_id: int, session: AsyncSession = Depends(get_sessi
     return await sales_runner.get_digest(session, seller_id)
 
 
+# ---------- долгая память ИИ-менеджера (не зависит от модели) ----------
+
+async def _memory_ctx(session, seller_id: int) -> dict:
+    notes = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id))).all()]
+    logs = [as_dict(l) for l in (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
+                                                        .order_by(AiLog.id.desc()).limit(memory.MAX_LOG))).all()]
+    return memory.context(notes, logs)
+
+
+_extract_tasks: set = set()
+
+
+async def _remember(seller_id: int, kind: str, user: Optional[str], question: str, answer: str) -> None:
+    """Записать в журнал, что сделал ИИ, и в фоне вынести из этого долгие факты и решения в память."""
+    async with SessionMaker() as s:
+        log_row = AiLog(seller_id=seller_id, kind=kind, user=user, question=question[:8000], answer=answer[:20000],
+                        model=memory.model_name())
+        s.add(log_row)
+        await s.commit()
+        log_id = log_row.id
+
+    async def job():
+        try:
+            async with SessionMaker() as s:
+                existing = [n.text for n in (await s.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id))).all()]
+                for n in await memory.extract(existing, kind, question, answer, model=settings.llm_fast_model):
+                    s.add(MemoryNote(seller_id=seller_id, source="ai", log_id=log_id, **n))
+                await s.commit()
+        except Exception:
+            log.exception("память менеджера: не удалось вынести записи")
+    t = asyncio.create_task(job())
+    _extract_tasks.add(t)
+    t.add_done_callback(_extract_tasks.discard)
+
+
+class NoteIn(BaseModel):
+    kind: str = Field("fact", pattern="^(fact|decision|rule|lesson)$")
+    text: str = Field(min_length=3, max_length=1000)
+    nm_id: Optional[int] = None
+    pinned: bool = False
+
+
+@app.get("/api/sellers/{seller_id}/memory", dependencies=[Depends(auth)])
+async def memory_list(seller_id: int, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    notes = (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id)
+                                   .order_by(MemoryNote.pinned.desc(), MemoryNote.id.desc()))).all()
+    logs = (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
+                                  .order_by(AiLog.id.desc()).limit(50))).all()
+    return {"notes": [as_dict(n) for n in notes], "log": [as_dict(l) for l in logs], "kinds": memory.KINDS,
+            "sources": memory.SOURCES, "log_kinds": memory.KIND_LABELS, "model": memory.model_name()}
+
+
+@app.post("/api/sellers/{seller_id}/memory", dependencies=[Depends(owner)])
+async def memory_add(seller_id: int, body: NoteIn, session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    n = MemoryNote(seller_id=seller_id, source="owner", **body.model_dump())
+    session.add(n)
+    await session.commit()
+    return as_dict(n)
+
+
+@app.put("/api/sellers/{seller_id}/memory/{note_id}", dependencies=[Depends(owner)])
+async def memory_edit(seller_id: int, note_id: int, body: NoteIn, session: AsyncSession = Depends(get_session)):
+    n = await session.get(MemoryNote, note_id)
+    if n is None or n.seller_id != seller_id:
+        raise HTTPException(404, "Запись не найдена")
+    for k, v in body.model_dump().items():
+        setattr(n, k, v)
+    await session.commit()
+    return as_dict(n)
+
+
+@app.delete("/api/sellers/{seller_id}/memory/{note_id}", dependencies=[Depends(owner)])
+async def memory_delete(seller_id: int, note_id: int, session: AsyncSession = Depends(get_session)):
+    n = await session.get(MemoryNote, note_id)
+    if n is None or n.seller_id != seller_id:
+        raise HTTPException(404, "Запись не найдена")
+    await session.delete(n)
+    await session.commit()
+    return {"ok": True}
+
+
+@app.get("/api/sellers/{seller_id}/memory/export", dependencies=[Depends(owner)])
+async def memory_export(seller_id: int, format: str = "json", session: AsyncSession = Depends(get_session)):
+    """Файл памяти для переноса или для любой другой модели: JSON (загружается обратно) или Markdown (досье)."""
+    seller = await seller_or_404(seller_id, session)
+    notes = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id)
+                                                         .order_by(MemoryNote.pinned.desc(), MemoryNote.id))).all()]
+    logs = [as_dict(l) for l in (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
+                                                        .order_by(AiLog.id.desc()).limit(500))).all()]
+    since = (runner.msk_now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    changes = wb_news.memory([as_dict(e) for e in (await session.scalars(select(WbEvent).where(
+        WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()])
+    day = runner.msk_now().strftime("%Y-%m-%d")
+    if format == "md":
+        body = memory.export_markdown(seller.name, notes, logs, changes)
+        return Response(body, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="memory-{seller_id}-{day}.md"'})
+    import json as _json
+    body = _json.dumps(memory.export_json(seller.name, notes, logs, changes), ensure_ascii=False, indent=1)
+    return Response(body, media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="memory-{seller_id}-{day}.json"'})
+
+
+@app.post("/api/sellers/{seller_id}/memory/import", dependencies=[Depends(owner)])
+async def memory_import(seller_id: int, file: UploadFile = File(...), session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    import json as _json
+    try:
+        data = _json.loads((await file.read()).decode("utf-8"))
+        existing = [n.text for n in (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id))).all()]
+        new = memory.import_notes(data, existing)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise HTTPException(400, f"Не удалось прочитать файл памяти: {e}")
+    for n in new:
+        session.add(MemoryNote(seller_id=seller_id, **n))
+    await session.commit()
+    return {"added": len(new)}
+
+
+@app.get("/api/sellers/{seller_id}/manager/history", dependencies=[Depends(auth)])
+async def manager_history(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Последние разговоры этого пользователя с менеджером — чтобы чат не пропадал при перезагрузке."""
+    rows = (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id, AiLog.kind == "chat",
+                                                      AiLog.user == user.login).order_by(AiLog.id.desc()).limit(15))).all()
+    out = []
+    for r in reversed(rows):
+        out += [{"role": "user", "content": r.question}, {"role": "assistant", "content": r.answer}]
+    return out
+
+
 @app.post("/api/sellers/{seller_id}/manager")
 async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(auth),
                        session: AsyncSession = Depends(get_session)):
@@ -1547,18 +2048,133 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
                             "products": [{k: r[k] for k in ("nm_id", "article", "abc", "per_day", "stock_wb", "stock_mp",
                                                             "days_left", "ship_to_wb", "lack", "split")}
                                          for r in plan["products"][:60]]}
+    since = (runner.msk_now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    events = [as_dict(e) for e in (await session.scalars(select(WbEvent).where(
+        WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()
+        if user.is_owner or e.kind != "penalty"]
+    digest["wb_changes_90d"] = wb_news.memory(events)
+    digest["sales_factors"] = factors.compact(await factors_runner.build(session, seller_id))
     if user.is_owner:  # руководителю менеджер отчитывается и по деньгам
         fin = await finance_runner.get_report(session, seller_id, 30)
         keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct",
                 "logistics", "rebill", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
                 "margin_pct", "abc_revenue", "abc_profit")
+        digest["fulfillment"] = _fulfillment_compact(await _fulfillment(session, seller_id), limit=40)
         digest["finance_30d"] = {"period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
                                  "missing_cost": fin["missing_cost"],
                                  "products": [{k: p[k] for k in keep} for p in fin["products"][:150]]}
+    digest["memory"] = await _memory_ctx(session, seller_id)
     try:
-        return {"text": await manager.reply(digest, body.messages)}
+        text = await manager.reply(digest, body.messages)
     except Exception as e:
         raise HTTPException(502, str(e))
+    question = next((str(m.get("content") or "") for m in reversed(body.messages) if m.get("role") == "user"), "")
+    await _remember(seller_id, "chat", user.login, question, text)
+    return {"text": text}
+
+
+# ---------- изменения WB: новости, уведомления, тарифы, комиссии, замеры ----------
+
+@app.get("/api/sellers/{seller_id}/wb-events")
+async def wb_events(seller_id: int, kind: str = "", important: bool = False, user: Principal = Depends(auth),
+                    session: AsyncSession = Depends(get_session)):
+    await seller_or_404(seller_id, session)
+    q = select(WbEvent).where(WbEvent.seller_id == seller_id)
+    if kind:
+        q = q.where(WbEvent.kind == kind)
+    if important:
+        q = q.where(WbEvent.importance >= 2, WbEvent.relevant.is_not(False))
+    else:
+        q = q.where(WbEvent.importance >= 1)  # шум (новые заказы и т. п.) не показываем
+    if not user.is_owner:  # суммы штрафов — финансы
+        q = q.where(WbEvent.kind != "penalty")
+    rows = (await session.scalars(q.order_by(WbEvent.date.desc()).limit(300))).all()
+    pending = await session.scalar(select(func.count(WbEvent.id)).where(
+        WbEvent.seller_id == seller_id, WbEvent.analyzed.is_(False)))
+    return {"events": [as_dict(r) for r in rows], "pending": pending, "ai": bool(settings.llm_api_key),
+            "errors": {news_runner.SOURCE_NAMES.get(k, k): v for k, v in news_runner.status.get(seller_id, {}).items()},
+            "kinds": wb_news.KIND_NAMES, "importance": wb_news.IMPORTANCE}
+
+
+_wb_sync_tasks: dict[int, asyncio.Task] = {}
+
+
+@app.post("/api/sellers/{seller_id}/wb-events/sync", dependencies=[Depends(owner)])
+async def wb_events_sync(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Собрать изменения WB сейчас, в фоне: у WB лимит 1 запрос в минуту на источник, это несколько минут."""
+    await seller_or_404(seller_id, session)
+    task = _wb_sync_tasks.get(seller_id)
+    if task and not task.done():
+        return {"started": False, "text": "Сбор уже идёт — обновите страницу через пару минут"}
+
+    async def job():
+        async with SessionMaker() as s:
+            seller = await s.get(Seller, seller_id)
+            try:
+                await news_runner.sync_seller(s, seller, force=True)
+            except Exception:
+                log.exception("сбор изменений WB")
+    _wb_sync_tasks[seller_id] = asyncio.create_task(job())
+    return {"started": True, "text": "Сбор запущен: займёт 3–5 минут, обновите страницу позже"}
+
+
+@app.get("/api/sellers/{seller_id}/factors", dependencies=[Depends(auth)])
+async def factors_view(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Что влияет на продажи: факторы внутри товаров, связь между товарами, проблемы товаров, выводы ИИ."""
+    await seller_or_404(seller_id, session)
+    rep = await factors_runner.build(session, seller_id)
+    st = news_runner.status.get(seller_id, {})
+    rep["errors"] = {news_runner.SOURCE_NAMES[k]: v for k, v in st.items() if k in ("ratings", "search", "learn")}
+    rep["ai"] = bool(settings.llm_api_key)
+    rep["lessons"] = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(
+        MemoryNote.seller_id == seller_id, MemoryNote.kind == "lesson").order_by(MemoryNote.id.desc()))).all()]
+    return rep
+
+
+@app.post("/api/sellers/{seller_id}/factors/learn", dependencies=[Depends(owner)])
+async def factors_learn(seller_id: int, session: AsyncSession = Depends(get_session)):
+    """Выводы ИИ сейчас, не дожидаясь недели: текст в журнал, выводы — в долгую память."""
+    await seller_or_404(seller_id, session)
+    if not settings.llm_api_key:
+        raise HTTPException(400, "ИИ не подключён: задайте LLM_API_KEY")
+    try:
+        return await factors_runner.learn(session, seller_id, await _memory_ctx(session, seller_id))
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get("/api/sellers/{seller_id}/tariffs")
+async def wb_tariffs(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Тарифы коробов по складам (сегодня и объявленные), изменение к прошлому снимку, комиссии наших категорий, замеры."""
+    await seller_or_404(seller_id, session)
+    today = runner.msk_now().date().isoformat()
+    days = sorted((await session.scalars(select(TariffWarehouse.day).where(
+        TariffWarehouse.seller_id == seller_id).distinct())).all())
+    cur = max((d for d in days if d <= today), default=None)
+    prev = max((d for d in days if cur and d < cur), default=None)
+    nxt = min((d for d in days if d > today), default=None)
+
+    async def snap(day):
+        return {r["warehouse"]: r for r in await news_runner._snapshot(session, seller_id, day)} if day else {}
+    c, p, n = await snap(cur), await snap(prev), await snap(nxt)
+    fields = ("delivery_base", "delivery_liter", "delivery_coef", "fbs_base", "fbs_liter", "fbs_coef",
+              "storage_base", "storage_liter", "storage_coef")
+    whs = [{"warehouse": w, "geo": r.get("geo"), **{f: r.get(f) for f in fields},
+            "prev": {f: p[w].get(f) for f in fields} if w in p else None,
+            "next": {f: n[w].get(f) for f in fields} if w in n else None} for w, r in c.items()]
+    whs.sort(key=lambda r: (r["fbs_coef"] is None, r["warehouse"]))
+    ours = await news_runner.our_subjects(session, seller_id)
+    comm = {r.subject: as_dict(r) for r in (await session.scalars(select(CommissionRate).where(
+        CommissionRate.seller_id == seller_id, CommissionRate.subject.in_(ours or [""])))).all()}
+    meas = []
+    for m in (await session.scalars(select(Measurement).where(Measurement.seller_id == seller_id)
+                                    .order_by(Measurement.dt.desc()).limit(200))).all():
+        d = as_dict(m)
+        if not user.is_owner:
+            d["penalty"] = d["reversal"] = None
+        meas.append(d)
+    return {"day": cur, "prev_day": prev, "next_day": nxt, "warehouses": whs,
+            "commissions": [comm[s] for s in ours if s in comm], "measurements": meas}
 
 
 # ---------- финансы (только руководитель) ----------

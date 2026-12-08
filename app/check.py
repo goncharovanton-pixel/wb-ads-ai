@@ -115,7 +115,63 @@ async def main():
         print(f"         строк: {len(fin)}; поля: {sorted(fin[0]) if fin else '—'}")
         days = finance.report_days(fin)
         print("         разобрано, ₽: " + ", ".join(
-            f"{k} {sum(d[k] for d in days):.0f}" for k in ("retail", "for_pay", *finance.EXPENSE_FIELDS)))
+            f"{k} {sum(d[k] for d in days):.0f}" for k in ("retail", "for_pay", *finance.EXPENSE_FIELDS, *finance.INFO_FIELDS)))
+        kinds = {}
+        for t in finance.deduction_types(fin):
+            kinds[(t["name"], t["kind"])] = kinds.get((t["name"], t["kind"]), 0) + t["amount"]
+        for (name, kind), amount in sorted(kinds.items(), key=lambda kv: -abs(kv[1])):
+            print(f"         удержание «{name}»: {amount:.0f} ₽ -> {kind}")
+
+    print("\nБюджеты рекламы (только чтение, ничего не пополняется):")
+    bal = await step("Счёт, баланс и бонусы", client.balance())
+    if bal is not None:
+        print(f"         поля: {shape(bal)}")
+    if ids:
+        b = await step("Остатки бюджетов кампаний", client.budgets(ids[:50]))
+        if b is not None:
+            print(f"         кампаний с бюджетом: {len(b)}; пример: {list(b.items())[:3]}")
+
+    print("\nИзменения WB (новости и тарифы — любой токен; уведомления — персональный или сервисный токен):")
+    from datetime import datetime, timezone
+    from . import wb_news
+    news = await step("Новости портала продавцов за 7 дней", client.news(date_from=(end - timedelta(days=7)).isoformat()))
+    if news is not None:
+        print(f"         новостей: {len(news)}; поля: {sorted(news[0]) if news else '—'}")
+    notes = await step("Уведомления кабинета", client.notifications(10))
+    if notes is not None:
+        print(f"         уведомлений: {len(notes)}; поля: {sorted(notes[0]) if notes else '—'}")
+        for n in notes[:5]:
+            print(f"         · {n.get('title')}")
+    box = await step("Тарифы для коробов на сегодня", client.tariffs_box(end.isoformat()))
+    if box is not None:
+        rows = wb_news.tariff_rows(box)
+        print(f"         складов: {len(rows)}; следующие тарифы с: {box.get('dtNextBox') or '—'}; пример: {rows[:1]}")
+    comm = await step("Комиссии по категориям", client.commissions())
+    if comm is not None:
+        print(f"         категорий: {len(comm)}; поля: {sorted(comm[0]) if comm else '—'}")
+    now = datetime.now(timezone.utc)
+    a, b = (now - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ"), now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for title, call in (("Замеры склада за 90 дней", client.warehouse_measurements(a, b)),
+                        ("Штрафы за занижение габаритов за 90 дней", client.measurement_penalties(a, b))):
+        data = await step(title, call)
+        if data is not None:
+            print(f"         записей: {len(data)}; поля: {sorted(data[0]) if data else '—'}")
+
+    print("\nФакторы продаж: оценки товаров (категория «Аналитика») и позиции в поиске (нужна подписка «Джем»):")
+    y = (datetime.now(timezone.utc) - timedelta(days=1)).date()
+    items = await step("Оценки товаров за год (item-rating)", client.item_rating((y - timedelta(days=363)).isoformat(), y.isoformat()))
+    if items is not None:
+        rated = parsing.item_rating(items)
+        print(f"         товаров: {len(items)}; поля: {sorted(items[0]) if items else '—'}")
+        print(f"         разобрано: {len(rated)}; пример: {list(rated.items())[:1]}; скрыты из каталога: "
+              f"{[nm for nm, r in rated.items() if r['shadowed']] or 'нет'}")
+    nm_sample = sorted(parsing.item_rating(items or []))[:20]
+    if nm_sample:
+        found = await step("Позиции в поиске за вчера (search-report, без «Джема» — ошибка, это нормально)",
+                           client.search_items(nm_sample, y.isoformat(), y.isoformat()))
+        if found is not None:
+            print(f"         товаров: {len(found)}; поля: {sorted(found[0]) if found else '—'}; "
+                  f"пример: {list(parsing.search_items(found).items())[:1]}")
 
     print("\nИтог:", "всё читается, можно подключать кабинет в панели." if ok
           else "есть расхождения — пришлите этот вывод, поправлю клиент.")

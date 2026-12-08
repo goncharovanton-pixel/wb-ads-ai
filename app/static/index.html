@@ -202,13 +202,16 @@ const ICON = {
   pricing: '<path d="M3 12V4h8l10 10-8 8zM7.5 7.5h.01"/>',
   comms: '<path d="M4 5h16v11H9l-5 4zM8 9h8M8 12h5"/>',
   feed: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  budgets: '<path d="M3 7h18v12H3zM3 7l3-3h12l3 3M16 13h2"/>',
+  factors: '<path d="M3 20h18M6 16l4-5 4 3 5-7"/>',
+  wbnews: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/>',
   settings: '<path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 3l2-1-2-4-2 1-2-1-1-2h-4l-1 2-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4z"/>',
 };
 const NAV = [["dashboard", "Сводка", ""], ["sales", "Продажи и остатки", "/sales"], ["economics", "Себестоимость и ДРР", "/economics", true],
-  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["supply", "Поставки", "/supply"], ["pricing", "Цены и конкуренты", "/pricing"], ["comms", "Отзывы и чаты", "/comms"], ["manager", "ИИ-менеджер", "/manager"],
-  ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
+  ["finance", "Финансы", "/finance", true], ["products", "Реклама и ставки", "/ads"], ["budgets", "Бюджеты кампаний", "/budgets", true], ["supply", "Поставки", "/supply"], ["pricing", "Цены и конкуренты", "/pricing"], ["comms", "Отзывы и чаты", "/comms"], ["factors", "Что влияет на продажи", "/factors"], ["manager", "ИИ-менеджер", "/manager"],
+  ["wbnews", "Изменения WB", "/wb"], ["feed", "Лента событий", "/feed"], ["settings", "Настройки", "/settings", true]];
 const TITLE = { dashboard: "Сводка", sales: "Продажи и остатки", economics: "Себестоимость и ДРР", finance: "Финансы",
-  products: "Реклама и ставки", supply: "Поставки", pricing: "Цены и конкуренты", comms: "Отзывы и чаты", manager: "ИИ-менеджер", feed: "Лента событий", settings: "Настройки" };
+  products: "Реклама и ставки", budgets: "Бюджеты кампаний", supply: "Поставки", pricing: "Цены и конкуренты", comms: "Отзывы и чаты", factors: "Что влияет на продажи", manager: "ИИ-менеджер", wbnews: "Изменения WB", feed: "Лента событий", settings: "Настройки" };
 function sideNav(o, active) {
   const id = o.seller.id, side = $("#side");
   side.classList.remove("hidden");
@@ -369,7 +372,7 @@ function bindCharts() {
 /* ---------- сводка ---------- */
 let dashDays = 7;
 const STRUCT = [["cogs", "Себестоимость", "var(--s1)"], ["wb_fee", "Комиссия WB", "var(--s2)"], ["logistics", "Логистика", "var(--s3)"],
-  ["ads", "Реклама", "var(--s4)"], ["other", "Хранение, приёмка, штрафы, удержания", "var(--s5)"], ["tax", "Налоги", "var(--s7)"], ["profit", "Прибыль", "var(--s6)"]];
+  ["ads", "Реклама", "var(--s4)"], ["other", "Хранение, приёмка, прочие удержания", "var(--s5)"], ["penalty", "Штрафы", "var(--s8)"], ["tax", "Налоги", "var(--s7)"], ["profit", "Прибыль", "var(--s6)"]];
 function structureCard(st, fp, id, missing) {
   if (!st || !st.revenue) return `<section><h2>Куда уходит выручка</h2><p class="mute">Финансового отчёта WB за период ещё нет.</p></section>`;
   const v = Object.fromEntries(st.rows.map((r) => [r.key, r.value]));
@@ -384,7 +387,8 @@ function structureCard(st, fp, id, missing) {
       <span>${r.k === "profit" && r.value < 0 ? "Убыток" : esc(r.label)}</span><span class="val ${r.k === "profit" ? (r.value < 0 ? "down" : "up") : ""}">${num(r.value)} ₽</span>
       <span class="pc">${num(r.value / st.revenue * 100, 1)}%</span></div>`).join("")}</div>
     ${missing ? `<p class="note" style="margin-top:10px">Себестоимость не указана у ${missing} товаров, поэтому прибыль здесь завышена. <a href="#/shop/${id}/economics">Заполнить</a></p>` : ""}
-    ${v.deduction ? `<p class="sub" style="margin-top:10px">В том числе удержания WB ${num(v.deduction)} ₽. Если реклама оплачивается с баланса, часть удержаний — это она же, и прибыль занижена (сверка — в плане работ).</p>` : ""}</section>`;
+    ${v.deduction ? `<p class="sub" style="margin-top:10px">В том числе прочие удержания WB ${num(v.deduction)} ₽.</p>` : ""}
+    ${st.deduction_ads || st.deduction_loan ? `<p class="sub" style="margin-top:6px">Не входят в расходы: ${st.deduction_ads ? `реклама, оплаченная с баланса, ${num(st.deduction_ads)} ₽ (уже учтена в «Рекламе»)` : ""}${st.deduction_ads && st.deduction_loan ? "; " : ""}${st.deduction_loan ? `погашение кредита WB ${num(st.deduction_loan)} ₽ (возврат долга, не расход)` : ""}.</p>` : ""}</section>`;
 }
 let dashMetric = "orders_sum", dashSort = { k: "orders_sum", dir: -1 }, dashData = null;
 const METRIC = {
@@ -428,6 +432,7 @@ function renderDashboard(id) {
     kpi("Комиссия WB", pct(f.wb_fee_pct), null, null, f.wb_fee ? money(f.wb_fee) + " по финотчёту" : "по финотчёту"),
     kpi("Логистика на единицу", f.logistics_unit == null ? "—" : num(f.logistics_unit) + " ₽", null, null, f.logistics ? money(f.logistics) + " всего" : ""),
     kpi("Хранение", money(f.storage), null, null, "по финотчёту WB"),
+    kpi("Штрафы", money(f.penalty), null, null, f.penalty ? `${pct(f.penalty_pct, 2)} выручки · по финотчёту WB` : "по финотчёту WB"),
     kpi("Налоги", f.tax_label && f.tax_label !== "налоги не учитываются" ? money(f.tax) : "—", null, null,
       f.tax_label && f.tax_label !== "налоги не учитываются" ? `${f.tax_pct_profit == null ? "прибыли до налогов нет" : pct(f.tax_pct_profit, 0) + " прибыли"} · ${pct(f.tax_pct_revenue)} выручки`
         : `<a href="#/shop/${id}/settings">укажите режим</a>`),
@@ -447,7 +452,7 @@ function renderDashboard(id) {
     { unit: m[1], digits: m[2] });
   const metricSeg = `<div class="seg wrap">${Object.entries(METRIC).filter(([k]) => k !== "profit" || (owner && !noProfit))
     .map(([k, v]) => `<button class="${k === dashMetric ? "on" : ""}" data-action="dash-metric" data-id="${id}" data-m="${k}">${v[0].split(",")[0]}</button>`).join("")}</div>`;
-  view.innerHTML = shopHead(o, "dashboard", seg) + sales + ads + money_ + stock
+  view.innerHTML = shopHead(o, "dashboard", seg) + sales + ads + money_ + stock + (owner ? '<div id="advice"></div>' : "")
     + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
         ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
     ${sppCard(d, labels)}
@@ -459,6 +464,7 @@ function renderDashboard(id) {
       ${d.products.length > PROD_LIMIT ? `<p style="margin:10px 0 0"><button class="plain small" data-action="dash-all" data-id="${id}">${dashAll ? "Свернуть" : `Показать все ${d.products.length}`}</button></p>` : ""}</section>
     ${owner ? `<div class="grid2">${attentionCard(id, d)}${supplyTeaser(id, d)}</div>` : supplyTeaser(id, d)}`;
   bindCharts();
+  if (owner) loadAdvice(id);
 }
 function sppCard(d, labels) {
   const rows = (d.spp_subjects || []).slice(0, 8);
@@ -503,7 +509,7 @@ function heatCard(id, h) {
 }
 const PCOLS = [["abc", "ABC"], ["article", "Артикул"], ["orders_qty", "Заказы, шт.", 0], ["orders_sum", "Заказы, ₽", 0], ["orders_delta", "Δ к прошл.", 1],
   ["buyout_pct", "Выкуп*", 0], ["spp", "СПП", 1], ["avg_price", "Ср. цена", 0], ["open_count", "Переходы", 0], ["cart_conv", "В корзину", 0],
-  ["order_conv", "В заказ", 0], ["ad_spend", "Реклама, ₽", 0], ["drr", "ДРР", 1], ["profit", "Прибыль, оценка", 0, true],
+  ["order_conv", "В заказ", 0], ["ad_spend", "Реклама, ₽", 0], ["drr", "ДРР", 1], ["profit", "Прибыль, оценка", 0, true], ["penalty", "Штрафы, ₽", 0, true],
   ["stock_wb", "На WB", 0], ["stock_mp", "Свой склад", 0], ["days_left", "Хватит, дн.", 1]];
 const PROD_LIMIT = 25;
 let dashAll = false;
@@ -749,6 +755,7 @@ async function viewSupply(id) {
       <p class="sub" style="margin:6px 0 0">Сколько нужно — считает код: продажи в день за 30 дней × ${p.cover_days} дней минус остаток. Куда — по спросу покупателей в федеральных округах:
         WB с 2026 года не показывает в API свои склады по отдельности, поэтому склад для поставки выбирается в нужном округе. ИИ объясняет и расставляет приоритеты.</p>
       <div id="supplyAdvice" class="ai-text"></div></section>
+    <section id="supplyReqs"></section>
     <section><h2>Где покупают: доля заказов магазина по округам</h2><p>${p.shop_okrugs.map((s) => `<span class="chip gray" title="${esc(s.okrug)}">${esc(okr(s.okrug))} ${pct(s.share, 0)}</span>`).join(" ")}</p>
       <p class="sub">ЦФО — Центральный, ПФО — Приволжский, ЮФО — Южный, СЗФО — Северо-Западный, СФО — Сибирский, УФО — Уральский, СКФО — Северо-Кавказский, ДФО — Дальневосточный.</p></section>
     <section><h2>План по товарам</h2><div class="scroll"><table><tr><th>ABC</th><th>Артикул</th><th class="num">Заказов за 30 дн.</th><th class="num">В день</th><th class="num">На WB</th><th class="num">Свой склад</th>
@@ -761,6 +768,47 @@ async function viewSupply(id) {
         <td class="num">${r.lack ? `<b class="down">${num(r.lack)}</b>` : "—"}</td><td class="wrap mute" style="font-size:12.5px">${best(r)}</td></tr>`).join("")
         || '<tr><td colspan="12" class="mute">Нет данных. Нажмите «Обновить данные».</td></tr>'}</table></div>
       <p class="sub" style="margin-top:10px">Отгрузка на WB ограничена остатком своего склада; если его не хватает — разница в «Произвести». Индекс ×1,5 — в этом округе доля товара в 1,5 раза выше, чем доля всего магазина.</p></section>`;
+  await loadSupplyRequests(id);
+}
+
+const REQ_STATUS = { proposed: ["ждёт подтверждения", "warn"], sent: ["черновик в WB создан", "ok"], rejected: ["отклонена", "gray"], failed: ["WB не принял", "bad"] };
+async function loadSupplyRequests(id) {
+  const box = $("#supplyReqs");
+  if (!box) return;
+  const d = await api(`/sellers/${id}/supply-requests`);
+  const open = d.requests.filter((r) => r.status === "proposed").sort((a, b) => b.qty - a.qty), done = d.requests.filter((r) => r.status !== "proposed").slice(0, 10);
+  const card = (r) => {
+    const edit = r.status === "proposed" && isOwner();
+    const whs = [r.warehouse, ...r.alternatives.map((a) => a.warehouse)].filter(Boolean);
+    const [label, cls] = REQ_STATUS[r.status] || [r.status, "gray"];
+    return `<div class="card" style="box-shadow:none;margin-top:12px" data-req="${r.id}">
+      <div class="between" style="flex-wrap:wrap;gap:8px"><div><b>${esc(r.okrug)}</b> · ${num(r.qty)} шт. <span class="chip ${cls}">${label}</span>
+        ${r.source === "owner" ? '<span class="chip gray">исправлена руководителем</span>' : ""}</div>
+        <div class="mute" style="font-size:12.5px">${dt(r.created_at)}${r.decided_by ? ` · ${esc(r.decided_by)} ${dt(r.decided_at)}` : ""}</div></div>
+      <p class="sub" style="margin:6px 0">${esc(r.reason)}</p>
+      <div style="margin:6px 0">Склад: ${edit && whs.length ? `<select data-f="wh">${whs.map((w) => `<option ${w === r.warehouse ? "selected" : ""}>${esc(w)}</option>`).join("")}</select>`
+        : `<b>${esc(r.warehouse || "выбрать в кабинете")}</b>`}
+        ${r.alternatives.length ? `<span class="mute" style="font-size:12.5px"> · запасные: ${r.alternatives.map((a) => `${esc(a.warehouse)} (${num(a.delivery_base, 0)} ₽ за 1 л)`).join(", ")}</span>` : ""}</div>
+      <div class="scroll"><table><tr><th>Товар</th><th class="num">Штук</th><th>Почему</th></tr>${r.items.map((i) => `<tr><td><a href="#/shop/${id}/product/${i.nm_id}">${esc(i.article || i.nm_id)}</a></td>
+        <td class="num">${edit ? `<input type="number" min="0" step="1" value="${i.qty}" data-nm="${i.nm_id}" style="width:80px">` : num(i.qty)}</td>
+        <td class="wrap mute" style="font-size:12.5px">${esc(i.why || "")}</td></tr>`).join("")}</table></div>
+      ${r.draft_id ? `<p class="sub" style="margin:8px 0 0">Черновик № ${esc(r.draft_id)} — в кабинете WB: «Поставки» → «Черновики». Там выберите склад${r.warehouse ? ` (${esc(r.warehouse)})` : ""}, дату и тип упаковки и запланируйте поставку.</p>` : ""}
+      ${r.error ? `<p class="note" style="margin:8px 0 0">${esc(r.error)}</p>` : ""}
+      ${edit ? `<div class="row" style="gap:8px;margin-top:10px"><button data-action="req-approve" data-id="${r.id}" data-shop="${id}">Подтвердить — создать черновик в WB</button>
+        <button class="ghost" data-action="req-save" data-id="${r.id}" data-shop="${id}">Сохранить правки</button>
+        <button class="plain" data-action="req-reject" data-id="${r.id}" data-shop="${id}">Отклонить</button></div>` : ""}</div>`;
+  };
+  box.innerHTML = `<div class="between"><h2 style="margin:0">Заявки на поставку</h2><button class="ghost" data-action="req-propose" data-id="${id}">Составить заявки</button></div>
+    <p class="sub" style="margin:6px 0 0">Менеджер составляет заявки сам — после совета по поставкам и каждое утро вместе с советами на «Сводке»: товары и штуки по округам покупателей, склад с самой дешёвой логистикой в округе.
+      В WB ничего не уходит, пока руководитель не подтвердит. После подтверждения в кабинете появляется <b>черновик поставки</b>: склад и дату WB даёт выбрать только в кабинете.
+      ${d.dry_run ? "<b>Сейчас включён DRY_RUN</b> — подтверждение не отправит черновик, пока его не выключить." : ""}</p>
+    ${open.map(card).join("") || '<p class="mute">Открытых заявок нет: везти на склады WB сейчас нечего — или нажмите «Составить заявки».</p>'}
+    ${done.length ? `<details style="margin-top:12px"><summary class="mute" style="cursor:pointer">История (${done.length})</summary>${done.map(card).join("")}</details>` : ""}`;
+}
+function reqBody(rid) {
+  const el = document.querySelector(`[data-req="${rid}"]`);
+  return { warehouse: el.querySelector('[data-f="wh"]')?.value || null,
+    items: [...el.querySelectorAll("input[data-nm]")].map((i) => ({ nm_id: Number(i.dataset.nm), qty: Number(i.value) || 0 })) };
 }
 
 const TAX_LABEL = (r, tx) => `${tx.modes[r.mode]}${r.mode === "none" ? "" : " " + num(r.rate, 1) + "%"}${r.vat_rate ? ", НДС " + num(r.vat_rate, 0) + "%" : ""} с ${ruDate(r.valid_from)}`;
@@ -960,6 +1008,211 @@ async function viewSales(id) {
       <p class="mute" style="font-size:13px;margin-bottom:0">Выкуп за 30 дней — грубая оценка: выкупы приходят позже заказов. «Хватит, дн.» — при темпе заказов последних 14 дней.</p></section>`;
 }
 
+/* ---------- бюджеты кампаний ---------- */
+const CAMP_STATUS = { 4: ["готова", "gray"], 9: ["активна", ""], 11: ["пауза", "warn"], 7: ["завершена", "gray"], 8: ["отменена", "gray"] };
+const TOPUP_STATUS = { done: ["пополнено", ""], dry_run: ["режим советов", "gray"], failed: ["ошибка", "warn"] };
+async function viewBudgets(id) {
+  const [o, b] = await Promise.all([loadOverview(id), api(`/sellers/${id}/budgets`)]);
+  const src = (sel) => Object.entries(b.sources).map(([k, v]) => `<option value="${k}" ${Number(k) === sel ? "selected" : ""}>${esc(v)}</option>`).join("");
+  const rows = b.campaigns.map((c) => {
+    const r = c.rule, st = CAMP_STATUS[c.status] || [String(c.status ?? "—"), "gray"], can = [4, 9, 11].includes(c.status);
+    const inp = (k, w = 80) => `<input type="number" min="0" step="100" data-b="${k}" value="${r[k]}" style="width:${w}px" ${can ? "" : "disabled"}>`;
+    return `<tr data-advert="${c.advert_id}"><td><b>${esc(c.name || c.advert_id)}</b><div class="mute" style="font-size:11.5px">${c.advert_id} · товаров ${c.nm_ids.length}</div></td>
+      <td><span class="chip ${st[1]}">${st[0]}</span></td><td class="num">${c.budget == null ? "—" : num(c.budget)}</td><td class="num">${num(c.spend_today)}</td><td class="num">${num(c.topped_today)}</td>
+      <td><label class="switch"><input type="checkbox" data-b="enabled" ${r.enabled ? "checked" : ""} ${can ? "" : "disabled"}><i></i></label></td>
+      <td>${inp("threshold")}</td><td>${inp("amount")}</td><td>${inp("daily_cap")}</td>
+      <td><select data-b="source" ${can ? "" : "disabled"}>${src(r.source)}</select></td>
+      <td><label title="Если кампания на паузе (часто — из-за пустого бюджета), запустить её после пополнения"><input type="checkbox" data-b="start_after" ${r.start_after ? "checked" : ""} ${can ? "" : "disabled"}> запустить</label></td>
+      <td>${can ? `<button class="small" data-action="budget-save" data-id="${id}" data-advert="${c.advert_id}">Сохранить</button>` : ""}</td></tr>`;
+  });
+  const bal = b.balance || {};
+  const logRows = b.log.map((l) => `<tr><td>${when(l.created_at)}</td><td>${l.advert_id}</td><td class="num">${num(l.amount)}</td><td>${esc(b.sources[l.source] || l.source)}</td>
+    <td class="num">${l.budget_before == null ? "—" : num(l.budget_before)} → ${l.budget_after == null ? "—" : num(l.budget_after)}</td>
+    <td><span class="chip ${(TOPUP_STATUS[l.status] || ["", "gray"])[1]}">${(TOPUP_STATUS[l.status] || [l.status])[0]}</span></td><td class="mute" style="font-size:12.5px">${esc(l.error || l.reason || "")}</td></tr>`);
+  view.innerHTML = shopHead(o, "budgets") + `<div class="kpis">${kpi("Счёт", bal.balance == null ? "—" : money(bal.balance), null, null, "пополняете вы")}
+      ${kpi("Баланс", bal.net == null ? "—" : money(bal.net), null, null, "взаиморасчёт из будущих продаж")}${kpi("Бонусы", bal.bonus == null ? "—" : money(bal.bonus))}</div>
+    ${b.error ? `<p class="down">${esc(b.error)}</p>` : ""}
+    <section><h2>Автопополнение</h2>
+      <p class="sub" style="margin:-8px 0 10px">Раз в цикл ставок (около 10 минут) сервис смотрит остаток бюджета кампании. Если он ниже порога — пополняет на порцию, но не больше лимита за сутки (по Москве).
+        Минимальное пополнение WB — ${num(b.min_deposit)} ₽. Оплата с «Баланса» потом приходит в финотчёт как удержание за продвижение — в прибыли она не задваивается.
+        ${b.dry_run ? '<b>Сейчас режим советов (DRY_RUN): деньги не списываются, в журнал пишется, что было бы сделано.</b>' : ""}</p>
+      <div class="scroll"><table><tr><th>Кампания</th><th>Статус</th><th class="num">Бюджет ₽</th><th class="num">Расход сегодня ₽</th><th class="num">Пополнено сегодня ₽</th>
+        <th>Вкл.</th><th>Порог ₽</th><th>Порция ₽</th><th>Лимит в сутки ₽</th><th>Источник</th><th>После пополнения</th><th></th></tr>
+        ${rows.join("") || '<tr><td class="mute" colspan="12">Кампаний нет. Нажмите «Обновить данные».</td></tr>'}</table></div>
+      <p class="mute" style="font-size:13px;margin-bottom:0">Если бюджет пополняет и XWAY, не включайте автопополнение на тех же кампаниях — будут списания с двух сторон.</p></section>
+    <section><h2>Журнал пополнений</h2><div class="scroll"><table><tr><th>Когда</th><th>Кампания</th><th class="num">Сумма ₽</th><th>Источник</th><th class="num">Бюджет до → после</th><th>Итог</th><th>Почему</th></tr>
+      ${logRows.join("") || '<tr><td class="mute" colspan="7">Пополнений ещё не было.</td></tr>'}</table></div></section>`;
+}
+
+/* ---------- советы менеджера на сводке ---------- */
+const VERDICT = { "на склад WB": "", "без разницы": "gray", "свой склад": "warn", "нет данных": "gray" };
+let advAll = false;
+async function loadAdvice(id) {
+  const box = $("#advice"); if (!box) return;
+  const [b, f] = await Promise.all([api(`/sellers/${id}/brief`), api(`/sellers/${id}/fulfillment`)]).catch((e) => [null, null]);
+  if (!b || !$("#advice")) return;
+  const sm = f.summary, pr = f.params;
+  const rows = f.rows.filter((r) => advAll || r.verdict !== "нет данных").slice(0, advAll ? undefined : 15).map((r) => `<tr>
+    <td><a href="#/shop/${id}/product/${r.nm_id}">${esc(r.article || r.nm_id)}</a><div class="mute" style="font-size:11.5px">${esc(r.subject || "")}</div></td>
+    <td class="num">${num(r.per_day, 1)}</td><td class="num">${r.fbs_share == null ? "—" : num(r.fbs_share) + "%"}</td>
+    <td class="num">${r.volume == null ? "—" : num(r.volume, 2)}<div class="mute" style="font-size:11px">${esc(r.volume_source || "")}</div></td>
+    <td class="num" title="${r.parts ? `комиссия ${num(r.parts.commission_fbs)} + логистика ${num(r.parts.logistics_fbs)} + сборка ${num(r.parts.own_fbs)}` : ""}">${num(r.fbs_unit)}${r.logistics_fact != null ? `<div class="mute" style="font-size:11px">факт логист. ${num(r.logistics_fact)}</div>` : ""}</td>
+    <td class="num" title="${r.parts ? `комиссия ${num(r.parts.commission_fbo)} + логистика ${num(r.parts.logistics_fbo)} + хранение ${num(r.parts.storage)} + доставка до WB ${num(r.parts.to_wb)}; дешевле всего — ${r.parts.best_warehouse}` : ""}">${num(r.fbo_unit)}</td>
+    <td class="num ${r.saving_unit > 0 ? "up" : r.saving_unit < 0 ? "down" : ""}">${r.saving_unit == null ? "—" : (r.saving_unit > 0 ? "+" : "") + num(r.saving_unit)}</td>
+    <td class="num">${r.saving_month ? num(Math.max(0, r.saving_month)) : "—"}</td>
+    <td><span class="chip ${VERDICT[r.verdict]}">${esc(r.verdict)}</span>${r.verdict === "на склад WB" && r.ship_to_wb ? `<div style="font-size:12px">везти ${num(r.ship_to_wb)} шт.${r.best_okrugs.length ? " · " + esc(r.best_okrugs.join(", ")) : ""}</div>` : ""}</td>
+    <td class="mute" style="font-size:12px;max-width:340px">${esc(r.why.join("; "))}</td></tr>`);
+  const gaps = [!f.has_tariffs && "тарифов WB (собираются раз в сутки)", !f.has_commissions && "комиссий по категориям",
+    sm.no_volume && `габаритов у ${sm.no_volume} товаров (из замеров WB или карточек — нужен «Контент» в токене)`].filter(Boolean);
+  box.innerHTML = `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">Советы менеджера</h2>
+      <div class="row">${b.created_at ? `<span class="mute" style="font-size:12.5px">${when(b.created_at)} · ${esc(b.model || "")}</span>` : ""}
+      ${b.ai ? `<button class="small ghost" data-action="brief-make" data-id="${id}">${b.text ? "Обновить" : "Получить советы"}</button>` : ""}</div></div>
+    ${b.text ? `<div class="md-text" style="margin-top:10px">${md(b.text)}</div>`
+      : `<p class="mute">${b.ai ? "Советы появляются каждое утро сами; можно получить сейчас." : "ИИ не подключён (LLM_API_KEY) — ниже расчёт без пояснений."}</p>`}
+    <h3 style="margin:20px 0 4px">Свой склад или склад WB</h3>
+    <p class="sub" style="margin:0 0 8px">Расходы на одну проданную штуку по тарифам складов и комиссиям WB по моделям. FBS — со своего склада, FBO — со складов WB (логистика по медианному складу, хранение при запасе ${pr.wb_cover_days} дн.).
+      Скорость доставки со склада WB и рост конверсии в цифрах не учтены — они в пользу FBO. Сейчас со своего склада ${f.fbs_share == null ? "—" : num(f.fbs_share) + "%"} заказов.
+      ${sm.to_wb ? `<b>На склады WB выгодно перенести ${sm.to_wb} товаров: ≈ ${money(sm.saving_month)} в месяц.</b>` : ""}</p>
+    ${gaps.length ? `<p class="note">Для расчёта не хватает: ${gaps.join("; ")}.</p>` : ""}
+    <div class="row" style="align-items:end;margin-bottom:8px">
+      <label>Сборка заказа FBS своими силами, ₽/шт.<input id="fpFbs" type="number" min="0" step="1" value="${pr.fbs_cost_unit}" style="width:120px"></label>
+      <label>Довезти до склада WB, ₽ за литр<input id="fpLiter" type="number" min="0" step="0.5" value="${pr.supply_cost_liter}" style="width:120px"></label>
+      <label>Запас на складах WB, дней<input id="fpCover" type="number" min="7" max="120" value="${pr.wb_cover_days}" style="width:100px"></label>
+      <button class="small plain" data-action="fp-save" data-id="${id}">Пересчитать</button></div>
+    <div class="scroll"><table><tr><th>Товар</th><th class="num">Продаж в день</th><th class="num">Со своего склада</th><th class="num">Объём, л</th>
+      <th class="num">FBS, ₽/шт.</th><th class="num">FBO, ₽/шт.</th><th class="num">Выгода FBO, ₽/шт.</th><th class="num">В месяц, ₽</th><th>Вывод</th><th>Почему</th></tr>
+      ${rows.join("") || '<tr><td colspan="10" class="mute">Нет данных для сравнения.</td></tr>'}</table></div>
+    <p style="margin:8px 0 0"><button class="plain small" data-action="adv-all" data-id="${id}">${advAll ? "Свернуть" : `Показать все ${f.rows.length}`}</button></p></section>`;
+}
+
+/* ---------- изменения WB ---------- */
+let wbTab = "feed", wbImportant = true, wbKind = "", wbFilter = "";
+const IMP_CHIP = { 0: "gray", 1: "gray", 2: "warn", 3: "bad" };
+const dt = (s) => s ? `${s.slice(8, 10)}.${s.slice(5, 7)}.${s.slice(0, 4)}${s.length > 10 ? " " + s.slice(11, 16) : ""}` : "—";
+async function viewFactors(id) {
+  const [o, r] = await Promise.all([loadOverview(id), api(`/sellers/${id}/factors`)]);
+  const extra = isOwner() ? `<button class="ghost" data-action="wb-sync" data-id="${id}">Собрать сейчас</button>
+    ${r.ai ? `<button data-action="factors-learn" data-id="${id}">Сделать выводы</button>` : ""}` : "";
+  const errs = Object.entries(r.errors || {});
+  const pct = (v) => v == null ? "—" : (v > 0 ? "+" : "") + num(v, 0) + " %";
+  const CONF = { "высокая": "ok", "средняя": "", "низкая": "gray", "нет данных": "gray" };
+  const VERD = { "помогает": "ok", "мешает": "bad", "заметно не влияет": "gray", "нет данных": "gray" };
+  const w = r.within.map((f) => `<tr><td><b>${esc(f.title)}</b><div class="mute" style="font-size:12px">${esc(f.a)} против «${esc(f.b)}»</div></td>
+    <td class="num">${f.lift == null ? "—" : `<span class="${f.change_pct > 0 ? "up" : f.change_pct < 0 ? "down" : ""}">${pct(f.change_pct)}</span>`}</td>
+    <td><span class="chip ${VERD[f.verdict] || "gray"}">${esc(f.verdict)}</span></td>
+    <td class="num">${num(f.products)}</td><td class="num">${num(f.days_a)} / ${num(f.days_b)}</td>
+    <td><span class="chip ${CONF[f.confidence] || "gray"}">${esc(f.confidence)}</span></td></tr>`).join("");
+  const fv = (v) => v == null ? "—" : num(v, Math.abs(v) < 10 ? 2 : 0);
+  const a = r.across.map((f) => `<tr><td>${esc(f.title)}</td><td class="num">${f.rho == null ? "—" : num(f.rho, 2)}</td>
+    <td>${f.strength ? esc(f.strength) + (f.direction ? `, ${esc(f.direction)}` : "") : `<span class="mute">${f.products >= 6 ? "товары не различаются" : "мало товаров"}</span>`}</td>
+    <td class="num">${fv(f.leaders)}</td><td class="num">${fv(f.others)}</td><td class="num">${num(f.products)}</td></tr>`).join("");
+  const LV = { 3: "bad", 2: "warn", 1: "gray" };
+  const probs = r.products.filter((p) => p.flags.length);
+  const pr = probs.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a>
+      <div class="mute" style="font-size:11.5px">${esc(p.subject || "")}</div></td><td class="num">${num(p.orders_day, 1)}</td>
+    <td>${p.flags.map((f) => `<div><span class="chip ${LV[f.level]}" style="margin-right:4px">${f.level === 3 ? "срочно" : f.level === 2 ? "важно" : "заметить"}</span>${esc(f.text)}</div>`).join("")}</td></tr>`).join("");
+  const cols = [["orders_day", "Заказов в день", 1], ["conv", "Конверсия, %", 2], ["feedback_rating", "Рейтинг", 1],
+    ["feedbacks", "Оценок за год", 0], ["rating_percentile", "Лучше % категории", 0], ["localization", "Локализация, %", 0],
+    ["wb_days_pct", "Дни на складах WB, %", 0], ["position", "Позиция", 0], ["visibility", "Видимость, %", 0], ["ad_share", "Заказы с рекламы, %", 0]];
+  const all = r.products.slice(0, 60).map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a>${p.shadowed ? ' <span class="chip bad">скрыт</span>' : ""}</td>
+    ${cols.map(([k, , d]) => `<td class="num">${p[k] == null ? "—" : num(p[k], d)}</td>`).join("")}</tr>`).join("");
+  const data = `<p class="sub" style="margin:0">Период ${dt(r.from)} — ${dt(r.to)}. Снимков карточек: ${num(r.snapshot_days)} дн.
+    ${r.has_rating ? "" : "Рейтинг и отзывы ещё не собраны. "}${r.has_search ? "" : "Позиций в поиске нет (нужна подписка «Джем» на WB). "}
+    Снимки копятся с начала сбора: чем дольше работает сервис, тем точнее выводы.</p>`;
+  const learned = r.learned ? `<div class="card" style="box-shadow:none;margin-top:10px"><div class="mute" style="font-size:12.5px;margin-bottom:6px">
+      Выводы ИИ от ${dt(r.learned.at)}${r.learned.model ? " · " + esc(r.learned.model) : ""}</div>${md(r.learned.text || "")}</div>`
+    : `<p class="mute">Выводов ещё нет. ИИ делает их раз в неделю, когда накопится хотя бы 7 дней снимков${isOwner() && r.ai ? ", — или нажмите «Сделать выводы»" : ""}.</p>`;
+  const lessons = r.lessons.length ? `<ul style="margin:6px 0 0;padding-left:18px">${r.lessons.map((n) => `<li>${esc(n.text)}${n.nm_id ? ` <span class="mute">(арт. ${n.nm_id})</span>` : ""}
+      <span class="mute" style="font-size:12px"> — ${dt(n.created_at)}${n.source === "owner" ? ", владелец" : ""}</span></li>`).join("")}</ul>` : "";
+  view.innerHTML = shopHead(o, "factors", extra) + `
+    ${errs.length ? `<p class="note">Не удалось получить: ${errs.map(([k, v]) => `${esc(k)} — ${esc(v)}`).join("; ")}</p>` : ""}
+    <section><h2>Выводы менеджера</h2>${data}${learned}
+      ${lessons ? `<h3 style="margin:16px 0 0">Что менеджер запомнил</h3><p class="sub" style="margin:2px 0 0">Это «выводы из опыта» в памяти: их получает любая модель в чате и советах. Новые данные подтверждают или заменяют их.</p>${lessons}` : ""}</section>
+    <section><h2>Что двигает заказы: сравнение дней одного товара</h2>
+      <p class="sub" style="margin:-8px 0 10px">Для каждого товара сравниваются его же дни: с остатком на складах WB и только со своим складом, дешевле и дороже обычного, с рекламой и без. Заказы каждого товара делятся на его среднее, поэтому товары складываются честно. «+35 %» — в дни из первой группы заказов на 35 % больше. На заказы влияют и сезон, и акции — смотрите на уверенность.</p>
+      <div class="scroll"><table><tr><th>Фактор</th><th class="num">Разница в заказах</th><th>Вывод</th><th class="num">Товаров</th><th class="num">Дней А / Б</th><th>Уверенность</th></tr>${w}</table></div></section>
+    <section><h2>Чем лидеры отличаются от остальных</h2>
+      <p class="sub" style="margin:-8px 0 10px">Связь признака с заказами между товарами (ранговая корреляция от −1 до 1) и медианы у четверти самых продаваемых товаров и остальных. Это связь, а не причина: много отзывов может быть и следствием продаж.</p>
+      <div class="scroll"><table><tr><th>Признак</th><th class="num">Связь</th><th>Сила</th><th class="num">У лидеров</th><th class="num">У остальных</th><th class="num">Товаров</th></tr>${a}</table></div></section>
+    <section><h2>Что мешает товарам</h2>${pr ? `<div class="scroll"><table><tr><th>Товар</th><th class="num">Заказов в день</th><th>Проблемы</th></tr>${pr}</table></div>` : '<p class="mute">Проблем не найдено — или данных ещё мало.</p>'}</section>
+    <section><h2>Товары</h2><div class="scroll"><table><tr><th>Товар</th>${cols.map(([, l]) => `<th class="num">${l}</th>`).join("")}</tr>
+      ${all || `<tr><td colspan="${cols.length + 1}" class="mute">Нет данных о продажах.</td></tr>`}</table></div></section>
+    <section><h2>Что известно о выдаче WB</h2><p class="sub" style="margin:-8px 0 8px">WB не раскрывает формулу. Это гипотезы по данным WB и продавцов — выше они проверяются на вашем магазине.</p>
+      <ul style="margin:0;padding-left:18px">${r.prior.map((t) => `<li style="margin-bottom:4px">${esc(t)}</li>`).join("")}</ul></section>`;
+}
+
+async function viewWbNews(id) {
+  const q = `kind=${wbKind}&important=${wbImportant}`;
+  const [o, ev, t] = await Promise.all([loadOverview(id), api(`/sellers/${id}/wb-events?${q}`), api(`/sellers/${id}/tariffs`)]);
+  const tabs = `<div class="seg">${[["feed", "Лента"], ["tariffs", "Тарифы и комиссии"], ["measure", "Замеры габаритов"]]
+    .map(([k, l]) => `<button class="${k === wbTab ? "on" : ""}" data-action="wb-tab" data-id="${id}" data-t="${k}">${l}</button>`).join("")}</div>`;
+  const extra = isOwner() ? `<button class="ghost" data-action="wb-sync" data-id="${id}">Собрать сейчас</button>` : "";
+  const errs = Object.entries(ev.errors || {});
+  const head = `${errs.length ? `<p class="note">Не удалось получить: ${errs.map(([k, v]) => `${esc(k)} — ${esc(v)}`).join("; ")}</p>` : ""}
+    ${!ev.ai ? '<p class="note">ИИ не подключён (LLM_API_KEY): новости и уведомления показаны без разбора.</p>'
+      : ev.pending ? `<p class="mute" style="font-size:13px">Ждут разбора ИИ: ${num(ev.pending)} — разбираются в часовом цикле.</p>` : ""}`;
+  let body = "";
+  if (wbTab === "feed") {
+    const kinds = `<div class="seg">${[["", "Все источники"], ...Object.entries(ev.kinds)].map(([k, l]) =>
+      `<button class="${k === wbKind ? "on" : ""}" data-action="wb-kind" data-id="${id}" data-k="${k}">${esc(l)}</button>`).join("")}</div>`;
+    const imp = `<div class="seg"><button class="${wbImportant ? "on" : ""}" data-action="wb-imp" data-id="${id}" data-v="1">Важные</button>
+      <button class="${wbImportant ? "" : "on"}" data-action="wb-imp" data-id="${id}" data-v="0">Все</button></div>`;
+    const cards = ev.events.map((e) => `<div style="padding:12px 0;border-bottom:1px solid var(--grid)">
+      <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><span class="mute" style="font-size:12.5px">${dt(e.date)}</span>
+        <span class="chip gray">${esc(ev.kinds[e.kind] || e.kind)}</span>${e.topic ? `<span class="chip">${esc(e.topic)}</span>` : ""}
+        <span class="chip ${IMP_CHIP[e.importance]}">${esc(ev.importance[e.importance])}</span>
+        ${e.relevant === false ? '<span class="chip gray">не про нас</span>' : ""}${e.analyzed ? "" : '<span class="chip gray">ждёт разбора</span>'}
+        ${e.nm_id ? `<a href="#/shop/${id}/product/${e.nm_id}" style="font-size:12.5px">арт. ${e.nm_id}</a>` : ""}</div>
+      <div style="margin:6px 0 4px"><b>${esc(e.title || "Без заголовка")}</b></div>
+      ${e.facts ? `<div>${esc(e.facts)}</div>` : ""}
+      ${e.text && e.text !== e.facts ? `<details style="margin-top:4px"><summary class="mute" style="font-size:13px;cursor:pointer">${e.facts ? "Полный текст" : esc(e.text.slice(0, 160)) + (e.text.length > 160 ? "…" : "")}</summary>
+        <div style="white-space:pre-wrap;font-size:13.5px;margin-top:6px">${esc(e.text)}</div></details>` : ""}
+      ${e.link ? `<a href="${esc(e.link)}" target="_blank" rel="noopener" style="font-size:13px">Открыть в кабинете WB →</a>` : ""}</div>`);
+    body = `<section><div class="between" style="flex-wrap:wrap;gap:8px">${imp}${kinds}</div>
+      <p class="sub" style="margin:10px 0 0">Новости портала продавцов и уведомления кабинета разбирает ИИ: тема, важность, касается ли магазина и суть. Изменения тарифов, комиссий и замеры находит код по данным WB. Всё важное за 90 дней знает ИИ-менеджер.</p>
+      ${cards.join("") || '<p class="mute">Пока ничего нет. Данные собираются раз в час' + (isOwner() ? " — или нажмите «Собрать сейчас»" : "") + ".</p>"}</section>`;
+  } else if (wbTab === "tariffs") {
+    const f = (v, d = 2) => v == null ? "—" : num(v, d);
+    const ch = (r, k) => { const p = r.prev && r.prev[k], v = r[k]; if (p == null || v == null || p === v) return ""; return ` <span class="${v > p ? "down" : "up"}" title="было ${p}">${v > p ? "▲" : "▼"}</span>`; };
+    const nx = (r, k) => r.next && r.next[k] != null && r.next[k] !== r[k] ? `<span class="${r.next[k] > r[k] ? "down" : "up"}">${k === "fbs_coef" ? "FBS" : "FBO"} ${num(r.next[k], 0)}%</span>` : "";
+    const rows = t.warehouses.filter((r) => !wbFilter || r.warehouse.toLowerCase().includes(wbFilter.toLowerCase())).map((r) => `<tr>
+      <td>${esc(r.warehouse)}<div class="mute" style="font-size:11.5px">${esc(r.geo || "")}</div></td>
+      <td class="num">${f(r.fbs_base)}</td><td class="num">${f(r.fbs_liter)}</td><td class="num">${f(r.fbs_coef, 0)}%${ch(r, "fbs_coef")}</td>
+      <td class="num">${f(r.delivery_base)}</td><td class="num">${f(r.delivery_liter)}</td><td class="num">${f(r.delivery_coef, 0)}%${ch(r, "delivery_coef")}</td>
+      <td class="num">${f(r.storage_base)}</td><td class="num">${f(r.storage_liter)}</td><td class="num">${f(r.storage_coef, 0)}%${ch(r, "storage_coef")}</td>
+      ${t.next_day ? `<td class="num">${nx(r, "fbs_coef")} ${nx(r, "delivery_coef")}</td>` : ""}</tr>`);
+    const cm = t.commissions.map((c) => `<tr><td>${esc(c.subject)}<div class="mute" style="font-size:11.5px">${esc(c.parent || "")}</div></td>
+      <td class="num">${f(c.fbs, 1)}</td><td class="num">${f(c.fbw, 1)}</td><td class="num">${f(c.dbs, 1)}</td><td>${dt(c.updated_day)}</td></tr>`);
+    body = `<section><div class="between"><h2 style="margin:0">Тарифы WB для коробов${t.day ? " на " + dt(t.day) : ""}</h2>
+        <input id="wbFilter" placeholder="Найти склад" value="${esc(wbFilter)}" style="width:220px"></div>
+      <p class="sub" style="margin:6px 0 10px">Логистика — за первый литр и каждый следующий, ₽; хранение — в день, ₽. Коэффициент склада уже учтён в ценах.
+        ${t.prev_day ? `▲▼ — изменение к ${dt(t.prev_day)}.` : ""} ${t.next_day ? `<b>WB объявил новые тарифы с ${dt(t.next_day)}</b> — в последней колонке коэффициенты FBS / FBO, если меняются.` : ""}
+        Магазин работает в основном со своего склада, поэтому главное — колонки FBS.</p>
+      <div class="scroll"><table><tr><th>Склад</th><th class="num">FBS, 1 л</th><th class="num">FBS, доп. л</th><th class="num">Коэф. FBS</th>
+        <th class="num">FBO, 1 л</th><th class="num">FBO, доп. л</th><th class="num">Коэф. FBO</th><th class="num">Хранение, 1 л</th><th class="num">доп. л</th><th class="num">Коэф. хран.</th>
+        ${t.next_day ? `<th class="num">С ${dt(t.next_day)}</th>` : ""}</tr>
+        ${rows.join("") || `<tr><td colspan="11" class="mute">Тарифов ещё нет — собираются раз в сутки.</td></tr>`}</table></div></section>
+    <section><h2>Комиссия WB по вашим категориям, %</h2><div class="scroll"><table><tr><th>Категория</th><th class="num">FBS</th><th class="num">FBW (склад WB)</th><th class="num">DBS</th><th>Обновлено</th></tr>
+      ${cm.join("") || '<tr><td colspan="5" class="mute">Нет данных: нужны продажи с категориями и сбор комиссий (раз в сутки).</td></tr>'}</table></div>
+      <p class="mute" style="font-size:13px;margin-bottom:0">Изменение комиссии или тарифа попадает в ленту и в память ИИ-менеджера.</p></section>`;
+  } else {
+    const m = t.measurements.map((r) => `<tr><td>${dt(r.dt)}</td><td><a href="#/shop/${id}/product/${r.nm_id}">${r.nm_id}</a><div class="mute" style="font-size:11.5px">${esc(r.subject || "")}</div></td>
+      <td>${r.kind === "penalty" ? '<span class="chip bad">штраф</span>' : '<span class="chip gray">замер</span>'}</td>
+      <td class="num">${r.volume == null ? "—" : num(r.volume, 2)}<div class="mute" style="font-size:11.5px">${esc(r.dims || "")}</div></td>
+      <td class="num">${r.volume_card == null ? "—" : num(r.volume_card, 2)}<div class="mute" style="font-size:11.5px">${esc(r.dims_card || "")}</div></td>
+      <td class="num">${r.prc_over == null ? "—" : "+" + num(r.prc_over, 1) + "%"}</td>
+      ${isOwner() ? `<td class="num">${r.penalty == null ? "—" : num(r.penalty)}${r.reversal ? `<div class="up" style="font-size:11.5px">сторно ${num(r.reversal)}</div>` : ""}</td>` : ""}
+      <td>${r.is_valid == null ? "" : r.is_valid ? "подтверждён" : "отменён"}</td><td>${r.photo ? `<a href="${esc(r.photo)}" target="_blank" rel="noopener">фото</a>` : ""}</td></tr>`);
+    body = `<section><h2>Замеры габаритов складами WB</h2>
+      <p class="sub" style="margin:-8px 0 10px">Замеры склада и штрафы за занижение габаритов за 90 дней. Если объём по замеру больше, чем в карточке, WB штрафует и считает логистику по повышенному коэффициенту — исправьте габариты в карточке.</p>
+      <div class="scroll"><table><tr><th>Дата</th><th>Артикул WB</th><th>Вид</th><th class="num">По замеру, л</th><th class="num">В карточке, л</th><th class="num">Разница</th>${isOwner() ? '<th class="num">Штраф, ₽</th>' : ""}<th>Статус</th><th></th></tr>
+      ${m.join("") || '<tr><td colspan="9" class="mute">Замеров нет (или ещё не собраны — раз в 6 часов). Нужна категория «Аналитика» в токене.</td></tr>'}</table></div></section>`;
+  }
+  view.innerHTML = shopHead(o, "wbnews", extra) + `<div style="margin-bottom:14px">${tabs}</div>` + head + body;
+  const fi = $("#wbFilter");
+  if (fi) fi.oninput = () => { wbFilter = fi.value; clearTimeout(fi._t); fi._t = setTimeout(async () => { await viewWbNews(id); const n = $("#wbFilter"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 300); };
+}
+
 let finDays = 30;
 async function viewFinance(id) {
   const [o, r] = await Promise.all([loadOverview(id), api(`/sellers/${id}/finance?days=${finDays}`)]);
@@ -967,27 +1220,40 @@ async function viewFinance(id) {
   const per = [7, 30, 90].map((d) => `<button class="small ${d === finDays ? "" : "plain"}" data-action="fin-days" data-id="${id}" data-d="${d}">${d} дней</button>`).join(" ");
   const head = `<tr><th>ABC выручка</th><th>ABC прибыль</th><th>Артикул WB</th><th>Артикул продавца</th><th class="num">Продано, шт.</th>
     <th class="num">Выручка ₽</th><th class="num">К перечислению ₽</th><th class="num">Доля WB %</th><th class="num">Комиссия %</th>
-    <th class="num">Логистика ₽</th><th class="num">Хранение ₽</th><th class="num">Штрафы ₽</th><th class="num">Реклама ₽</th><th class="num">ДРР %</th>
+    <th class="num">Логистика ₽</th><th class="num">Хранение ₽</th><th class="num">Штрафы ₽</th><th class="num">Прочие удержания ₽</th><th class="num">Реклама ₽</th><th class="num">ДРР %</th>
     <th class="num">Себест. ед. ₽</th><th class="num">Прибыль ₽</th><th class="num">на ед. ₽</th><th class="num">Маржа %</th></tr>`;
   const g = (x) => `<span class="chip ${x === "A" ? "" : x === "B" ? "warn" : "gray"}">${x}</span>`;
   const rows = r.products.map((p) => `<tr><td>${g(p.abc_revenue)}</td><td>${g(p.abc_profit)}</td>
     <td><a href="#/shop/${id}/product/${p.nm_id}">${p.nm_id}</a></td><td>${esc(p.article || "—")}</td><td class="num">${num(p.net_qty)}</td>
     <td class="num">${num(p.revenue)}</td><td class="num">${num(p.for_pay)}</td><td class="num">${num(p.wb_fee_pct, 1)}</td><td class="num">${num(p.commission_pct, 1)}</td>
-    <td class="num" title="логистика + возмещение издержек по перевозке">${num(p.logistics + (p.rebill || 0))}</td><td class="num">${num(p.storage)}</td><td class="num">${num(p.penalty + p.deduction)}</td>
+    <td class="num" title="логистика + возмещение издержек по перевозке">${num(p.logistics + (p.rebill || 0))}</td><td class="num">${num(p.storage)}</td><td class="num">${num(p.penalty)}</td><td class="num">${num(p.deduction)}</td>
     <td class="num">${num(p.ads)}</td><td class="num">${num(p.drr_pct, 1)}</td>
     <td class="num">${p.cost_price == null ? `<button class="small plain" data-action="product-settings" data-id="${id}" data-nm="${p.nm_id}">указать</button>` : num(p.cost_price)}</td>
     <td class="num ${p.profit < 0 ? "down" : ""}"><b>${num(p.profit)}</b></td><td class="num">${num(p.profit_per_unit)}</td><td class="num">${num(p.margin_pct, 1)}</td></tr>`);
   view.innerHTML = shopHead(o, "finance") + `<section><div class="between"><h2 style="margin:0">Прибыль за ${r.period.days} дней</h2><div>${per}</div></div>
       <p class="mute" style="font-size:13px">По детальному отчёту WB о реализации. Последний день в отчёте: ${r.period.last_report_day || "отчёта нет"}. WB формирует отчёт раз в неделю, поэтому последние дни могут быть ещё не учтены.</p>
       <div class="tiles">${tile("Выручка, ₽", num(t.revenue))}${tile("К перечислению, ₽", num(t.for_pay))}${tile("Доля WB, ₽", num(t.wb_fee))}
-        ${tile("Логистика, ₽", num(t.logistics + (t.rebill || 0) + (sc.logistics || 0) + (sc.rebill || 0)))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}
+        ${tile("Логистика, ₽", num(t.logistics + (t.rebill || 0) + (sc.logistics || 0) + (sc.rebill || 0)))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}${tile("Штрафы, ₽", num(t.penalty + (sc.penalty || 0)))}
         ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
       ${r.missing_cost.length ? `<p class="down" style="margin-bottom:0">Не указана себестоимость у ${r.missing_cost.length} товаров — их прибыль не посчитана. Нажмите «указать» в таблице.</p>` : ""}
-      ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
+      ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, прочие удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
+    ${deductionsSection(r)}
     ${taxSection(id, r)}
     <section><h2>Товары · ABC по выручке: A ${r.abc_counts.A}, B ${r.abc_counts.B}, C ${r.abc_counts.C}</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
       : '<tr><td class="mute">Отчёта нет. Нажмите «Обновить данные». Нужна категория «Финансы» в токене WB.</td></tr>'}</table></div>
       <p class="mute" style="font-size:13px;margin-bottom:0">A — товары, дающие первые 80 % выручки (прибыли), B — следующие 15 %, C — остальные и убыточные. «Доля WB» — разница между ценой продажи и суммой к перечислению: комиссия вместе с эквайрингом.</p></section>`;
+}
+
+const DED_KIND = { deduction_ads: ["реклама с баланса", "не вычитается: реклама уже взята из статистики кампаний"],
+  deduction_loan: ["кредит / займ WB", "не вычитается: возврат долга, а не расход"], deduction: ["прочее", "вычитается из прибыли"] };
+function deductionsSection(r) {
+  const list = r.deductions || [], t = r.totals;
+  if (!list.length) return "";
+  return `<section><h2>Удержания WB за ${r.period.days} дней</h2>
+    <p class="sub" style="margin:-8px 0 8px">WB складывает в «удержания» и оплату рекламы с баланса, и погашение кредитов, и прочее. Сервис разносит их по названию операции из отчёта.
+      Реклама с баланса ${num(t.deduction_ads || 0)} ₽ и кредит ${num(t.deduction_loan || 0)} ₽ в прибыль не вычитаются. Если вид определён неверно — напишите, поправим правило.</p>
+    <div class="scroll"><table><tr><th>Операция в отчёте WB</th><th>Как учтено</th><th class="num">Сумма, ₽</th></tr>
+    ${list.map((d) => `<tr><td>${esc(d.name)}</td><td title="${esc(DED_KIND[d.kind][1])}"><span class="chip ${d.kind === "deduction" ? "" : "gray"}">${DED_KIND[d.kind][0]}</span></td><td class="num">${num(d.amount)}</td></tr>`).join("")}</table></div></section>`;
 }
 
 function taxSection(id, r) {
@@ -1028,18 +1294,46 @@ function drawScopes(list) {
 
 const chats = {};
 async function viewManager(id) {
-  const o = await loadOverview(id);
-  chats[id] = chats[id] || [];
+  const [o, mem] = await Promise.all([loadOverview(id), api(`/sellers/${id}/memory`)]);
+  if (!chats[id]) chats[id] = await api(`/sellers/${id}/manager/history`).catch(() => []);
   view.innerHTML = shopHead(o, "manager") + `<section><h2>Виртуальный менеджер</h2>
     <p class="mute" style="margin-top:0;font-size:13px">Отвечает по заказам, выкупам, остаткам и рекламе из последнего обновления данных. Только читает: в кабинете ничего не меняет.</p>
-    ${aiReady ? "" : '<p class="down">Не задан OPENROUTER_API_KEY — менеджер не сможет ответить.</p>'}
+    ${aiReady ? "" : '<p class="down">Не задан ключ ИИ (LLM_API_KEY) — менеджер не сможет ответить.</p>'}
     <div class="chat" id="chat"></div>
     <div class="row" style="margin-top:12px"><input id="ask" style="flex:1;min-width:220px" placeholder="Например: что с продажами за неделю и что пополнить?">
       <button data-action="ask-manager" data-id="${id}">Спросить</button></div>
     <div class="row" style="margin-top:8px">${["Как прошла неделя?", "Что скоро закончится на складе?", "Где реклама тратит впустую?", "Какие товары растут, а какие падают?"]
-      .map((q) => `<button class="small plain" data-action="quick-ask" data-id="${id}" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div></section>`;
+      .map((q) => `<button class="small plain" data-action="quick-ask" data-id="${id}" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div></section>
+    ${memorySection(id, mem)}`;
   drawChat(id);
+  const mf = $("#memFile"); if (mf) mf.onchange = () => actions["mem-file"](mf, id);
   $("#ask").onkeydown = (e) => { if (e.key === "Enter") actions["ask-manager"]($('[data-action="ask-manager"]')); };
+}
+const NOTE_CHIP = { decision: "", rule: "warn", fact: "gray", lesson: "gray" };
+function memorySection(id, m) {
+  const own = isOwner();
+  const notes = m.notes.map((n) => `<tr><td><span class="chip ${NOTE_CHIP[n.kind]}">${esc(m.kinds[n.kind] || n.kind)}</span>${n.pinned ? " 📌" : ""}</td>
+    <td>${esc(n.text)}${n.nm_id ? ` <a href="#/shop/${id}/product/${n.nm_id}" class="mute">арт. ${n.nm_id}</a>` : ""}</td>
+    <td class="mute" style="font-size:12.5px;white-space:nowrap">${esc(m.sources[n.source] || n.source)}<br>${when(n.created_at)}</td>
+    ${own ? `<td style="white-space:nowrap"><button class="small plain" data-action="mem-pin" data-id="${id}" data-n="${n.id}" data-p="${n.pinned ? 0 : 1}" title="${n.pinned ? "Открепить" : "Закрепить: всегда передаётся модели первой"}">${n.pinned ? "открепить" : "закрепить"}</button>
+      <button class="small plain" data-action="mem-del" data-id="${id}" data-n="${n.id}">удалить</button></td>` : ""}</tr>`);
+  const log = m.log.slice(0, 15).map((l) => `<details style="padding:6px 0;border-bottom:1px solid var(--grid)"><summary style="cursor:pointer">
+    <span class="mute" style="font-size:12.5px">${when(l.created_at)} · ${esc(m.log_kinds[l.kind] || l.kind)}${l.user ? " · " + esc(l.user) : ""} · ${esc(l.model || "")}</span><br>${esc((l.question || "").slice(0, 200))}</summary>
+    <div style="margin-top:6px">${md(l.answer || "")}</div></details>`);
+  return `<section><div class="between"><h2 style="margin:0">Память менеджера</h2>
+      ${own ? `<div class="row"><button class="small plain" data-action="mem-export" data-id="${id}" data-f="md">Скачать досье (Markdown)</button>
+        <button class="small plain" data-action="mem-export" data-id="${id}" data-f="json">Скачать файл памяти (JSON)</button>
+        <button class="small plain" data-action="mem-import" data-id="${id}">Загрузить файл памяти</button><input type="file" id="memFile" accept=".json" class="hidden"></div>` : ""}</div>
+    <p class="sub" style="margin:6px 0 10px">Опыт менеджера хранится в базе сервиса, а не в модели. Сейчас работает <b>${esc(m.model)}</b>; при смене модели или провайдера (GPT, DeepSeek и др.) новая модель сразу получит эти записи и журнал прошлых советов.
+      После каждого разговора и совета менеджер сам выносит сюда решения, правила и факты — лишнее удалите. Решения и правила владельца модель обязана выполнять.</p>
+    ${own ? `<div class="row" style="margin-bottom:10px"><select id="memKind">${Object.entries(m.kinds).map(([k, v]) => `<option value="${k}" ${k === "decision" ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+      <input id="memText" style="flex:1;min-width:260px" placeholder="Например: XWAY отключили 08.12, все кампании ведёт сервис">
+      <input id="memNm" type="number" placeholder="Артикул WB (необяз.)" style="width:170px">
+      <button data-action="mem-add" data-id="${id}">Запомнить</button></div>` : ""}
+    <div class="scroll"><table><tr><th>Вид</th><th>Запись</th><th>Кто, когда</th>${own ? "<th></th>" : ""}</tr>
+      ${notes.join("") || `<tr><td colspan="4" class="mute">Пока пусто. Записи появятся после разговоров с менеджером${own ? " — или добавьте главное сами" : ""}.</td></tr>`}</table></div>
+    <h3 style="margin:18px 0 6px">Журнал работы ИИ</h3>
+    ${log.join("") || '<p class="mute">Вопросов и советов ещё не было.</p>'}</section>`;
 }
 function drawChat(id) {
   const box = $("#chat");
@@ -1211,6 +1505,27 @@ const actions = {
     const box = $("#supplyAdvice"); box.innerHTML = '<p class="note info">ИИ-менеджер изучает остатки и спрос по регионам — около минуты…</p>';
     try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-top:12px">${md((await api(`/sellers/${btn.dataset.id}/supply-advice?cover=${supplyCover}`, "POST")).text)}</div>`; }
     catch (e) { box.innerHTML = ""; throw e; }
+    await loadSupplyRequests(Number(btn.dataset.id));
+  }); },
+  "req-propose"(btn) { busy(btn, async () => {
+    const r = await api(`/sellers/${btn.dataset.id}/supply-requests/propose`, "POST");
+    await loadSupplyRequests(Number(btn.dataset.id));
+    toast(r.count ? `Заявок: ${r.count}, всего ${num(r.qty)} шт. — ждут подтверждения` : "Везти на склады WB сейчас нечего");
+  }); },
+  "req-save"(btn) { busy(btn, async () => {
+    await api(`/supply-requests/${btn.dataset.id}`, "PUT", reqBody(btn.dataset.id));
+    await loadSupplyRequests(Number(btn.dataset.shop)); toast("Заявка сохранена");
+  }); },
+  "req-approve"(btn) { busy(btn, async () => {
+    if (!confirm("Создать черновик поставки в кабинете WB по этой заявке?")) return;
+    await api(`/supply-requests/${btn.dataset.id}`, "PUT", reqBody(btn.dataset.id));
+    try { await api(`/supply-requests/${btn.dataset.id}/approve`, "POST"); }
+    finally { await loadSupplyRequests(Number(btn.dataset.shop)); }
+    toast("Черновик создан в WB: «Поставки» → «Черновики»");
+  }); },
+  "req-reject"(btn) { busy(btn, async () => {
+    await api(`/supply-requests/${btn.dataset.id}/reject`, "POST");
+    await loadSupplyRequests(Number(btn.dataset.shop)); toast("Заявка отклонена");
   }); },
   async "cost-template"(btn) { await busy(btn, async () => {
     const resp = await fetch(`/api/sellers/${btn.dataset.id}/costs/template`, { headers: { Authorization: "Bearer " + token } });
@@ -1244,6 +1559,66 @@ const actions = {
     const box = $("#drrAdvice"); box.innerHTML = '<p class="note info">ИИ-менеджер изучает экономику товаров — около минуты…</p>';
     try { box.innerHTML = `<div class="card" style="box-shadow:none;margin-bottom:14px">${md((await api(`/sellers/${btn.dataset.id}/drr-advice`, "POST")).text)}</div>`; }
     catch (e) { box.innerHTML = ""; throw e; }
+  }); },
+  async "wb-tab"(btn) { wbTab = btn.dataset.t; await viewWbNews(Number(btn.dataset.id)); },
+  async "wb-kind"(btn) { wbKind = btn.dataset.k; await viewWbNews(Number(btn.dataset.id)); },
+  async "wb-imp"(btn) { wbImportant = btn.dataset.v === "1"; await viewWbNews(Number(btn.dataset.id)); },
+  "wb-sync"(btn) { busy(btn, async () => {
+    const r = await api(`/sellers/${btn.dataset.id}/wb-events/sync`, "POST");
+    toast(r.text);
+  }); },
+  "factors-learn"(btn) { busy(btn, async () => {
+    toast("Менеджер разбирает факторы продаж — до минуты");
+    const r = await api(`/sellers/${btn.dataset.id}/factors/learn`, "POST");
+    await viewFactors(Number(btn.dataset.id));
+    toast(`Готово: новых выводов в памяти — ${r.added}${r.replaced ? `, заменено старых — ${r.replaced}` : ""}`);
+  }); },
+  "brief-make"(btn) { busy(btn, async () => { toast("Менеджер готовит советы — до минуты"); await api(`/sellers/${btn.dataset.id}/brief`, "POST"); await loadAdvice(Number(btn.dataset.id)); }); },
+  "fp-save"(btn) { busy(btn, async () => {
+    await api(`/sellers/${btn.dataset.id}/fulfillment-params`, "PUT", { fbs_cost_unit: Number($("#fpFbs").value) || 0,
+      supply_cost_liter: Number($("#fpLiter").value) || 0, wb_cover_days: Number($("#fpCover").value) || 30 });
+    await loadAdvice(Number(btn.dataset.id));
+  }); },
+  async "adv-all"(btn) { advAll = !advAll; await loadAdvice(Number(btn.dataset.id)); },
+  "mem-add"(btn) { busy(btn, async () => {
+    const text = $("#memText").value.trim(); if (!text) return toast("Напишите, что запомнить");
+    const nm = Number($("#memNm").value) || null;
+    await api(`/sellers/${btn.dataset.id}/memory`, "POST", { kind: $("#memKind").value, text, nm_id: nm });
+    toast("Запомнил"); await viewManager(Number(btn.dataset.id));
+  }); },
+  "mem-del"(btn) { busy(btn, async () => {
+    if (!confirm("Удалить запись из памяти менеджера?")) return;
+    await api(`/sellers/${btn.dataset.id}/memory/${btn.dataset.n}`, "DELETE"); await viewManager(Number(btn.dataset.id));
+  }); },
+  "mem-pin"(btn) { busy(btn, async () => {
+    const m = await api(`/sellers/${btn.dataset.id}/memory`), n = m.notes.find((x) => x.id === Number(btn.dataset.n));
+    await api(`/sellers/${btn.dataset.id}/memory/${n.id}`, "PUT", { kind: n.kind, text: n.text, nm_id: n.nm_id, pinned: btn.dataset.p === "1" });
+    await viewManager(Number(btn.dataset.id));
+  }); },
+  async "mem-export"(el) {
+    const resp = await fetch(`/api/sellers/${el.dataset.id}/memory/export?format=${el.dataset.f}`, { headers: { Authorization: "Bearer " + token } });
+    if (!resp.ok) return toast("Не удалось выгрузить память");
+    const a = document.createElement("a"); a.href = URL.createObjectURL(await resp.blob());
+    a.download = (resp.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "memory." + el.dataset.f; a.click();
+  },
+  "mem-import"() { $("#memFile").click(); },
+  async "mem-file"(input, id) {
+    const file = input.files[0]; if (!file) return;
+    const fd = new FormData(); fd.append("file", file);
+    try {
+      const resp = await fetch(`/api/sellers/${id}/memory/import`, { method: "POST", headers: { Authorization: "Bearer " + token }, body: fd });
+      const r = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(typeof r.detail === "string" ? r.detail : "Ошибка загрузки");
+      toast(`Добавлено записей: ${r.added}`); await viewManager(id);
+    } catch (e) { toast(e.message); } finally { input.value = ""; }
+  },
+  "budget-save"(btn) { busy(btn, async () => {
+    const tr = btn.closest("tr"), v = (k) => tr.querySelector(`[data-b="${k}"]`);
+    await api(`/sellers/${btn.dataset.id}/budgets/${btn.dataset.advert}`, "PUT", {
+      enabled: v("enabled").checked, threshold: Number(v("threshold").value), amount: Number(v("amount").value),
+      daily_cap: Number(v("daily_cap").value), source: Number(v("source").value), start_after: v("start_after").checked });
+    toast(v("enabled").checked ? "Автопополнение включено" : "Сохранено, автопополнение выключено");
+    await viewBudgets(Number(btn.dataset.id));
   }); },
   async "fin-days"(btn) { finDays = Number(btn.dataset.d); await viewFinance(Number(btn.dataset.id)); },
   async "add-user"(btn) { await busy(btn, async () => {
@@ -1452,6 +1827,9 @@ async function render() {
       if (parts[2] === "manager") return await viewManager(id);
       if (parts[2] === "settings" && isOwner()) return await viewSettings(id);
       if (parts[2] === "finance" && isOwner()) return await viewFinance(id);
+      if (parts[2] === "budgets" && isOwner()) return await viewBudgets(id);
+      if (parts[2] === "wb") return await viewWbNews(id);
+      if (parts[2] === "factors") return await viewFactors(id);
       if (parts[2] === "economics" && isOwner()) return await viewEconomics(id);
       if (parts[2] === "ads") return await viewShop(id);
       if (parts[2] === "supply") return await viewSupply(id);

@@ -6,7 +6,7 @@ from sqlalchemy import delete, select
 from . import economics, finance, taxes
 from .cost_history import CostBook
 from .crypto import decrypt
-from .models import AdDay, CostPrice, FinanceDay, TaxRate, Product, RuleRow, SaleDay, Seller
+from .models import AdDay, CostPrice, DeductionDay, FinanceDay, TaxRate, Product, RuleRow, SaleDay, Seller
 from .wb_client import WBClient
 
 HISTORY_DAYS = 90
@@ -19,10 +19,14 @@ async def sync_finance(session, seller: Seller, min_interval_hours: float = 0) -
         return 0
     client = WBClient(decrypt(seller.token_enc), seller.id)
     date_from = (date.today() - timedelta(days=HISTORY_DAYS)).isoformat()
-    rows = finance.report_days(await client.finance_report(date_from, date.today().isoformat()))
+    raw = await client.finance_report(date_from, date.today().isoformat())
+    rows = finance.report_days(raw)
     await session.execute(delete(FinanceDay).where(FinanceDay.seller_id == seller.id))
+    await session.execute(delete(DeductionDay).where(DeductionDay.seller_id == seller.id))
     for r in rows:
         session.add(FinanceDay(seller_id=seller.id, **r))
+    for r in finance.deduction_types(raw):
+        session.add(DeductionDay(seller_id=seller.id, **r))
     await session.commit()
     _last_sync[seller.id] = datetime.now(timezone.utc)
     await update_economics(session, seller.id)
@@ -100,6 +104,13 @@ async def get_report(session, seller_id: int, days: int = 30) -> dict:
         compare.append({**pr, "label": taxes.label(pr), "tax": t["tax"], "vat": t["vat"], "profit": t["profit"],
                         "tax_pct_revenue": t["tax_pct_revenue"], "tax_pct_profit": t["tax_pct_profit"]})
     report["tax_compare"] = compare
+    # удержания по названиям за период: сколько и к какому виду сервис их отнёс
+    kinds: dict[tuple[str, str], float] = {}
+    for d in (await session.scalars(select(DeductionDay).where(
+            DeductionDay.seller_id == seller_id, DeductionDay.day >= since))).all():
+        kinds[(d.name, d.kind)] = kinds.get((d.name, d.kind), 0.0) + d.amount
+    report["deductions"] = sorted(({"name": n, "kind": k, "amount": round(v, 2)} for (n, k), v in kinds.items()),
+                                  key=lambda x: -abs(x["amount"]))
     report["period"] = {"days": days, "from": since, "to": date.today().isoformat(),
                         "last_report_day": max((r["day"] for r in fin), default=None)}
     return report

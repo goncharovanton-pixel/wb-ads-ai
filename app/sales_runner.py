@@ -44,6 +44,9 @@ async def sync_sales(session, seller: Seller) -> int:
     await session.execute(delete(RegionDay).where(RegionDay.seller_id == seller.id, RegionDay.day >= date_from))
     for r in regions:
         session.add(RegionDay(seller_id=seller.id, **r))
+    if funnel:  # снимок дня для факторов продаж: остатки WB и своего склада, локализация, рейтинг
+        from . import factors_runner
+        await factors_runner.save_funnel(session, seller.id, funnel)
     if stock is not None:  # при ошибке оставляем прошлые остатки, а не стираем их
         await session.execute(delete(Stock).where(Stock.seller_id == seller.id))
         for nm_id, s in stock.items():

@@ -107,6 +107,10 @@ class RuleRow(Base):
     min_views: Mapped[int] = mapped_column(Integer, default=3000)
     low_stock_days: Mapped[float] = mapped_column(Float, default=5.0)
     window_days: Mapped[int] = mapped_column(Integer, default=7)  # за сколько дней берём статистику
+    # сравнение своего склада и склада WB (fulfillment.py): свои расходы, которых нет в тарифах WB
+    fbs_cost_unit: Mapped[Optional[float]] = mapped_column(Float, default=0.0, nullable=True)      # сборка заказа FBS, ₽/шт.
+    supply_cost_liter: Mapped[Optional[float]] = mapped_column(Float, default=0.0, nullable=True)  # довезти до склада WB, ₽/л
+    wb_cover_days: Mapped[Optional[int]] = mapped_column(Integer, default=30, nullable=True)       # запас на складах WB, дней
 
 
 class TaxRate(Base):
@@ -160,6 +164,10 @@ class Product(Base):
     min_margin_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     max_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     pack_qty: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # штук в упаковке — для цены за штуку
+    # габариты для логистики: объём упаковки, л, и откуда он — «замер WB» или «карточка»
+    volume_l: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    volume_source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    barcodes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON [{sku, size}] из карточки — для поставок
 
 
 class Competitor(Base):
@@ -222,6 +230,35 @@ class BidChange(Base):
     new_bid: Mapped[float] = mapped_column(Float)
     source: Mapped[str] = mapped_column(String(10))
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class BudgetRule(Base):
+    """Автопополнение бюджета кампании: когда остаток ниже порога — пополнить порцией, не больше лимита в сутки."""
+    __tablename__ = "budget_rules"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    threshold: Mapped[float] = mapped_column(Float, default=500.0)   # пополнить, когда бюджет ниже, ₽
+    amount: Mapped[float] = mapped_column(Float, default=1000.0)     # порция, ₽ (минимум WB — 1000)
+    daily_cap: Mapped[float] = mapped_column(Float, default=3000.0)  # не больше за сутки МСК, ₽
+    source: Mapped[int] = mapped_column(Integer, default=1)          # 0 — счёт, 1 — баланс, 3 — бонусы
+    start_after: Mapped[bool] = mapped_column(Boolean, default=False)  # запустить кампанию с паузы после пополнения
+
+
+class BudgetTopup(Base):
+    """Журнал пополнений: сделанные, пробные (DRY_RUN) и неудачные."""
+    __tablename__ = "budget_topups"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    source: Mapped[int] = mapped_column(Integer)
+    budget_before: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    budget_after: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(10))  # done / dry_run / failed
+    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -346,10 +383,23 @@ class FinanceDay(Base):
     rebill: Mapped[float] = mapped_column(Float, default=0.0)  # возмещение издержек по перевозке
     storage: Mapped[float] = mapped_column(Float, default=0.0)
     penalty: Mapped[float] = mapped_column(Float, default=0.0)
-    deduction: Mapped[float] = mapped_column(Float, default=0.0)
+    deduction: Mapped[float] = mapped_column(Float, default=0.0)  # прочие удержания (входят в прибыль)
+    deduction_ads: Mapped[float] = mapped_column(Float, default=0.0)  # оплата рекламы с баланса (уже в AdDay)
+    deduction_loan: Mapped[float] = mapped_column(Float, default=0.0)  # погашение кредита/займа WB
     acceptance: Mapped[float] = mapped_column(Float, default=0.0)
     commission_pct_sum: Mapped[float] = mapped_column(Float, default=0.0)
     commission_pct_n: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class DeductionDay(Base):
+    """Удержания WB по дням и названиям из отчёта о реализации (bonusTypeName) и вид: реклама, кредит, прочее."""
+    __tablename__ = "deduction_days"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    day: Mapped[str] = mapped_column(String(10))
+    name: Mapped[str] = mapped_column(String(300))
+    kind: Mapped[str] = mapped_column(String(20))
+    amount: Mapped[float] = mapped_column(Float, default=0.0)
 
 
 class AdDay(Base):
@@ -385,6 +435,33 @@ class FunnelDay(Base):
     wishlist: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class ProductDay(Base):
+    """Снимок карточки за день (МСК) — для поиска причин продаж (app/factors.py): остатки на складах WB и своём,
+    локализация (доля заказов со склада в регионе покупателя — скорость доставки), рейтинг и отзывы, скрыт ли
+    товар из каталога, позиция и видимость в поиске (отчёт «Поисковые запросы», только с подпиской «Джем»).
+    Поля, которых в этот день не было, — None."""
+    __tablename__ = "product_days"
+    __table_args__ = (UniqueConstraint("seller_id", "nm_id", "day"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    wb_stock: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    mp_stock: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    localization: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # %, за 7 дней
+    rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # рейтинг карточки
+    feedback_rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # по отзывам
+    feedbacks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # оценок за год
+    rating_percentile: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # % товаров предмета с рейтингом ниже
+    shadowed: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)  # скрыт из каталога
+    position: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # средняя позиция в поиске
+    visibility: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # % видимости в поиске
+    search_opens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    search_carts: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    search_orders: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    advertised: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)  # в продвижении в поиске
+
+
 class RegionDay(Base):
     """Заказы товара по региону покупателя за день (из /supplier/orders)."""
     __tablename__ = "region_days"
@@ -397,3 +474,149 @@ class RegionDay(Base):
     orders_qty: Mapped[int] = mapped_column(Integer, default=0)
     orders_sum: Mapped[float] = mapped_column(Float, default=0.0)
     fbs_qty: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class WbEvent(Base):
+    """Лента изменений WB: новости портала, уведомления кабинета и события, которые нашёл код
+    (тарифы, комиссии, замеры, штрафы за габариты).
+
+    kind: news / notice / tariff / commission / measure / penalty. importance: 0 — шум, 1 — к сведению,
+    2 — важно, 3 — срочно. relevant — касается ли этого магазина (решает ИИ, для событий кода — True).
+    facts — суть для владельца и ИИ-менеджера: что меняется, с какой даты, какие цифры.
+    """
+    __tablename__ = "wb_events"
+    __table_args__ = (UniqueConstraint("seller_id", "kind", "ext_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(12))
+    ext_id: Mapped[str] = mapped_column(String(80))
+    date: Mapped[str] = mapped_column(String(25))  # ISO, время МСК
+    title: Mapped[str] = mapped_column(Text, default="")
+    text: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    link: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    nm_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    topic: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    importance: Mapped[int] = mapped_column(Integer, default=1)
+    relevant: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    facts: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    analyzed: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class TariffWarehouse(Base):
+    """Тарифы WB для коробов по складу на день (₽; коэффициенты — %, уже учтены в ценах).
+    Хранится история по дням, чтобы видеть изменения; day в будущем — объявленный следующий тариф."""
+    __tablename__ = "tariff_warehouses"
+    __table_args__ = (UniqueConstraint("seller_id", "day", "warehouse"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    day: Mapped[str] = mapped_column(String(10), index=True)
+    warehouse: Mapped[str] = mapped_column(String(200))
+    geo: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    delivery_base: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # логистика FBO, первый литр
+    delivery_liter: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # доп. литр
+    delivery_coef: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    fbs_base: Mapped[Optional[float]] = mapped_column(Float, nullable=True)        # логистика FBS, первый литр
+    fbs_liter: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    fbs_coef: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    storage_base: Mapped[Optional[float]] = mapped_column(Float, nullable=True)    # хранение в день, первый литр
+    storage_liter: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    storage_coef: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+
+class CommissionRate(Base):
+    """Комиссия WB по предмету (категории) и модели продаж, % — последняя известная."""
+    __tablename__ = "commission_rates"
+    __table_args__ = (UniqueConstraint("seller_id", "subject_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    subject_id: Mapped[int] = mapped_column(Integer)
+    subject: Mapped[str] = mapped_column(String(200))
+    parent: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    fbs: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # Маркетплейс (FBS)
+    fbw: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # Склад WB (FBW)
+    dbs: Mapped[Optional[float]] = mapped_column(Float, nullable=True)   # Витрина (DBS) и Деливери WB
+    edbs: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    pickup: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    booking: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    updated_day: Mapped[str] = mapped_column(String(10))
+
+
+class Measurement(Base):
+    """Замер габаритов товара складом WB (kind=warehouse) или штраф за занижение габаритов (kind=penalty)."""
+    __tablename__ = "measurements"
+    __table_args__ = (UniqueConstraint("seller_id", "kind", "dim_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))
+    dim_id: Mapped[int] = mapped_column(BigInteger)
+    nm_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    subject: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    dt: Mapped[str] = mapped_column(String(25))
+    volume: Mapped[Optional[float]] = mapped_column(Float, nullable=True)       # по замеру, л
+    dims: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)      # Д×Ш×В по замеру, см
+    volume_card: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # по карточке, л
+    dims_card: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    prc_over: Mapped[Optional[float]] = mapped_column(Float, nullable=True)     # разница, %
+    penalty: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    reversal: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    is_valid: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    coef_from: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
+    coef_to: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
+    photo: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class SupplyRequest(Base):
+    """Заявка на поставку на склад WB: менеджер (код по плану поставок) предлагает, руководитель подтверждает,
+    и только тогда в кабинете WB создаётся черновик поставки с товарами (API «Поставки»). Склад и дату WB
+    выбирают при планировании поставки в кабинете: в API черновика их нет, поэтому склад здесь — рекомендация.
+
+    status: proposed — предложена; sent — черновик создан в WB; rejected — отклонена; failed — WB не принял."""
+    __tablename__ = "supply_requests"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(10), default="proposed")
+    okrug: Mapped[str] = mapped_column(String(100), default="")
+    warehouse: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)  # рекомендованный склад
+    alternatives: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON: другие склады округа
+    items: Mapped[str] = mapped_column(Text, default="[]")  # JSON [{nm_id, article, qty, why}]
+    reason: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(10), default="ai")  # ai / owner
+    draft_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    decided_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AiLog(Base):
+    """Журнал работы ИИ: каждый вопрос к менеджеру и каждый совет (ДРР, поставки, цены, реклама) — с ответом
+    и моделью. Не зависит от провайдера: при смене модели новая видит, что делал менеджер раньше."""
+    __tablename__ = "ai_log"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20))  # chat / drr / supply / pricing / ads
+    user: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    question: Mapped[str] = mapped_column(Text, default="")
+    answer: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class MemoryNote(Base):
+    """Долгая память ИИ-менеджера: факты о магазине, решения и договорённости владельца, правила, выводы.
+
+    source: owner — записал владелец, ai — менеджер вынес из разговора или совета (владелец может удалить),
+    import — перенесено из файла памяти. pinned — всегда передаётся модели первой.
+    """
+    __tablename__ = "memory_notes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(12), default="fact")  # fact / decision / rule / lesson
+    text: Mapped[str] = mapped_column(Text)
+    nm_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    source: Mapped[str] = mapped_column(String(10), default="owner")
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    log_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # из какого разговора
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

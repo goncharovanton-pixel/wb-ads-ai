@@ -12,6 +12,8 @@ from typing import Optional
 
 import httpx
 
+from .config import settings
+
 BASE = "https://advert-api.wildberries.ru"
 
 # имя -> (HTTP-метод, путь, минимальная пауза между запросами в секундах)
@@ -21,6 +23,12 @@ ENDPOINTS = {
     "fullstats": ("GET",   "/adv/v3/fullstats",         21.0),
     "min_bids":  ("POST",  "/api/advert/v1/bids/min",   3.5),
     "set_bids":  ("PATCH", "/api/advert/v1/bids",       0.25),
+    # финансы рекламы (спецификация WB 08-promotion, 12.2026). Старый GET /adv/v1/budget убран (404),
+    # остатки бюджетов теперь POST /api/advert/v2/budget, до 50 кампаний, 20 запросов в минуту
+    "balance":   ("GET",   "/adv/v1/balance",           1.0),
+    "budgets":   ("POST",  "/api/advert/v2/budget",     3.0),
+    "deposit":   ("POST",  "/adv/v1/budget/deposit",    1.0),
+    "start":     ("GET",   "/adv/v0/start",             0.25),
     # продажи: API «Статистика», 1 запрос в минуту на метод
     "st_orders": ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/orders", 61.0),
     "st_sales":  ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/sales",  61.0),
@@ -33,6 +41,28 @@ ENDPOINTS = {
     "funnel_hist": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v3/sales-funnel/products/history", 20.5),
     # детальный отчёт о реализации (новая версия, старая v5 отключена WB)
     "fin_detailed": ("POST", "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed", 61.0),
+    # новости и уведомления портала продавцов (API «Общее»), 1 запрос в минуту
+    "news":        ("GET", "https://common-api.wildberries.ru/api/communications/v2/news", 61.0),
+    "notices":     ("GET", "https://common-api.wildberries.ru/api/communications/v1/notifications", 61.0),
+    # тарифы: короба (логистика и хранение по складам) — 60/мин, комиссии по категориям — 1/мин
+    "tariff_box":  ("GET", "https://common-api.wildberries.ru/api/v1/tariffs/box", 1.0),
+    "tariff_comm": ("GET", "https://common-api.wildberries.ru/api/v1/tariffs/commission", 61.0),
+    # замеры габаритов (отчёты «Аналитики»): замеры склада и штрафы за занижение габаритов, 1/мин каждый
+    "measure_wh":  ("GET", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/warehouse-measurements", 61.0),
+    "measure_pen": ("GET", "https://seller-analytics-api.wildberries.ru/api/analytics/v1/measurement-penalties", 61.0),
+    # карточки товаров (API «Контент»): габариты упаковки, 100 запросов в минуту
+    "cards":       ("POST", "https://content-api.wildberries.ru/content/v2/get/cards/list", 0.7),
+    # оценки товаров (рейтинг, отзывы, скрыт ли из каталога) и отчёт «Поисковые запросы по вашим товарам»
+    # (позиция, видимость, переходы из поиска; только с подпиской «Джем»). Оба — 3 запроса в минуту
+    "item_rating": ("POST", "https://seller-analytics-api.wildberries.ru/api/analytics/v2/item-rating", 20.5),
+    "search_items": ("POST", "https://seller-analytics-api.wildberries.ru/api/v2/search-report/table/details", 20.5),
+    # черновики поставок FBW (категория «Поставки», персональный или сервисный токен), 30 запросов в минуту.
+    # Склад и дату WB выбирают при планировании поставки в кабинете: в черновике их нет
+    "drafts":       ("GET",    "https://supplies-api.wildberries.ru/api/supplies/v1/drafts", 2.1),
+    "draft_create": ("POST",   "https://supplies-api.wildberries.ru/api/supplies/v1/drafts", 2.1),
+    "draft_items":  ("GET",    "https://supplies-api.wildberries.ru/api/supplies/v1/drafts/{id}/items", 2.1),
+    "draft_add":    ("POST",   "https://supplies-api.wildberries.ru/api/supplies/v1/drafts/{id}/items", 2.1),
+    "draft_delete": ("DELETE", "https://supplies-api.wildberries.ru/api/supplies/v1/drafts/{id}", 2.1),
     # поисковые кластеры
     "nq_stats":     ("POST", "/adv/v0/normquery/stats",     6.5),
     "nq_get_minus": ("POST", "/adv/v0/normquery/get-minus", 0.5),
@@ -41,7 +71,15 @@ ENDPOINTS = {
 
 
 # методы с общим лимитом: ждём по группе, а не по методу
-LIMIT_GROUP = {"st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics"}
+LIMIT_GROUP = {"drafts": "drafts", "draft_create": "drafts", "draft_items": "drafts", "draft_add": "drafts",
+               "draft_delete": "drafts",
+               "st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics",
+               "item_rating": "analytics", "search_items": "analytics"}
+
+
+def _proxy():
+    """Посредник для запросов к WB (WB_PROXY), если задан."""
+    return settings.wb_proxy or None
 
 
 class WBError(Exception):
@@ -88,9 +126,11 @@ class WBClient:
         self._headers = {"Authorization": token}
         self._limiter = _limiters.setdefault(seller_id, _Limiter())
 
-    async def _call(self, name: str, *, params=None, json=None):
+    async def _call(self, name: str, *, params=None, json=None, path_args: Optional[dict] = None):
         method, path, interval = ENDPOINTS[name]
-        async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30) as http:
+        if path_args:
+            path = path.format(**path_args)
+        async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30, proxy=_proxy()) as http:
             for attempt in range(4):
                 await self._limiter.wait(LIMIT_GROUP.get(name, name), interval)
                 resp = await http.request(method, path, params=params, json=json)
@@ -134,6 +174,90 @@ class WBClient:
             "nm_bids": [{"nm_id": nm_id, "bid_kopecks": int(round(rub * 100)),
                          "placement": placement}]}]})
 
+    # ---- бюджеты кампаний ----
+
+    async def balance(self) -> dict:
+        """{"balance": счёт, "net": баланс (взаиморасчёт из будущих продаж), "bonus": бонусы, "cashbacks": [...]}, ₽."""
+        return await self._call("balance") or {}
+
+    async def budgets(self, ids: list[int]) -> dict[int, float]:
+        """Остаток бюджета кампаний в ₽ (только статусы 4, 9, 11)."""
+        out = {}
+        for part in _chunks(ids, 50):
+            data = await self._call("budgets", json={"advertIds": part}) or {}
+            for a in data.get("adverts") or []:
+                out[int(a["advertId"])] = float(a.get("total") or 0)
+        return out
+
+    async def deposit(self, advert_id: int, rub: int, source: int) -> Optional[float]:
+        """Пополняет бюджет кампании. source: 0 — счёт, 1 — баланс, 3 — бонусы. Минимум WB — 1000 ₽.
+        Возвращает новый бюджет кампании."""
+        data = await self._call("deposit", params={"id": advert_id},
+                                json={"sum": int(rub), "type": int(source), "return": True}) or {}
+        return float(data["total"]) if data.get("total") is not None else None
+
+    async def start(self, advert_id: int):
+        """Запуск кампании в статусе 4 (готова) или 11 (пауза)."""
+        await self._call("start", params={"id": advert_id})
+
+    # ---- новости, уведомления, тарифы, замеры ----
+
+    async def news(self, date_from: str = "", from_id: int = 0) -> list[dict]:
+        """Новости портала продавцов (до 100 за запрос): с даты YYYY-MM-DD или начиная с ID новости."""
+        params = {"fromID": from_id} if from_id else {"from": date_from}
+        return _rows(await self._call("news", params=params))
+
+    async def notifications(self, limit: int = 100) -> list[dict]:
+        """Уведомления кабинета, новые сверху. Только персональный или сервисный токен, только продавцы из РФ."""
+        return _rows(await self._call("notices", params={"limit": limit, "timezone": "Europe/Moscow"}))
+
+    async def tariffs_box(self, day: str) -> dict:
+        """Тарифы для коробов на дату: {"dtNextBox", "dtTillMax", "warehouseList": [...]}."""
+        data = await self._call("tariff_box", params={"date": day}) or {}
+        return ((data.get("response") or {}).get("data")) or data.get("data") or {}
+
+    async def commissions(self) -> list[dict]:
+        """Комиссия WB по предметам и моделям продаж, %."""
+        data = await self._call("tariff_comm", params={"locale": "ru"}) or {}
+        return data.get("report") or []
+
+    async def _report(self, name: str, date_from: str, date_to: str, page: int = 1000, max_pages: int = 10) -> list[dict]:
+        out = []
+        for i in range(max_pages):
+            data = await self._call(name, params={"dateFrom": date_from, "dateTo": date_to,
+                                                  "limit": page, "offset": i * page}) or {}
+            part = (data.get("data") or {}).get("reports") or []
+            out += part
+            if len(part) < page:
+                break
+        return out
+
+    async def warehouse_measurements(self, date_from: str, date_to: str) -> list[dict]:
+        """Замеры габаритов товаров на складах WB (даты в RFC3339)."""
+        return await self._report("measure_wh", date_from, date_to)
+
+    async def measurement_penalties(self, date_from: str, date_to: str) -> list[dict]:
+        """Удержания за занижение габаритов: замер склада против габаритов карточки, сумма штрафа."""
+        return await self._report("measure_pen", date_from, date_to)
+
+    async def cards_dimensions(self, max_pages: int = 50) -> dict[int, dict]:
+        """Габариты упаковки (см) и штрихкоды из карточек (API «Контент»): {nmID: {length, width, height, subject, skus}}."""
+        out, cursor = {}, {"limit": 100}
+        for _ in range(max_pages):
+            data = await self._call("cards", json={"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}}) or {}
+            cards = data.get("cards") or []
+            for c in cards:
+                d = c.get("dimensions") or {}
+                out[int(c["nmID"])] = {"length": d.get("length"), "width": d.get("width"), "height": d.get("height"),
+                                       "subject": c.get("subjectName"),
+                                       "skus": [{"sku": str(sku), "size": z.get("techSize") or z.get("wbSize") or ""}
+                                                for z in c.get("sizes") or [] for sku in z.get("skus") or []]}
+            cur = data.get("cursor") or {}
+            if len(cards) < 100 or not cur.get("nmID"):
+                break
+            cursor = {"limit": 100, "updatedAt": cur.get("updatedAt"), "nmID": cur.get("nmID")}
+        return out
+
     # ---- продажи и остатки (нужна категория «Статистика» в том же токене) ----
 
     async def stat_orders(self, date_from: str) -> list[dict]:
@@ -175,6 +299,51 @@ class WBClient:
             out += await self._call("funnel_hist", json={"selectedPeriod": {"start": start, "end": end},
                                                          "nmIds": part, "aggregationLevel": "day"}) or []
         return out
+
+    async def item_rating(self, start: str, end: str, page: int = 1000, max_pages: int = 10) -> list[dict]:
+        """Оценки товаров за период: рейтинг карточки и по отзывам, перцентиль в предмете, число оценок, скрыт ли."""
+        out = []
+        for i in range(max_pages):
+            data = await self._call("item_rating", json={"currentPeriod": {"start": start, "end": end},
+                                                         "limit": page, "offset": i * page}) or {}
+            part = (data.get("data") or {}).get("items") or []
+            out += part
+            if len(part) < page:
+                break
+        return out
+
+    async def search_items(self, nm_ids: list[int], start: str, end: str, page: int = 1000) -> list[dict]:
+        """Позиция, видимость и переходы из поиска по товарам за период (нужна подписка «Джем»)."""
+        out = []
+        for part in _chunks(nm_ids, page):
+            data = await self._call("search_items", json={
+                "currentPeriod": {"start": start, "end": end}, "nmIds": part, "positionCluster": "all",
+                "orderBy": {"field": "avgPosition", "mode": "asc"}, "includeSubstitutedSKUs": True,
+                "includeSearchTexts": True, "limit": page, "offset": 0}) or {}
+            out += (data.get("data") or {}).get("products") or []
+        return out
+
+    # ---- черновики поставок (категория «Поставки») ----
+
+    async def drafts(self, limit: int = 50) -> dict:
+        return await self._call("drafts", params={"limit": limit, "offset": 0, "sort": "createdDt", "order": "desc"}) or {}
+
+    async def draft_create(self) -> str:
+        data = await self._call("draft_create") or {}
+        if not data.get("draftId"):
+            raise WBError(f"WB не вернул номер черновика: {str(data)[:200]}")
+        return str(data["draftId"])
+
+    async def draft_add(self, draft_id: str, items: list[dict]) -> list[dict]:
+        """items: [{sku, quantity}]. Атомарно: при ошибке в любом штрихкоде WB не добавит ничего и вернёт ошибки."""
+        data = await self._call("draft_add", path_args={"id": draft_id}, json={"items": items}) or {}
+        return data.get("results") or []
+
+    async def draft_items(self, draft_id: str) -> dict:
+        return await self._call("draft_items", path_args={"id": draft_id}) or {}
+
+    async def draft_delete(self, draft_id: str):
+        await self._call("draft_delete", path_args={"id": draft_id})
 
     # ---- финансы (нужна категория «Финансы» в токене) ----
 
@@ -225,6 +394,7 @@ SCOPES = {
     "analytics": ("Аналитика", "https://seller-analytics-api.wildberries.ru/ping", "воронка, остатки своего склада", True),
     "finance": ("Финансы", "https://finance-api.wildberries.ru/ping", "отчёт о реализации, прибыль", True),
     "content": ("Контент", "https://content-api.wildberries.ru/ping", "характеристики карточек для подбора конкурентов", False),
+    "supplies": ("Поставки", "https://supplies-api.wildberries.ru/ping", "черновики поставок на склады WB", False),
     "prices": ("Цены и скидки", "https://discounts-prices-api.wildberries.ru/ping", "видеть и менять цену", False),
     "feedbacks": ("Вопросы и отзывы", "https://feedbacks-api.wildberries.ru/ping", "ответы ИИ на отзывы и вопросы", False),
     "chat": ("Чат с покупателями", "https://buyer-chat-api.wildberries.ru/ping", "ответы ИИ в чатах", False),
@@ -242,7 +412,7 @@ async def check_scopes(token: str) -> dict:
 
     async def one(url):
         try:
-            async with httpx.AsyncClient(timeout=15) as http:
+            async with httpx.AsyncClient(timeout=15, proxy=_proxy()) as http:
                 r = await http.get(url, headers={"Authorization": token})
             return True if r.status_code == 200 else False if r.status_code in (401, 403) else None
         except httpx.HTTPError:
@@ -254,7 +424,7 @@ async def check_scopes(token: str) -> dict:
 
 async def card(token: str, nm_id: int) -> Optional[dict]:
     """Карточка своего товара (API «Контент»): название, предмет, характеристики, габариты. None — нет доступа."""
-    async with httpx.AsyncClient(timeout=30) as http:
+    async with httpx.AsyncClient(timeout=30, proxy=_proxy()) as http:
         r = await http.post("https://content-api.wildberries.ru/content/v2/get/cards/list", headers={"Authorization": token},
                             json={"settings": {"cursor": {"limit": 10}, "filter": {"textSearch": str(nm_id), "withPhoto": -1}}})
     if r.status_code != 200:

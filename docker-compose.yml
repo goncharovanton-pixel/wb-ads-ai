@@ -1,24 +1,54 @@
+# Сервер в РФ: сайт открывается из России без VPN, исходящие запросы к ИИ (OpenRouter) идут через
+# сервер-посредник за границей (SSH-туннель, сервис tunnel). Подробно — docs/deploy.md.
+#
+#   docker compose up -d --build                      # без посредника
+#   docker compose --profile tunnel up -d --build     # с посредником (LLM_PROXY=socks5://tunnel:1080)
 services:
-  db:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: wbads
-      POSTGRES_USER: wbads
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    restart: unless-stopped
-
   app:
     build: .
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://wbads:${POSTGRES_PASSWORD}@db:5432/wbads
-    depends_on:
-      - db
-    ports:
-      - "127.0.0.1:8000:8000"   # наружу выпускайте только через HTTPS-прокси (nginx, Caddy)
+      # база SQLite в ./data на сервере: туда же копируется база с Mac, там же копии (backups)
+      DATABASE_URL: sqlite+aiosqlite:////srv/data/wbads.db
+      BACKUP_DIR: /srv/data/backups
+    volumes:
+      - ./data:/srv/data
+    expose:
+      - "8000"
     restart: unless-stopped
 
+  # HTTPS: Caddy сам получает сертификат Let's Encrypt для домена из SITE_ADDRESS.
+  # Без домена — SITE_ADDRESS=:80 (только http, пароль идёт открытым текстом — лучше завести домен).
+  caddy:
+    image: caddy:2
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+    restart: unless-stopped
+
+  # SSH-туннель до сервера-посредника: SOCKS5 на tunnel:1080 внутри docker-сети (наружу не открыт).
+  # На посреднике ничего ставить не нужно — только SSH-доступ по ключу.
+  tunnel:
+    profiles: ["tunnel"]
+    build: ./deploy/tunnel
+    environment:
+      PROXY_HOST: ${PROXY_HOST:-}
+      PROXY_USER: ${PROXY_USER:-root}
+      PROXY_PORT: ${PROXY_SSH_PORT:-22}
+    volumes:
+      - ./deploy/tunnel/key:/key/id:ro
+    expose:
+      - "1080"
+    restart: always
+
 volumes:
-  pgdata:
+  caddy_data:
+  caddy_config:

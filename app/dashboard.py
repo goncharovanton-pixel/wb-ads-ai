@@ -141,9 +141,9 @@ def revenue_structure(totals: dict, shop_costs: dict) -> dict:
         ("logistics", "Логистика", (totals.get("logistics") or 0) + (totals.get("rebill") or 0)
          + (sc.get("logistics") or 0) + (sc.get("rebill") or 0)),
         ("ads", "Реклама", totals.get("ads") or 0),
-        ("other", "Хранение, приёмка, штрафы", sum((totals.get(k) or 0) + (sc.get(k) or 0)
-                                                   for k in ("storage", "acceptance", "penalty"))),
-        ("deduction", "Удержания WB", (totals.get("deduction") or 0) + (sc.get("deduction") or 0)),
+        ("other", "Хранение и приёмка", sum((totals.get(k) or 0) + (sc.get(k) or 0) for k in ("storage", "acceptance"))),
+        ("penalty", "Штрафы", (totals.get("penalty") or 0) + (sc.get("penalty") or 0)),
+        ("deduction", "Прочие удержания WB", (totals.get("deduction") or 0) + (sc.get("deduction") or 0)),
         ("tax", "Налоги", totals.get("tax") or 0),
     ]
     spent = sum(v for _, _, v in parts)
@@ -152,7 +152,10 @@ def revenue_structure(totals: dict, shop_costs: dict) -> dict:
     profit = revenue - spent
     rows.append({"key": "profit", "label": "Прибыль" if profit >= 0 else "Убыток", "value": round(profit, 2),
                  "pct": round(profit / revenue * 100, 1) if revenue else None})
-    return {"revenue": round(revenue, 2), "rows": rows}
+    # не расходы: реклама с баланса уже в «Рекламе», погашение кредита WB — возврат долга
+    return {"revenue": round(revenue, 2), "rows": rows,
+            "deduction_ads": round(totals.get("deduction_ads") or 0, 2),
+            "deduction_loan": round(totals.get("deduction_loan") or 0, 2)}
 
 
 def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margins: dict, stocks: dict[int, dict],
