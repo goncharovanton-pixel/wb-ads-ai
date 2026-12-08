@@ -1,0 +1,9 @@
+{$SITE_ADDRESS} {
+	encode gzip
+	reverse_proxy app:8000 {
+		# ответы ИИ бывают долгими
+		transport http {
+			read_timeout 300s
+		}
+	}
+}

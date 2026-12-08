@@ -23,6 +23,11 @@ class Settings:
     # ИИ-советник через OpenRouter (необязательно). Название модели — как на openrouter.ai/models
     llm_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
     llm_model: str = os.getenv("LLM_MODEL", "anthropic/claude-opus-5.5")
+    # Сервер-посредник для исходящих запросов (сервер в РФ: OpenRouter и Anthropic не работают с российских адресов).
+    # Например socks5://tunnel:1080 (SSH-туннель из docker-compose) или http://user:pass@host:3128. Пусто — напрямую.
+    llm_proxy: str = os.getenv("LLM_PROXY", "")
+    # То же для API WB — обычно не нужно (WB доступен из РФ); нужно, если сервер за границей и WB отвечает 403
+    wb_proxy: str = os.getenv("WB_PROXY", "")
 
 
 settings = Settings()

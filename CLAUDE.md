@@ -49,6 +49,11 @@
 - `app/sales.py` — сводка продаж; `app/manager.py`, `app/llm.py` — чат через OpenRouter (Claude).
 - `app/auth.py` — роли owner/manager. Менеджеру сервер не отдаёт margin, cost_price и финансы.
 
+## Сервер
+`docker-compose.yml`: app (SQLite в `./data`), caddy (HTTPS, `SITE_ADDRESS`), tunnel (профиль `tunnel`: SSH-туннель
+SOCKS5 до посредника за границей). Сервер в РФ; ИИ ходит через `LLM_PROXY`, WB — напрямую (`WB_PROXY` при нужде).
+Инструкция — `docs/deploy.md`.
+
 ## Документы
 - `docs/product.md` — решения по продукту, позиционирование, цены рынка, что есть и чего нет в API WB.
 - `docs/xway.md` — разбор кабинета XWAY и замер его биддера (частота и логика ставок).

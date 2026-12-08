@@ -12,6 +12,8 @@ from typing import Optional
 
 import httpx
 
+from .config import settings
+
 BASE = "https://advert-api.wildberries.ru"
 
 # имя -> (HTTP-метод, путь, минимальная пауза между запросами в секундах)
@@ -48,6 +50,11 @@ ENDPOINTS = {
 
 # методы с общим лимитом: ждём по группе, а не по методу
 LIMIT_GROUP = {"st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics"}
+
+
+def _proxy():
+    """Посредник для запросов к WB (WB_PROXY), если задан."""
+    return settings.wb_proxy or None
 
 
 class WBError(Exception):
@@ -96,7 +103,7 @@ class WBClient:
 
     async def _call(self, name: str, *, params=None, json=None):
         method, path, interval = ENDPOINTS[name]
-        async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30) as http:
+        async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30, proxy=_proxy()) as http:
             for attempt in range(4):
                 await self._limiter.wait(LIMIT_GROUP.get(name, name), interval)
                 resp = await http.request(method, path, params=params, json=json)
@@ -267,7 +274,7 @@ async def check_scopes(token: str) -> dict:
 
     async def one(url):
         try:
-            async with httpx.AsyncClient(timeout=15) as http:
+            async with httpx.AsyncClient(timeout=15, proxy=_proxy()) as http:
                 r = await http.get(url, headers={"Authorization": token})
             return True if r.status_code == 200 else False if r.status_code in (401, 403) else None
         except httpx.HTTPError:
@@ -279,7 +286,7 @@ async def check_scopes(token: str) -> dict:
 
 async def card(token: str, nm_id: int) -> Optional[dict]:
     """Карточка своего товара (API «Контент»): название, предмет, характеристики, габариты. None — нет доступа."""
-    async with httpx.AsyncClient(timeout=30) as http:
+    async with httpx.AsyncClient(timeout=30, proxy=_proxy()) as http:
         r = await http.post("https://content-api.wildberries.ru/content/v2/get/cards/list", headers={"Authorization": token},
                             json={"settings": {"cursor": {"limit": 10}, "filter": {"textSearch": str(nm_id), "withPhoto": -1}}})
     if r.status_code != 200:

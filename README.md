@@ -50,12 +50,14 @@
 
 ## Запуск на сервере
 
+Пошагово, с переносом базы с Mac, HTTPS и посредником для ИИ (сервер в РФ) — [docs/deploy.md](docs/deploy.md).
+
 ```bash
-cp .env.example .env        # заполните ADMIN_TOKEN, SECRET_KEY, POSTGRES_PASSWORD
+cp .env.example .env        # заполните ADMIN_TOKEN, SECRET_KEY (тот же, что на Mac), SITE_ADDRESS
 docker compose up -d --build
 ```
 
-Панель: http://127.0.0.1:8000. Локально без Docker:
+Локально без Docker:
 
 ```bash
 pip install -r requirements.txt

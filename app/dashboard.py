@@ -141,8 +141,8 @@ def revenue_structure(totals: dict, shop_costs: dict) -> dict:
         ("logistics", "Логистика", (totals.get("logistics") or 0) + (totals.get("rebill") or 0)
          + (sc.get("logistics") or 0) + (sc.get("rebill") or 0)),
         ("ads", "Реклама", totals.get("ads") or 0),
-        ("other", "Хранение, приёмка, штрафы", sum((totals.get(k) or 0) + (sc.get(k) or 0)
-                                                   for k in ("storage", "acceptance", "penalty"))),
+        ("other", "Хранение и приёмка", sum((totals.get(k) or 0) + (sc.get(k) or 0) for k in ("storage", "acceptance"))),
+        ("penalty", "Штрафы", (totals.get("penalty") or 0) + (sc.get("penalty") or 0)),
         ("deduction", "Прочие удержания WB", (totals.get("deduction") or 0) + (sc.get("deduction") or 0)),
         ("tax", "Налоги", totals.get("tax") or 0),
     ]

@@ -695,6 +695,9 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
         return out
     fin = await finance_runner.get_report(session, seller_id, days)
     out["structure"] = dashboard.revenue_structure(fin["totals"], fin["shop_costs"])
+    pen = {p["nm_id"]: p["penalty"] for p in fin["products"] if p.get("penalty")}
+    for p in out["products"]:  # штрафы товара по финотчёту за тот же период
+        p["penalty"] = pen.get(p["nm_id"])
     out["finance_period"] = fin["period"]
     t = fin["totals"]
     net = t.get("net_qty") or 0
@@ -705,7 +708,9 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
         "logistics_unit": round(((t.get("logistics") or 0) + (t.get("rebill") or 0)) / net, 1) if net > 0 else None,
         # хранение и штрафы WB часто начисляет на магазин целиком (без товара) — их тоже считаем
         "storage": round((t.get("storage") or 0) + (fin["shop_costs"].get("storage") or 0), 2),
-        "penalty": round((t.get("penalty") or 0) + (fin["shop_costs"].get("penalty") or 0), 2), "cogs": t.get("cogs"), "profit": t.get("profit"),
+        "penalty": round((t.get("penalty") or 0) + (fin["shop_costs"].get("penalty") or 0), 2),
+        "penalty_pct": round(((t.get("penalty") or 0) + (fin["shop_costs"].get("penalty") or 0)) / t["revenue"] * 100, 2) if t.get("revenue") else None,
+        "deduction": round((t.get("deduction") or 0) + (fin["shop_costs"].get("deduction") or 0), 2), "cogs": t.get("cogs"), "profit": t.get("profit"),
         "margin_pct": t.get("margin_pct"), "tax": t.get("tax"), "tax_label": t.get("tax_label"),
         "tax_pct_profit": t.get("tax_pct_profit"), "tax_pct_revenue": t.get("tax_pct_revenue"),
         "roi": round(t["profit"] / t["cogs"] * 100, 1) if t.get("cogs") and not fin["missing_cost"] else None,
