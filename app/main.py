@@ -102,6 +102,10 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_columns)
     await _migrate_costs()
+    if not settings.dry_run:  # очередь ответов, прерванная перезапуском, продолжается сама
+        async with SessionMaker() as s:
+            for sid in set((await s.scalars(select(Review.seller_id).where(Review.status == "queued"))).all()):
+                _start_queue(sid)
     tasks = [asyncio.create_task(_loop(settings.cycle_minutes, runner.run_all, "плановый цикл")),
              asyncio.create_task(_loop(settings.bid_cycle_minutes, runner.pace_all, "цикл ставок")),
              asyncio.create_task(_loop(24 * 60, _backup, "резервная копия")),
@@ -1571,6 +1575,34 @@ class BulkIn(BaseModel):
 _bulk_tasks: dict[int, asyncio.Task] = {}
 
 
+async def _queue_worker(seller_id: int):
+    """Отправка очереди ответов до конца: запрет WB — ждём его окончания, сбой сети (сон ноутбука) — ждём и повторяем."""
+    deadline = time.time() + 3 * 86400
+    while time.time() < deadline:
+        try:
+            async with comms_runner.LOCK, SessionMaker() as s:
+                sel = await s.get(Seller, seller_id)
+                if sel is None:
+                    return
+                client = comms_runner.CommClient(decrypt(sel.token_enc))
+                await comms_runner.send_queue(s, sel, client, limit=500)
+                left = (await s.execute(select(func.count()).where(Review.seller_id == seller_id, Review.status == "queued"))).scalar()
+            if not left:
+                return
+        except comms_runner.RateLimited as e:
+            log.warning("очередь ответов, seller %s: %s", seller_id, e)
+            await asyncio.sleep(max(wb_client._blocked.get((client._key, "feedbacks"), 0) - time.time(), 0) + 15)
+        except Exception:
+            log.exception("очередь ответов, seller %s — повтор через 2 мин", seller_id)
+            await asyncio.sleep(120)
+
+
+def _start_queue(seller_id: int):
+    t = _bulk_tasks.get(seller_id)
+    if not (t and not t.done()):
+        _bulk_tasks[seller_id] = asyncio.create_task(_queue_worker(seller_id))
+
+
 @app.post("/api/sellers/{seller_id}/reviews/answer-positive", dependencies=[Depends(auth)])
 async def answer_positive(seller_id: int, body: BulkIn, session: AsyncSession = Depends(get_session)):
     """Кнопка «Ответить на все 4–5★»: ставит в очередь отзывы с такой оценкой без пометки «нужен человек»
@@ -1583,24 +1615,8 @@ async def answer_positive(seller_id: int, body: BulkIn, session: AsyncSession = 
         r.status, r.note = "queued", None
     await session.commit()
     queued = (await session.execute(select(func.count()).where(Review.seller_id == seller_id, Review.status == "queued"))).scalar()
-    if not settings.dry_run and queued and not (_bulk_tasks.get(seller_id) and not _bulk_tasks[seller_id].done()):
-        async def go():
-            # до опустошения очереди: при запрете WB ждём его окончания и продолжаем (не дольше суток)
-            deadline = time.time() + 86400
-            while time.time() < deadline:
-                try:
-                    async with comms_runner.LOCK, SessionMaker() as s:
-                        sel = await s.get(Seller, seller_id)
-                        await comms_runner.send_queue(s, sel, comms_runner.CommClient(decrypt(sel.token_enc)), limit=500)
-                    return
-                except comms_runner.RateLimited as e:
-                    log.warning("очередь ответов, seller %s: %s", seller_id, e)
-                    k = (comms_runner.CommClient(decrypt(sel.token_enc))._key, "feedbacks")
-                    await asyncio.sleep(max(wb_client._blocked.get(k, 0) - time.time(), 0) + 15)
-                except Exception:
-                    log.exception("очередь ответов, seller %s", seller_id)
-                    return
-        _bulk_tasks[seller_id] = asyncio.create_task(go())
+    if not settings.dry_run and queued:
+        _start_queue(seller_id)
     return {"queued": queued, "dry_run": settings.dry_run}
 
 

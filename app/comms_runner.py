@@ -197,7 +197,8 @@ async def run(session, seller: Seller) -> dict:
         return out
     client = CommClient(decrypt(seller.token_enc))
     try:
-        if seller.reviews_mode != "off":
+        busy = (await session.scalars(select(Review.id).where(Review.seller_id == seller.id, Review.status == "queued").limit(1))).first()
+        if seller.reviews_mode != "off" and not busy:  # лимит WB — 1 запрос в ~12 мин: пока идёт очередь, бережём его на ответы
             out["reviews"] = await sync_reviews(session, seller, client)
         if seller.chat_mode != "off":
             out["chats"] = await sync_chats(session, seller, client)
