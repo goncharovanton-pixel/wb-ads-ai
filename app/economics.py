@@ -27,7 +27,7 @@ def unit_economics(p: dict, cost: Optional[float], profit_share: float, tax: Opt
     n = p.get("net_qty") or 0
     out = {"units": n, "price": None, "for_pay_unit": None, "wb_costs_unit": None, "cost_price": cost,
            "margin_unit": None, "margin_pct": None, "breakeven_drr": None, "recommended_drr": None,
-           "tax_unit": None, "reason": None}
+           "tax_unit": None, "gross_unit": None, "reason": None}
     if n < MIN_UNITS:
         out["reason"] = f"Мало продаж за период ({n} шт.): экономику не считаю"
         return out
@@ -36,7 +36,10 @@ def unit_economics(p: dict, cost: Optional[float], profit_share: float, tax: Opt
     wb_costs = sum(p.get(k) or 0.0 for k in UNIT_COSTS) / n
     t, v = taxes.turnover(tax, price, for_pay)  # налоги с оборота на единицу: УСН «Доходы» и НДС
     out.update(price=round(price, 2), for_pay_unit=round(for_pay, 2), wb_costs_unit=round(wb_costs, 2),
-               tax_unit=round(t + v, 2))
+               tax_unit=round(t + v, 2),
+               # остаётся с единицы до себестоимости и рекламы — для прибыли в отчётах, когда себестоимость не указана.
+               # Движок ставок её НЕ берёт: без себестоимости предельный ДРР не считаем
+               gross_unit=round(for_pay - wb_costs - t - v, 2))
     if cost is None:
         out["reason"] = "Не указана себестоимость"
         return out

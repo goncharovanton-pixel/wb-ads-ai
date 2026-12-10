@@ -107,6 +107,7 @@ async def update_economics(session, seller_id: int) -> int:
             prod = Product(seller_id=seller_id, nm_id=r["nm_id"])
             session.add(prod)
         prod.margin = r["margin_unit"]
+        prod.margin_gross = r.get("gross_unit")
         prod.breakeven_drr, prod.recommended_drr = r["breakeven_drr"], r["recommended_drr"]
     await session.commit()
     return len(rows)

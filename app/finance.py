@@ -239,9 +239,12 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
             "penalty": round(x["penalty"], 2), "deduction": round(x["deduction"], 2),
             "acceptance": round(x["acceptance"], 2), "ads": round(ad, 2),
             **{k: round(x[k], 2) for k in INFO_FIELDS}, "cost_price": cost,
-            "cogs": round(cogs, 2), "tax": round(tax, 2), "vat": round(vat_by_nm.get(nm, 0.0), 2), "profit": round(profit, 2) if cost is not None or not net_qty else None,
-            "profit_per_unit": round(profit / net_qty, 2) if net_qty > 0 and cost is not None else None,
-            "margin_pct": round(profit / x["retail"] * 100, 1) if x["retail"] and cost is not None else None,
+            # себестоимость не указана — прибыль без неё: всё, что осталось после удержаний WB, рекламы и налогов.
+            # Укажут себестоимость — отчёт пересчитается сам (cost_missing подсказывает панели, что цифра завышена)
+            "cogs": round(cogs, 2), "tax": round(tax, 2), "vat": round(vat_by_nm.get(nm, 0.0), 2), "profit": round(profit, 2),
+            "cost_missing": cost is None and net_qty > 0,
+            "profit_per_unit": round(profit / net_qty, 2) if net_qty > 0 else None,
+            "margin_pct": round(profit / x["retail"] * 100, 1) if x["retail"] else None,
             "drr_pct": round(ad / x["retail"] * 100, 1) if x["retail"] else None,
         })
     rev_abc = abc({p["nm_id"]: p["revenue"] for p in products})

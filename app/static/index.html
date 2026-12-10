@@ -230,15 +230,28 @@ document.addEventListener("change", (e) => {
   const v = el.value;
   location.hash = v === "all" ? "#/shops" : v === "add" ? "#/shops/add" : v === "focus" ? "#/focus" : `#/shop/${v}`;
 });
+let lastShop = null;
+// меню на общем экране: все магазины ссылками — из него можно уйти в любой магазин
+function overviewNav(list) {
+  const side = $("#side");
+  side.classList.remove("hidden");
+  side.innerHTML = `<div class="brand"><i></i>WB Ads AI</div>
+    <a class="on" href="#/shops"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Общий дашборд</a>
+    <div class="shop">Магазины</div>`
+    + list.map((x) => `<a href="#/shop/${x.id}"><span style="width:8px;height:8px;border-radius:50%;background:${x.platform === "ozon" ? "#005bff" : "#b04ad8"};display:inline-block;margin:0 8px 0 4px;flex:none"></span>${esc(x.name)}</a>`).join("")
+    + (isOwner() ? `<a href="#/shops/add" style="margin-top:6px">＋ Добавить магазин</a>` : "")
+    + `<div class="foot">${dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим: автопилот включён"}</div>`;
+}
 function sideNav(o, active) {
   const id = o.seller.id, side = $("#side");
+  lastShop = { id, name: o.seller.name };
   side.classList.remove("hidden");
   const list = shopsList || [{ id, name: o.seller.name }];
   side.innerHTML = `<div class="brand"><i></i>WB Ads AI</div>
-    <a href="#/shops" style="margin:0 0 6px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Все магазины</a>
+    <a href="#/shops" style="margin:0 0 6px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Общий дашборд</a>
     <div class="shop">${o.seller.platform === "ozon" ? "Кабинет Ozon" : "Кабинет WB"}</div>
     <select class="shops" data-change="switch-shop" aria-label="Кабинет WB">${list.map((x) => `<option value="${x.id}" ${x.id === id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}
-      <option value="all">Все магазины…</option>${isOwner() ? '<option value="add">+ Добавить магазин</option>' : ""}${me && me.platform ? '<option value="focus">Фокус-группа…</option>' : ""}</select>`
+      <option value="all">Общий дашборд…</option>${isOwner() ? '<option value="add">+ Добавить магазин</option>' : ""}${me && me.platform ? '<option value="focus">Фокус-группа…</option>' : ""}</select>`
     + NAV.filter((n) => !n[3] || isOwner()).map(([key, label, path]) => `<a class="${active === key ? "on" : ""}" href="#/shop/${id}${path}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICON[key]}</svg>${label}</a>`).join("")
     + `<div class="foot">${dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим: автопилот включён"}</div>`;
@@ -454,8 +467,8 @@ function renderDashboard(id) {
     kpi("В корзину / в заказ", `${pct(t.cart_conv, 0)} / ${pct(t.order_conv, 0)}`, null, null, "конверсия из переходов / из корзины"),
   ]);
   const money_ = owner ? group("Деньги", [
-    kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(d.profit_coverage_pct)}% выкупов с себестоимостью`),
-    kpi("Маржинальность", d.missing_cost ? "—" : pct(f.margin_pct), null, null, d.missing_cost ? "нужна себестоимость всех товаров" : `ROI ${pct(f.roi, 0)} · по финотчёту WB`),
+    kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? "нет данных финотчёта" : d.missing_cost ? `без себестоимости у ${d.missing_cost} тов. — прибыль завышена, <a href="#/shop/${id}/economics">укажите</a>` : "по марже товаров"),
+    kpi("Маржинальность", pct(f.margin_pct), null, null, d.missing_cost ? `без себестоимости ${d.missing_cost} тов. — завышена` : `ROI ${pct(f.roi, 0)} · по финотчёту WB`),
     f.commission_rate_pct != null
       ? kpi("Комиссия WB", pct(f.commission_rate_pct), null, null,
           `<span title="Комиссию по ставке категории WB берёт с цены после вашей скидки, а скидку постоянного покупателя (СПП) оплачивает из неё. Фактическая доля — продажа минус к перечислению.">${money(f.commission_rub)} по ставке · из неё ${money(f.spp_rub)} WB отдал на СПП (${pct(f.spp_pct)}) · фактически ${pct(f.wb_fee_pct)} выручки</span>`)
@@ -965,7 +978,7 @@ const platChip = (x) => `<span class="chip ${x.platform === "ozon" ? "warn" : ""
 function addShopBlock(open) {
   if (!isOwner()) return "";
   return `<section id="addShop" class="${open ? "" : "hidden"}"><div class="between"><h2 style="margin:0">Добавить магазин</h2>
-      <div class="row"><button class="small ${addPlatform === "wb" ? "" : "plain"}" data-action="add-plat" data-p="wb">Wildberries</button>
+      <div class="row"><button class="small plain" data-action="add-close">✕ Закрыть</button><button class="small ${addPlatform === "wb" ? "" : "plain"}" data-action="add-plat" data-p="wb">Wildberries</button>
         <button class="small ${addPlatform === "ozon" ? "" : "plain"}" data-action="add-plat" data-p="ozon">Ozon</button></div></div>
     <p class="mute" style="font-size:13px">Каждый магазин — отдельный кабинет со своим токеном: свои товары, реклама, себестоимость, налоги и настройки. Здесь, на общем экране, они складываются в общий итог.</p>
     <div id="addWb" class="${addPlatform === "wb" ? "" : "hidden"}">
@@ -1021,21 +1034,22 @@ function connSection(conns) {
         <button class="small" data-action="add-open">+ Добавить магазин</button></div>` : ""}</div></section>`;
 }
 async function viewShops(explicit = false, focusAdd = false) {
-  $("#side").classList.add("hidden");
   const [list, sm, conns] = await Promise.all([api("/sellers"), api(`/summary?days=${sumDays}`), api("/connections")]);
   shopsList = list.map((x) => ({ id: x.id, name: x.name, platform: x.platform }));
+  overviewNav(list);
+  const back = lastShop && list.some((x) => x.id === lastShop.id) ? lastShop : list[0];
   const owner = isOwner(), t = sm.totals, dl = sm.delta || {};
   const color = (id) => SHOP_COLORS[list.findIndex((x) => x.id === id) % SHOP_COLORS.length];
   const per = [7, 14, 30].map((d) => `<button class="small ${d === sumDays ? "" : "plain"}" data-action="sum-days" data-d="${d}">${d} дней</button>`).join(" ");
-  const head = `<div class="between"><div><h1>Все магазины</h1><p class="sub">${list.length ? `${list.length} ${list.length === 1 ? "магазин" : list.length < 5 ? "магазина" : "магазинов"} · все суммы в рублях · сравнение с прошлыми ${sumDays} днями` : "Магазинов пока нет"}</p></div>
-    <div class="row" style="align-items:center">${list.length ? per : ""}${me.platform ? '<a href="#/focus"><button class="plain">Фокус-группа</button></a>' : ""}${owner ? '<button data-action="add-open">+ Добавить магазин</button>' : ""}</div></div>`;
+  const head = `<div class="between"><div><h1>Общий дашборд</h1><p class="sub">${list.length ? `${list.length} ${list.length === 1 ? "магазин" : list.length < 5 ? "магазина" : "магазинов"} · все суммы в рублях · сравнение с прошлыми ${sumDays} днями` : "Магазинов пока нет"}</p></div>
+    <div class="row" style="align-items:center">${back ? `<a href="#/shop/${back.id}"><button class="plain">← В магазин «${esc(back.name)}»</button></a>` : ""}${list.length ? per : ""}${me.platform ? '<a href="#/focus"><button class="plain">Фокус-группа</button></a>' : ""}${owner ? '<button data-action="add-open">+ Добавить магазин</button>' : ""}</div></div>`;
   if (!list.length) { view.innerHTML = head + `<section><h2>Подключите первый кабинет</h2><p class="mute">Пока ни одного кабинета нет. Добавьте кабинет Wildberries или Ozon — после проверки он появится здесь с названием продавца и состоянием подключения.</p></section>` + addShopBlock(true); return; }
   const kpis = group(`Итого за ${sumDays} дней`, [
     kpi("Заказы", money(t.orders_sum), dl.orders_sum, "up", `${num(t.orders_qty)} шт. · средний чек ${t.avg_check == null ? "—" : money(t.avg_check)}`),
     kpi("Выкупы", money(t.sales_sum), null, null, `${num(t.sales_qty)} шт.`),
     kpi("Реклама", money(t.ad_spend), dl.ad_spend, "down", `${num(t.ad_orders)} заказов с рекламы`),
     kpi("ДРР", pct(t.drr), dl.drr, "down", "реклама / заказы", "pp"),
-    owner ? kpi("Прибыль, оценка", t.profit == null ? "—" : money(t.profit), dl.profit, "up", t.profit == null ? "нужна себестоимость во всех магазинах" : "по марже товаров") : "",
+    owner ? kpi("Прибыль, оценка", t.profit == null ? "—" : money(t.profit), dl.profit, "up", t.profit == null ? "нет данных" : sm.shops.some((x) => x.missing_cost) ? "где себестоимость не указана — без неё, завышена" : "по марже товаров") : "",
   ]);
   const days = sm.daily.map((r) => r.day);
   const series = list.filter((x) => sm.daily.some((r) => r.by_shop[x.id])).map((x) => ({ name: x.name, color: color(x.id), values: sm.daily.map((r) => r.by_shop[x.id] ?? null) }));
@@ -1055,10 +1069,24 @@ async function viewShops(explicit = false, focusAdd = false) {
       <td>${state}${x.autopilot ? ' <span class="chip">автопилот</span>' : ""}</td>
       <td class="num"><a href="#/shop/${x.id}"><button class="small">Открыть</button></a></td></tr>`;
   }).join("");
-  view.innerHTML = head + addShopBlock(focusAdd) + connSection(conns) + `<section>${kpis}</section>${chart}
+  const cmpMetrics = [["Заказы, ₽", (x) => x.totals?.orders_sum, 0, "up"], ["Заказы, шт.", (x) => x.totals?.orders_qty, 0, "up"],
+    ["Выкупы, ₽", (x) => x.totals?.sales_sum, 0, "up"], ["Средний чек, ₽", (x) => x.totals?.avg_check, 0, null],
+    ["Реклама, ₽", (x) => x.totals?.ad_spend, 0, null], ["ДРР, %", (x) => x.totals?.drr, 1, "down"]]
+    .concat(owner ? [["Прибыль, оценка, ₽", (x) => x.totals?.profit, 0, "up"]] : []);
+  const compare = sm.shops.length > 1 ? `<section><h2>Сравнение магазинов за ${sumDays} дней</h2>
+    <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr))">${cmpMetrics.map(([label, get, dg, good]) => {
+      const vals = sm.shops.map((x) => ({ x, v: get(x) })), max = Math.max(...vals.map((r) => Math.abs(r.v || 0)), 1);
+      const best = good ? vals.filter((r) => r.v != null && r.v !== 0).sort((a, b) => good === "up" ? b.v - a.v : a.v - b.v)[0] : null;
+      return `<div class="card" style="padding:14px 16px"><div class="mute" style="font-size:12.5px;margin-bottom:8px">${label}</div>
+        ${vals.map(({ x, v }) => `<div style="display:grid;grid-template-columns:120px 1fr 92px;align-items:center;gap:8px;margin:5px 0;font-size:13px">
+          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(x.name)}">${esc(x.name)}</span>
+          <span style="background:#f0f1f4;border-radius:4px;height:12px;overflow:hidden"><i style="display:block;height:100%;width:${!v ? 0 : Math.max(2, Math.abs(v) / max * 100)}%;background:${v < 0 ? "var(--s8)" : color(x.id)};border-radius:0 4px 4px 0"></i></span>
+          <b class="num" style="text-align:right">${v == null ? "—" : num(v, dg)}${best && best.x.id === x.id && vals.length > 1 ? " ★" : ""}</b></div>`).join("")}</div>`;
+    }).join("")}</div><p class="mute" style="font-size:12.5px;margin-bottom:0">★ — лучший магазин по показателю. Цвет полосы — цвет магазина на графике.</p></section>` : "";
+  view.innerHTML = head + addShopBlock(focusAdd) + `<section>${kpis}</section>${compare}${chart}
     <section><h2>Магазины</h2><div class="scroll"><table><tr><th>Магазин</th><th class="num">Заказы, ₽</th><th class="num">шт.</th><th class="num">Доля</th>
       <th class="num">Реклама, ₽</th><th class="num">ДРР</th>${owner ? '<th class="num">Прибыль, ₽</th>' : ""}<th class="num">Остаток, шт.</th><th>Состояние</th><th></th></tr>${rows}</table></div>
-      <p class="mute" style="font-size:13px;margin-bottom:0">Подробности по магазину — кнопка «Открыть» или переключатель кабинетов слева. Суммы кабинетов в другой валюте пересчитаны в рубли по курсу ЦБ.</p></section>`;
+      <p class="mute" style="font-size:13px;margin-bottom:0">Подробности по магазину — кнопка «Открыть» или переключатель кабинетов слева. Суммы кабинетов в другой валюте пересчитаны в рубли по курсу ЦБ.</p></section>` + connSection(conns);
   bindCharts();
   if (justAdded && $("#conn" + justAdded)) { $("#conn" + justAdded).scrollIntoView({ block: "center" }); setTimeout(() => { justAdded = null; }, 0); }
   if (focusAdd) { $("#addShop").scrollIntoView(); (addPlatform === "wb" ? $("#sname") : $("#oname")).focus(); }
@@ -1488,13 +1516,13 @@ async function viewFinance(id) {
     <td class="num" title="логистика + возмещение издержек по перевозке">${num(p.logistics + (p.rebill || 0))}</td><td class="num">${num(p.storage)}</td><td class="num">${num(p.penalty)}</td><td class="num">${num(p.deduction)}</td>
     <td class="num">${num(p.ads)}</td><td class="num">${num(p.drr_pct, 1)}</td>
     <td class="num">${p.cost_price == null ? `<button class="small plain" data-action="product-settings" data-id="${id}" data-nm="${p.nm_id}">указать</button>` : num(p.cost_price)}</td>
-    <td class="num ${p.profit < 0 ? "down" : ""}"><b>${num(p.profit)}</b></td><td class="num">${num(p.profit_per_unit)}</td><td class="num">${num(p.margin_pct, 1)}</td></tr>`);
+    <td class="num ${p.profit < 0 ? "down" : ""}" ${p.cost_missing ? 'title="Себестоимость не указана: прибыль без неё, завышена"' : ""}><b>${num(p.profit)}${p.cost_missing ? "*" : ""}</b></td><td class="num">${num(p.profit_per_unit)}</td><td class="num">${num(p.margin_pct, 1)}</td></tr>`);
   view.innerHTML = shopHead(o, "finance") + `<section><div class="between"><h2 style="margin:0">Прибыль за ${r.period.days} дней</h2><div>${per}</div></div>
       <p class="mute" style="font-size:13px">По детальному отчёту WB о реализации. Последний день в отчёте: ${r.period.last_report_day || "отчёта нет"}. WB формирует отчёт раз в неделю, поэтому последние дни могут быть ещё не учтены.</p>
       <div class="tiles">${tile("Выручка, ₽", num(t.revenue))}${tile("К перечислению, ₽", num(t.for_pay))}${t.commission_rub ? tile("Комиссия по ставке, ₽", num(t.commission_rub)) + tile("Из неё на СПП, ₽", num(t.spp_rub)) : ""}${tile("Доля WB факт., ₽", num(t.wb_fee))}
         ${tile("Логистика, ₽", num(t.logistics + (t.rebill || 0) + (sc.logistics || 0) + (sc.rebill || 0)))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}${tile("Штрафы, ₽", num(t.penalty + (sc.penalty || 0)))}
         ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
-      ${r.missing_cost.length ? `<p class="down" style="margin-bottom:0">Не указана себестоимость у ${r.missing_cost.length} товаров — их прибыль не посчитана. Нажмите «указать» в таблице.</p>` : ""}
+      ${r.missing_cost.length ? `<p class="warn" style="margin-bottom:0;color:var(--warn)">У ${r.missing_cost.length} товаров не указана себестоимость: их прибыль посчитана без неё — всё, что остаётся после удержаний WB, рекламы и налогов (отмечены *). Это больше настоящей прибыли. Нажмите «указать» в таблице — прибыль пересчитается.</p>` : ""}
       ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, прочие удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
     ${deductionsSection(r)}
     ${taxSection(id, r)}
@@ -1656,7 +1684,7 @@ function connectionSettings(id, conns) {
   <section><div class="between"><h2 style="margin:0">Подключённые магазины: ${conns.length}</h2>
       ${owner ? '<a href="#/shops/add"><button>+ Добавить магазин</button></a>' : ""}</div>
     <div class="scroll"><table style="margin-top:10px"><tr><th>Маркетплейс</th><th>Магазин</th><th>Продавец</th><th>Статус</th><th></th></tr>${others}</table></div>
-    <p class="mute" style="font-size:13px;margin-bottom:0">Можно подключить несколько кабинетов Wildberries и Ozon: у каждого свой токен, свои данные и настройки. Общая картина — на экране «Все магазины».</p></section>`;
+    <p class="mute" style="font-size:13px;margin-bottom:0">Можно подключить несколько кабинетов Wildberries и Ozon: у каждого свой токен, свои данные и настройки. Общая картина — в «Общем дашборде».</p></section>`;
 }
 async function viewSettings(id) {
   const [o, rule, cc, tx, conns] = await Promise.all([loadOverview(id), api(`/sellers/${id}/rule`), api(`/sellers/${id}/cluster-config`), api(`/sellers/${id}/taxes`), api("/connections")]);
@@ -1955,6 +1983,7 @@ const actions = {
     $("#conn" + c.id).outerHTML = connCard(c); toast(`${c.name}: ${c.status.text.toLowerCase()}`);
   }); },
   async "sum-days"(btn) { sumDays = Number(btn.dataset.d); await viewShops(true); },
+  "add-close"() { $("#addShop").classList.add("hidden"); if (location.hash === "#/shops/add") history.replaceState(null, "", "#/shops"); },
   "add-open"() { $("#addShop").classList.remove("hidden"); $("#addShop").scrollIntoView({ behavior: "smooth" }); (addPlatform === "wb" ? $("#sname") : $("#oname")).focus(); },
   "add-plat"(btn) {
     addPlatform = btn.dataset.p;

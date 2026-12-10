@@ -82,7 +82,7 @@ def _ensure_columns(conn):
     """Мини-миграция: добавляет колонки, появившиеся после первой версии базы."""
     false = "0" if conn.dialect.name == "sqlite" else "FALSE"
     wanted = {
-        "products": {"ai_enabled": f"BOOLEAN DEFAULT {false}",
+        "products": {"ai_enabled": f"BOOLEAN DEFAULT {false}", "margin_gross": "FLOAT",
                      "strategy": "VARCHAR(20) DEFAULT 'balance'", "daily_budget": "FLOAT",
                      "cost_price": "FLOAT", "target_drr": "FLOAT", "breakeven_drr": "FLOAT",
                      "recommended_drr": "FLOAT", "price_strategy": "VARCHAR(20) DEFAULT 'monitor'",
@@ -1416,8 +1416,12 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
     if user.is_owner:  # маржа дня = маржа сейчас + себестоимость сейчас − себестоимость того дня
         book = await finance_runner.cost_book(session, seller_id)
         for p in products:
-            if p.margin is not None and p.cost_price is not None:
-                margins[p.nm_id] = (lambda base, nm: lambda day: base - book.at(nm, day))(p.margin + p.cost_price, p.nm_id)
+            # до себестоимости: из финотчёта, а у старых записей — маржа + себестоимость. Себестоимость дня
+            # вычитается, где указана; где нет — прибыль без неё (панель помечает, что она завышена)
+            gross = p.margin_gross if p.margin_gross is not None else (
+                p.margin + p.cost_price if p.margin is not None and p.cost_price is not None else None)
+            if gross is not None:
+                margins[p.nm_id] = (lambda base, nm: lambda day: base - (book.at(nm, day) or 0))(gross, p.nm_id)
     out = dashboard.build(sales, ads, margins, days, runner.msk_now().date(),
                           min((a["day"] for a in ads), default=None), min((r["day"] for r in sales), default=None),
                           funnel, min((f["day"] for f in funnel), default=None))
@@ -1538,7 +1542,7 @@ async def summary(days: int = 7, user: Principal = Depends(auth), session: Async
                     "for_pay": fin.get("for_pay"), "margin_pct": fin.get("margin_pct"),
                     "stock_total": d.get("stock_total"), "out_of_stock": d.get("out_of_stock"),
                     "low_stock": len(d.get("low_stock") or []), "alerts": len(d.get("alerts") or []),
-                    "profit_coverage_pct": d.get("profit_coverage_pct")})
+                    "profit_coverage_pct": d.get("profit_coverage_pct"), "missing_cost": d.get("missing_cost")})
         for k in SUM_KEYS:
             tot[k] += t.get(k) or 0
             if tp.get(k) is None:
@@ -2959,7 +2963,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
     digest["sales_factors"] = factors.compact(await factors_runner.build(session, seller_id))
     if user.is_owner:  # руководителю менеджер отчитывается и по деньгам
         fin = await finance_runner.get_report(session, seller_id, 30)
-        keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct", "spp_pct",
+        keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct", "spp_pct", "cost_missing",
                 "logistics", "rebill", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
                 "margin_pct", "abc_revenue", "abc_profit")
         digest["fulfillment"] = _fulfillment_compact(await _fulfillment(session, seller_id), limit=40)

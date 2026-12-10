@@ -39,10 +39,16 @@ def test_profit_report():
     # 7000 − 900 − 100 − 300 × 9 − 1000 = 2300
     assert p[10]["profit"] == 2300.0 and p[10]["profit_per_unit"] == round(2300 / 9, 2)
     assert p[10]["wb_fee_pct"] == 22.2 and p[10]["commission_pct"] == 15.0 and p[10]["drr_pct"] == 11.1
-    assert p[20]["profit"] is None and r["missing_cost"] == [20]       # себестоимости нет — прибыль не считаем
+    # себестоимости нет — прибыль без неё: 800 − 200 логистики = 600, товар помечен
+    assert p[20]["profit"] == 600.0 and p[20]["cost_missing"] and r["missing_cost"] == [20]
+    assert not p[10]["cost_missing"] and p[20]["cogs"] == 0
     assert p[30]["profit"] == -50.0                                    # реклама без продаж — убыток
     assert r["shop_costs"]["storage"] == 500.0
-    assert r["totals"]["profit"] == 2300.0 - 50.0 - 600.0              # минус расходы магазина
+    assert r["totals"]["profit"] == 2300.0 + 600.0 - 50.0 - 600.0      # минус расходы магазина
+    # себестоимость указали — прибыль товара пересчиталась
+    r2 = profit_report(days, {10: 300.0, 20: 100.0}, {10: 1000.0, 30: 50.0})
+    p2 = {x["nm_id"]: x for x in r2["products"]}
+    assert p2[20]["profit"] == 400.0 and not p2[20]["cost_missing"] and r2["missing_cost"] == []
     assert (p[10]["abc_revenue"], p[20]["abc_revenue"], p[30]["abc_revenue"]) == ("A", "B", "C")
 
 
@@ -194,3 +200,14 @@ def test_connection_status_levels():
     oz = Seller(platform="ozon", scopes=json.dumps({"seller": True, "performance": "none"}), last_sync=None, halted=False)
     st = connection_status(oz)
     assert st["level"] == "loading" and "Реклама Ozon не подключена" in st["issues"][0]
+
+
+def test_gross_margin_not_used_for_bids():
+    """Без себестоимости: прибыль с единицы до себестоимости считается, а ДРР для ставок — нет."""
+    from app import economics
+    p = {"net_qty": 20, "revenue": 20000.0, "for_pay": 16000.0, "logistics": 2000.0, "storage": 0.0, "penalty": 0.0,
+         "deduction": 0.0, "acceptance": 0.0, "rebill": 0.0}
+    e = economics.unit_economics(p, None, 30.0, None)
+    assert e["gross_unit"] == 700.0 and e["margin_unit"] is None
+    assert e["breakeven_drr"] is None and e["recommended_drr"] is None
+    assert economics.target_drr(e, None)[0] is None

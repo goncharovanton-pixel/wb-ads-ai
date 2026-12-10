@@ -162,6 +162,9 @@ class Product(Base):
     seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
     nm_id: Mapped[int] = mapped_column(BigInteger)
     margin: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # остаётся с единицы до себестоимости и рекламы (к перечислению − удержания WB − налоги с оборота):
+    # прибыль в отчётах, пока себестоимость не указана. В ставки не идёт
+    margin_gross: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     buyout_pct: Mapped[float] = mapped_column(Float, default=100.0)
     stock_days: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     # управление от товара: автоприменение советов, стратегия и дневной бюджет
