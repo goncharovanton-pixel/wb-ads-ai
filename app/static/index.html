@@ -248,7 +248,7 @@ function shopHead(o, active, extra = "") {
   const halt = o.seller.halted ? `<div class="note" style="background:var(--badbg);color:var(--bad);margin:0 0 14px"><b>Стоп-кран включён</b>: сервис ничего не отправляет в WB по этому кабинету.${isOwner() ? ` <a href="#/shop/${o.seller.id}/settings">Снять в Настройках</a>` : ""}</div>` : "";
   const oz = o.seller.platform === "ozon" ? `<div class="note" style="margin:0 0 14px"><b>Кабинет Ozon подключён</b>: ключи проверены и хранятся зашифрованными.
     Загрузка продаж, остатков и прибыли Ozon — следующий этап; до него экраны кабинета пустые. Реклама Ozon — после.</div>` : "";
-  return halt + oz + `<div class="between"><div><h1>${TITLE[active] || ""}</h1>
+  return halt + oz + `<div class="between"><div><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px">${marketBadge(o.seller.platform)}<b>${esc(o.seller.name)}</b>${o.seller.legal_name ? `<span class="mute">· ${esc(o.seller.legal_name)}</span>` : ""}</div><h1>${TITLE[active] || ""}</h1>
       ${o.seller.currency && o.seller.currency !== "RUB" ? `<p class="sub" style="margin:-2px 0 4px"><span class="chip">расчёты WB в ${esc(o.seller.currency)}</span> деньги из финотчёта показаны в рублях по курсу ЦБ на день операции</p>` : ""}
       <p class="sub">${o.seller.last_error ? '<span class="down">Ошибка обновления: ' + esc(o.seller.last_error) + "</span>" : "Данные WB обновлены " + when(o.seller.last_sync)}</p></div>
     <div class="row" style="align-items:center">${extra}<button class="plain" data-action="refresh" data-id="${o.seller.id}">Обновить данные</button></div></div>`;
@@ -1002,7 +1002,7 @@ function connCard(c) {
     access = Object.entries(c.scopes).map(([k, v]) => `<span class="chip ${v ? "ok" : v === false ? "gray" : "gray"}" title="${v ? "есть доступ" : v === false ? "нет доступа в токене" : "WB не ответил"}">${SCOPE_NAMES[k] || k} ${v ? "✓" : v === false ? "✗" : "?"}</span>`).join("");
   }
   return `<div class="conn ${st.level} ${c.id === justAdded ? "new" : ""}" id="conn${c.id}">
-    <div class="between" style="align-items:flex-start"><div style="min-width:0"><div style="font-size:16px;font-weight:700">${esc(c.name)} ${platChip(c)}</div>
+    <div class="between" style="align-items:flex-start"><div style="min-width:0"><div style="margin-bottom:4px">${marketBadge(c.platform)}</div><div style="font-size:16px;font-weight:700">${esc(c.name)}${c.currency && c.currency !== "RUB" ? ` <span class="chip gray">${esc(c.currency)}→₽</span>` : ""}</div>
       <div class="mute" style="font-size:12.5px">${c.legal_name ? esc(c.legal_name) : c.platform === "ozon" ? "Ozon, Client-Id сохранён" : "Кабинет WB"}</div></div>
       <div class="st"><i></i>${esc(st.text)}</div></div>
     ${access ? `<div style="display:flex;flex-wrap:wrap;gap:4px">${access}</div>` : ""}
@@ -1620,11 +1620,49 @@ function drawFeed(id) {
     || '<p class="mute">Событий нет.</p>';
 }
 
+const MARKET = { wb: ["Wildberries", "#7b1fa2"], ozon: ["Ozon", "#005bff"] };
+const marketBadge = (platform, big = false) => {
+  const [n, c] = MARKET[platform] || MARKET.wb;
+  return `<span style="display:inline-flex;align-items:center;gap:6px;padding:${big ? "5px 12px" : "2px 9px"};border-radius:999px;background:${c};color:#fff;font-weight:700;font-size:${big ? 14 : 12}px">${n}</span>`;
+};
+function connectionSettings(id, conns) {
+  const c = conns.find((x) => x.id === id);
+  if (!c) return "";
+  const st = c.status, owner = isOwner();
+  const access = connCard(c).match(/<div style="display:flex;flex-wrap:wrap;gap:4px">[\s\S]*?<\/div>/);
+  const dot = { ok: "var(--ok)", loading: "var(--s1)", warn: "#e0a100", error: "var(--bad)" }[st.level];
+  const row = (k, v) => `<tr><td class="mute" style="width:200px">${k}</td><td>${v}</td></tr>`;
+  const others = conns.map((x) => `<tr ${x.id === id ? 'style="background:#f5f8ff"' : ""}><td>${marketBadge(x.platform)}</td>
+      <td><b>${esc(x.name)}</b>${x.id === id ? ' <span class="chip gray">этот магазин</span>' : ""}</td><td>${esc(x.legal_name || "—")}</td>
+      <td><span style="color:${{ ok: "var(--ok)", loading: "var(--s1)", warn: "var(--warn)", error: "var(--bad)" }[x.status.level]}">● ${esc(x.status.text)}</span></td>
+      <td class="num">${x.id === id ? "" : `<a href="#/shop/${x.id}/settings"><button class="small ghost">Настройки</button></a>`}</td></tr>`).join("");
+  return `<section id="connSec"><div class="between"><h2 style="margin:0">Подключение</h2>
+      ${owner ? `<button class="ghost" data-action="conn-recheck" data-id="${id}">Проверить подключение</button>` : ""}</div>
+    <div style="display:flex;align-items:center;gap:12px;margin:14px 0 6px">${marketBadge(c.platform, true)}
+      <span style="display:inline-flex;align-items:center;gap:8px;font-weight:700;color:${dot}"><i style="width:11px;height:11px;border-radius:50%;background:${dot};display:inline-block"></i>${esc(st.text)}</span></div>
+    <table style="margin:6px 0 10px">${row("Маркетплейс", c.platform === "ozon" ? "Ozon" : "Wildberries")}
+      ${row("Продавец (юр. лицо)", c.legal_name ? `<b>${esc(c.legal_name)}</b>` : '<span class="mute">площадка не вернула название</span>')}
+      ${row("Название в сервисе", esc(c.name) + (owner ? ` <button class="small ghost" data-action="rename-shop" data-id="${c.id}" data-name="${esc(c.name)}">Изменить</button>` : ""))}
+      ${c.platform === "wb" ? row("Токен действует до", c.token_exp ? `<b>${when(c.token_exp).split(",")[0]}</b>` : "—") : ""}
+      ${c.currency && c.currency !== "RUB" ? row("Валюта расчётов", `${esc(c.currency)} — в сервисе показывается в рублях по курсу ЦБ`) : ""}
+      ${row("Подключён", when(c.created_at))}${row("Данные обновлены", c.last_sync ? when(c.last_sync) : "ещё загружаются")}${row("Проверено", when(c.checked_at))}
+      ${access ? row("Доступы ключа", access[0]) : ""}</table>
+    ${st.issues.length ? `<ul style="margin:0 0 10px;padding-left:18px;font-size:13.5px">${st.issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}
+    ${owner && c.platform === "wb" ? `<details><summary style="cursor:pointer;font-size:13.5px">Заменить токен WB</summary>
+      <p class="mute" style="font-size:13px">Новый токен выпускается в ЛК WB: Настройки → Доступ к API. Обязательные категории: «Продвижение», «Статистика», «Аналитика», «Финансы»;
+        желательно «Контент», «Цены и скидки», «Вопросы и отзывы», «Чат с покупателями». Перед сохранением сервис проверит доступы. Старый токен хранится зашифрованным и обратно не показывается.</p>
+      <div class="row"><label style="flex:1;min-width:260px">Новый токен WB<input id="newTok" type="password" autocomplete="off"></label>
+        <button data-action="save-token" data-id="${id}">Проверить и сохранить</button></div></details>` : ""}</section>
+  <section><div class="between"><h2 style="margin:0">Подключённые магазины: ${conns.length}</h2>
+      ${owner ? '<a href="#/shops/add"><button>+ Добавить магазин</button></a>' : ""}</div>
+    <div class="scroll"><table style="margin-top:10px"><tr><th>Маркетплейс</th><th>Магазин</th><th>Продавец</th><th>Статус</th><th></th></tr>${others}</table></div>
+    <p class="mute" style="font-size:13px;margin-bottom:0">Можно подключить несколько кабинетов Wildberries и Ozon: у каждого свой токен, свои данные и настройки. Общая картина — на экране «Все магазины».</p></section>`;
+}
 async function viewSettings(id) {
-  const [o, rule, cc, tx] = await Promise.all([loadOverview(id), api(`/sellers/${id}/rule`), api(`/sellers/${id}/cluster-config`), api(`/sellers/${id}/taxes`)]);
+  const [o, rule, cc, tx, conns] = await Promise.all([loadOverview(id), api(`/sellers/${id}/rule`), api(`/sellers/${id}/cluster-config`), api(`/sellers/${id}/taxes`), api("/connections")]);
   const cur = tx.current || { mode: "usn6", rate: 6, vat_rate: 0, base: "revenue" };
   const f = (label, key, step = "1") => `<label>${label}<input type="number" step="${step}" data-k="${key}" value="${rule[key]}"></label>`;
-  view.innerHTML = shopHead(o, "settings") + safetySection(id, o.seller) + commsSettings(id, o.seller) + `<section><h2>Цели магазина</h2>
+  view.innerHTML = shopHead(o, "settings") + connectionSettings(id, conns) + safetySection(id, o.seller) + commsSettings(id, o.seller) + `<section><h2>Цели магазина</h2>
       <p class="mute" style="margin-top:0;font-size:13px">Стратегия товара («Запуск новинки», «Рост позиций» и другие) применяет к этим цифрам свои поправки.</p>
       <div class="row" id="rule"><label>Цель<select data-k="mode"><option value="drr">Держать ДРР</option><option value="profit">Доля маржи на рекламу</option></select></label>
         ${f("Целевой ДРР, %", "target_drr", "0.5")}${f("Доля маржи, %", "profit_share")}${f("Потолок CPM, ₽", "max_cpm")}${f("Потолок CPC, ₽", "max_cpc", "0.5")}
@@ -1645,12 +1683,6 @@ async function viewSettings(id) {
       ${tx.history.length ? `<table style="margin-top:12px"><tr><th>Действует с</th><th>Режим</th><th class="num">Ставка</th><th class="num">НДС</th><th>База</th><th></th></tr>
         ${tx.history.map((r) => `<tr><td>${ruDate(r.valid_from)}</td><td>${esc(tx.modes[r.mode])}</td><td class="num">${num(r.rate, 1)}%</td><td class="num">${num(r.vat_rate, 0)}%</td>
           <td>${tx.on_turnover.includes(r.mode) ? esc(tx.bases[r.base]) : "—"}</td><td class="num"><button class="small ghost" data-action="del-tax" data-id="${id}" data-entry="${r.id}">Удалить</button></td></tr>`).join("")}</table>` : ""}</section>
-    <section><div class="between"><h2 style="margin:0">Токен WB</h2><button class="ghost" data-action="check-token" data-id="${id}">Проверить доступы</button></div>
-      <p class="mute" style="font-size:13px">Токен хранится в базе зашифрованным и обратно не показывается. Новый токен выпускается в кабинете WB: Настройки → Доступ к API.
-        Отметьте категории «Продвижение», «Статистика», «Аналитика», «Финансы», а также «Контент» (подбор конкурентов) и «Цены и скидки» (цены). Перед сохранением сервис проверит доступы нового токена.</p>
-      <div id="tokScopes"></div>
-      <div class="row" style="margin-top:8px"><label style="flex:1;min-width:260px">Новый токен WB<input id="newTok" type="password" autocomplete="off"></label>
-        <button data-action="save-token" data-id="${id}">Проверить и сохранить</button></div></section>
     <section><h2>Автоисключение кластеров</h2><div class="row">
         <label class="inline"><input type="checkbox" id="ccEnabled"> Предлагать исключения</label>
         <label>Показов от<input type="number" id="ccViews"></label><label>и CTR до, %<input type="number" step="0.1" id="ccCtr"></label>
@@ -2089,8 +2121,11 @@ const actions = {
   async "check-token"(btn) { await busy(btn, async () => drawScopes((await api(`/sellers/${btn.dataset.id}/token`)).scopes)); },
   async "save-token"(btn) { await busy(btn, async () => {
     const v = $("#newTok").value.trim(); if (v.length < 20) return toast("Вставьте токен целиком");
-    const r = await api(`/sellers/${btn.dataset.id}/token`, "PUT", { token: v });
-    $("#newTok").value = ""; drawScopes(r.scopes); toast("Токен сохранён");
+    await api(`/sellers/${btn.dataset.id}/token`, "PUT", { token: v });
+    $("#newTok").value = ""; cache = {}; await viewSettings(Number(btn.dataset.id)); toast("Токен проверен и сохранён");
+  }); },
+  async "conn-recheck"(btn) { await busy(btn, async () => {
+    await api(`/sellers/${btn.dataset.id}/check`, "POST"); await viewSettings(Number(btn.dataset.id)); toast("Подключение проверено");
   }); },
   async "price-open"(btn) { const nm = Number(btn.dataset.nm); priceOpen = priceOpen === nm ? null : nm; await viewPricing(Number(btn.dataset.id)); },
   async "comp-add"(btn) { await busy(btn, async () => {
