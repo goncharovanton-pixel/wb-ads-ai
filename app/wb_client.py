@@ -6,6 +6,7 @@
 с пустым списком).
 """
 import asyncio
+import logging
 import time
 
 from typing import Optional
@@ -14,14 +15,64 @@ import httpx
 
 from .config import settings
 
+log = logging.getLogger("wbads.wb")
+
 BASE = "https://advert-api.wildberries.ru"
 MAX_429_WAIT = 60  # с: дольше ждать в запросе не будем
 _penalty: dict[tuple, float] = {}  # (хвост токена, группа) -> до какого времени WB запретил запросы
 
+
+def _store_path() -> str:
+    """Запреты WB переживают перезапуск: файл рядом с базой (иначе после обновления сервис сразу
+    стучится снова и WB продлевает запрет)."""
+    import os
+    url = settings.database_url
+    base = url.split("///", 1)[1] if url.startswith("sqlite") and "///" in url else "."
+    return os.path.join(os.path.dirname(base) or ".", "wb_limits.json")
+
+
+def _load_blocks():
+    import json
+    try:
+        with open(_store_path()) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    t = time.time()
+    for name, target in (("adv", _penalty), ("comm", None)):
+        for k, until in (data.get(name) or {}).items():
+            if until > t:
+                key = tuple(k.split("|", 1))
+                (target if target is not None else _blocked_early)[key] = until
+
+
+def _save_blocks():
+    import json
+    t = time.time()
+    data = {"adv": {"|".join(k): v for k, v in _penalty.items() if v > t},
+            "comm": {"|".join(k): v for k, v in _blocked.items() if v > t}}
+    try:
+        tmp = _store_path() + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        import os
+        os.replace(tmp, _store_path())
+    except OSError as e:
+        log.warning("не удалось сохранить запреты WB: %s", e)
+
+
+_blocked_early: dict[tuple, float] = {}  # заполняется при загрузке до объявления _blocked ниже
+
+
+def block_left(token: str, group: str) -> float:
+    """Сколько секунд ещё действует запрет WB для группы методов «Продвижения» (0 — запрета нет)."""
+    return max(0.0, _penalty.get((token[-16:], group), 0) - time.time())
+
 # имя -> (HTTP-метод, путь, минимальная пауза между запросами в секундах)
 ENDPOINTS = {
     "count":     ("GET",   "/adv/v1/promotion/count",   0.25),
-    "adverts":   ("GET",   "/api/advert/v2/adverts",    0.25),
+    # список кампаний: второй запрос сразу после первого WB наказывает запретом до часа (12.2026) — пауза минута
+    "adverts":   ("GET",   "/api/advert/v2/adverts",    61.0),
     "fullstats": ("GET",   "/adv/v3/fullstats",         21.0),
     "min_bids":  ("POST",  "/api/advert/v1/bids/min",   3.5),
     "set_bids":  ("PATCH", "/api/advert/v1/bids",       0.25),
@@ -31,6 +82,7 @@ ENDPOINTS = {
     "budgets":   ("POST",  "/api/advert/v2/budget",     3.0),
     "deposit":   ("POST",  "/adv/v1/budget/deposit",    1.0),
     "start":     ("GET",   "/adv/v0/start",             0.25),
+    "pause":     ("GET",   "/adv/v0/pause",             0.25),
     # продажи: API «Статистика», 1 запрос в минуту на метод
     "st_orders": ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/orders", 61.0),
     "st_sales":  ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/sales",  61.0),
@@ -88,6 +140,10 @@ class WBError(Exception):
     pass
 
 
+class WBNetworkError(WBError):
+    """Ответ WB не получен: запрос мог и пройти. Для записи (пополнение, ставка) исход неизвестен."""
+
+
 class _Limiter:
     """Лимиты WB считаются на кабинет продавца, поэтому лимитер один на продавца."""
 
@@ -140,8 +196,14 @@ class WBClient:
         async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30, proxy=_proxy()) as http:
             for attempt in range(4):
                 await self._limiter.wait(group, interval)
-                resp = await http.request(method, path, params=params, json=json)
+                try:
+                    resp = await http.request(method, path, params=params, json=json)
+                except httpx.HTTPError as e:  # сеть: исход неизвестен — отдаём как ошибку WB, вызывающий решает
+                    raise WBNetworkError(f"{method} {path}: сбой сети ({type(e).__name__}): {e}") from e
                 if resp.status_code == 429 and attempt < 3:
+                    log.warning("WB 429 %s: %s; %s", name,
+                                {k: v for k, v in resp.headers.items() if k.lower().startswith("x-ratelimit") or k.lower() == "retry-after"},
+                                resp.text[:300])
                     retry = resp.headers.get("X-Ratelimit-Retry")
                     try:
                         wait = float(retry) if retry else interval * 2 ** (attempt + 1)
@@ -149,11 +211,29 @@ class WBClient:
                         wait = interval * 2 ** (attempt + 1)
                     if wait > MAX_429_WAIT:  # долгий запрет: запоминаем и выходим, а не спим под замком цикла
                         _penalty[key] = time.time() + wait
+                        _save_blocks()
+                        if wait >= 1800:
+                            from . import notify
+                            await notify.send(f"⏳ WB ограничил запросы {path} на {int(wait // 60)} мин — сервис подождёт и продолжит сам")
                         raise WBError(f"{method} {path}: WB ограничил запросы на {int(wait)} с")
                     await asyncio.sleep(wait)
                     continue
                 if resp.status_code >= 400:
                     raise WBError(f"{method} {path} -> {resp.status_code}: {resp.text[:300]}")
+                lim = {h: resp.headers.get(h) for h in ("X-Ratelimit-Limit", "X-Ratelimit-Remaining", "X-Ratelimit-Reset")}
+                if lim["X-Ratelimit-Remaining"] is not None:
+                    if lim["X-Ratelimit-Remaining"] in ("0", "1"):
+                        log.info("лимит WB %s: %s", name, lim)
+                    if lim["X-Ratelimit-Remaining"] == "0":  # запросы кончились — ждём обнуления сами, без 429
+                        try:
+                            reset = float(lim["X-Ratelimit-Reset"] or 0)
+                        except ValueError:
+                            reset = 0
+                        if reset > MAX_429_WAIT:
+                            _penalty[key] = time.time() + reset
+                            _save_blocks()
+                        elif reset > 0:
+                            self._limiter._next[group] = max(self._limiter._next.get(group, 0), time.monotonic() + reset)
                 return resp.json() if resp.content else None
         raise WBError(f"{method} {path}: превышен лимит запросов")
 
@@ -209,6 +289,10 @@ class WBClient:
         data = await self._call("deposit", params={"id": advert_id},
                                 json={"sum": int(rub), "type": int(source), "return": True}) or {}
         return float(data["total"]) if data.get("total") is not None else None
+
+    async def pause(self, advert_id: int):
+        """Поставить кампанию на паузу (статус 11)."""
+        await self._call("pause", params={"id": advert_id})
 
     async def start(self, advert_id: int):
         """Запуск кампании в статусе 4 (готова) или 11 (пауза)."""
@@ -457,7 +541,7 @@ class RateLimited(RuntimeError):
     pass
 
 
-_blocked: dict[tuple, float] = {}  # (токен-хеш, группа) -> до какого времени WB запретил запросы
+_blocked: dict[tuple, float] = _blocked_early  # (токен-хеш, группа) -> до какого времени WB запретил запросы
 _last: dict[tuple, float] = {}
 COMM_INTERVAL = 1.5  # с между запросами одной группы: лимиты «Вопросов и отзывов» и чатов жёсткие
 seen: dict[str, dict] = {}  # последние заголовки лимита по группам — для диагностики
@@ -481,7 +565,7 @@ class CommClient:
         wait = _last.get(k, 0) + COMM_INTERVAL - time.time()
         if wait > 0:
             await asyncio.sleep(wait)
-        async with httpx.AsyncClient(timeout=40) as http:
+        async with httpx.AsyncClient(timeout=40, proxy=_proxy()) as http:
             r = await http.request(method, url, headers={"Authorization": self._token}, **kw)
         _last[k] = time.time()
         # WB сообщает остаток и время до обнуления — если запросов не осталось, ждём сами, не дожидаясь 429
@@ -489,6 +573,7 @@ class CommClient:
         if r.status_code < 400 and r.headers.get("x-ratelimit-remaining") == "0":
             try:
                 _blocked[k] = time.time() + float(r.headers.get("x-ratelimit-reset") or 0)
+                _save_blocks()
             except ValueError:
                 pass
         if r.status_code == 429:
@@ -498,6 +583,7 @@ class CommClient:
             except ValueError:
                 sec = 60.0
             _blocked[k] = time.time() + max(sec, 5)
+            _save_blocks()
             raise RateLimited(f"WB ограничил запросы ({group}) на {int(sec)} с")
         if r.status_code >= 400:
             raise RuntimeError(f"WB {r.status_code}: {r.text[:300]}")
@@ -528,3 +614,6 @@ class CommClient:
     async def send_chat(self, reply_sign: str, text: str):
         return await self._req("chat", "POST", self.CHAT + "/api/v1/seller/message",
                                files={"replySign": (None, reply_sign), "message": (None, text)})
+
+
+_load_blocks()

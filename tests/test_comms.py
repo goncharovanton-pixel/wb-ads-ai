@@ -22,6 +22,6 @@ def test_reply_checks_and_auto_rules():
     assert comms.check_reply("Звоните +7 (999) 123-45-67", 5000)[1]
     assert comms.check_reply("x" * 1200, 1000)[1]
     assert comms.auto_ok("review", 5, 4, False, True)[0] and not comms.auto_ok("review", 3, 4, False, True)[0]
-    assert not comms.auto_ok("review", 5, 4, True, True)[0] and comms.auto_ok("question", None, 4, False, True)[0]
+    assert not comms.auto_ok("review", 5, 4, True, True)[0] and not comms.auto_ok("question", None, 4, False, True)[0]
     now = datetime(2026, 12, 8, tzinfo=timezone.utc)
     assert comms.recent("2026-12-01T00:00:00Z", 30, now) and not comms.recent("2026-10-01T00:00:00Z", 30, now)

@@ -9,3 +9,4 @@ __pycache__/
 backups/
 data/
 deploy/tunnel/key
+wb_limits.json

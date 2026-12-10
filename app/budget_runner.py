@@ -9,9 +9,10 @@ from .config import settings
 from .crypto import decrypt
 from .models import BudgetRule, BudgetTopup, Item, Seller
 from .runner import MSK, msk_now
-from .wb_client import WBClient, WBError
+from .wb_client import WBClient, WBError, WBNetworkError
 
 log = logging.getLogger("wbads.budget")
+COUNTED = ("done", "dry_run", "pending", "unknown")
 
 
 def _day_start():
@@ -21,10 +22,11 @@ def _day_start():
 
 
 async def topped_today(session, seller_id: int, advert_id: int) -> float:
-    """Пополнено за сутки МСК: сделанные и пробные (чтобы DRY_RUN вёл себя как настоящий режим)."""
+    """Пополнено за сутки МСК: сделанные, пробные (чтобы DRY_RUN вёл себя как настоящий режим), а также
+    начатые и с неизвестным исходом — WB мог их принять, поэтому считаем их потраченными."""
     v = await session.scalar(select(func.sum(BudgetTopup.amount)).where(
         BudgetTopup.seller_id == seller_id, BudgetTopup.advert_id == advert_id,
-        BudgetTopup.status.in_(("done", "dry_run")), BudgetTopup.created_at >= _day_start()))
+        BudgetTopup.status.in_(COUNTED), BudgetTopup.created_at >= _day_start()))
     return float(v or 0)
 
 
@@ -33,7 +35,7 @@ async def failed_recently(session, seller_id: int, advert_id: int, minutes: int 
     since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
     return bool(await session.scalar(select(func.count(BudgetTopup.id)).where(
         BudgetTopup.seller_id == seller_id, BudgetTopup.advert_id == advert_id,
-        BudgetTopup.status == "failed", BudgetTopup.created_at >= since)))
+        BudgetTopup.status.in_(("failed", "unknown", "pending")), BudgetTopup.created_at >= since)))
 
 
 async def campaign_status(session, seller_id: int) -> dict[int, int]:
@@ -43,10 +45,18 @@ async def campaign_status(session, seller_id: int) -> dict[int, int]:
 
 async def topup_seller(session, seller: Seller) -> int:
     """Пополняет бюджеты кампаний с включённым правилом. Возвращает число пополнений (и пробных)."""
+    if not seller.autopilot or seller.halted:  # пополнения — часть управления рекламой: без него не тратим
+        return 0
     rules = (await session.scalars(select(BudgetRule).where(
         BudgetRule.seller_id == seller.id, BudgetRule.enabled.is_(True)))).all()
     if not rules:
         return 0
+    if seller.daily_cap:  # потолок расхода кабинета: достигнут или расход неизвестен — не пополняем
+        from .runner import cabinet_spend
+        spent = await cabinet_spend(session, seller.id)
+        if spent is None or spent >= seller.daily_cap:
+            log.info("пополнения кабинета %s пропущены: потолок %s, расход %s", seller.id, seller.daily_cap, spent)
+            return 0
     status = await campaign_status(session, seller.id)
     rules = [r for r in rules if status.get(int(r.advert_id)) in budget.TOPUP_STATUSES]
     if not rules:
@@ -67,6 +77,10 @@ async def topup_seller(session, seller: Seller) -> int:
         if settings.dry_run:
             row.status, row.budget_after = "dry_run", (before or 0) + amount
         else:
+            # запись до запроса: если процесс упадёт или сеть оборвётся, пополнение всё равно учтётся в лимите
+            row.status = "pending"
+            session.add(row)
+            await session.commit()
             try:
                 row.budget_after = await client.deposit(int(r.advert_id), amount, r.source)
                 row.status = "done"
@@ -78,10 +92,20 @@ async def topup_seller(session, seller: Seller) -> int:
                         row.reason += "; кампания запущена с паузы"
                     except WBError as e:
                         row.reason += f"; запустить не удалось: {e}"
+            except WBNetworkError as e:  # ответ не дошёл — WB мог пополнить: считаем потраченным, не повторяем час
+                row.status, row.error = "unknown", ("Исход неизвестен, проверьте бюджет в кабинете WB: " + str(e))[:500]
+                log.warning("пополнение кампании %s: исход неизвестен: %s", r.advert_id, e)
             except WBError as e:
                 row.status, row.error = "failed", str(e)[:500]
                 log.warning("пополнение кампании %s: %s", r.advert_id, e)
+            except Exception as e:
+                row.status, row.error = "unknown", ("Сбой во время пополнения: " + str(e))[:500]
+                log.exception("пополнение кампании %s", r.advert_id)
         session.add(row)
+        await session.commit()  # каждую строку сразу: откат цикла не сотрёт сделанные пополнения
         done += 1
-    await session.commit()
+        if row.status in ("done", "unknown"):
+            from . import notify
+            await notify.send(f"{'💰' if row.status == 'done' else '⚠️'} Пополнение кампании {r.advert_id}: {amount:g} ₽ — "
+                              + ("сделано" if row.status == "done" else row.error), seller=seller)
     return done

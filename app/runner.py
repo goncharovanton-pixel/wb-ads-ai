@@ -5,14 +5,14 @@ import logging
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 
 from . import engine as eng
 from . import parsing
 from .config import settings
 from .crypto import decrypt
 from .db import Session
-from .models import AdDay, BidChange, Cluster, Decision, Item, Product, RuleRow, Seller, now
+from .models import AdDay, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now
 from .wb_client import WBClient, WBError
 
 log = logging.getLogger("runner")
@@ -23,6 +23,15 @@ MSK = ZoneInfo("Europe/Moscow")  # сутки, дневной бюджет и с
 # каждая пересобирает строки кампаний.
 LOCK = asyncio.Lock()
 EXTERNAL = "Ставку поменяли вне сервиса: в кабинете WB или другим сервисом"
+# Автопилот не меняет ставку позиции чаще, чем раз в MIN_GAP минут: статистика окна обновляется раз в
+# полчаса, и иначе правило «снижаем на шаг» сработало бы несколько раз на одних и тех же цифрах.
+MIN_GAP_MIN = 60
+# Ставку поменяли руками (в кабинете WB или другим сервисом) — не трогаем позицию столько часов.
+EXTERNAL_FREEZE_H = 6
+# Список кампаний у WB под жёстким лимитом (12.2026: второй запрос подряд — запрет до часа). Быстрый цикл
+# ставок берёт его не чаще раза в ADVERTS_EVERY_MIN, в остальное время работает по сохранённым ставкам.
+ADVERTS_EVERY_MIN = 30
+_adverts_at: dict[int, float] = {}
 
 
 def msk_now() -> datetime:
@@ -58,6 +67,22 @@ async def sync_seller(session, seller: Seller) -> int:
 
     ids = parsing.campaign_ids(await client.campaigns_count())
     rows = parsing.adverts(await client.adverts(ids)) if ids else []
+    import time as _t
+    _adverts_at[seller.id] = _t.time()
+
+    # все запросы к WB — до первой записи в базу: SQLite не держит блокировку записи во время сети
+    floors: dict[tuple[int, int, str], float] = {}
+    groups: dict[tuple[int, str], set[int]] = {}
+    for r in rows:
+        groups.setdefault((r["advert_id"], r["payment_type"]), set()).add(r["nm_id"])
+    for (advert_id, payment_type), nm_ids in groups.items():
+        try:
+            found = parsing.min_bids(await client.min_bids(advert_id, sorted(nm_ids), payment_type))
+        except WBError as e:  # без минимальной ставки работать можно, просто без нижней границы
+            log.warning("min bids %s: %s", advert_id, e)
+            continue
+        for (nm_id, zone), rub in found.items():
+            floors[(advert_id, nm_id, zone)] = rub
 
     stats = {}
     advert_ids = sorted({r["advert_id"] for r in rows})
@@ -73,19 +98,6 @@ async def sync_seller(session, seller: Seller) -> int:
         for (nm_id, day), x in parsing.ad_days(raw).items():
             session.add(AdDay(seller_id=seller.id, nm_id=nm_id, day=day, **x))
 
-    floors: dict[tuple[int, int, str], float] = {}
-    groups: dict[tuple[int, str], set[int]] = {}
-    for r in rows:
-        groups.setdefault((r["advert_id"], r["payment_type"]), set()).add(r["nm_id"])
-    for (advert_id, payment_type), nm_ids in groups.items():
-        try:
-            found = parsing.min_bids(await client.min_bids(advert_id, sorted(nm_ids), payment_type))
-        except WBError as e:  # без минимальной ставки работать можно, просто без нижней границы
-            log.warning("min bids %s: %s", advert_id, e)
-            continue
-        for (nm_id, zone), rub in found.items():
-            floors[(advert_id, nm_id, zone)] = rub
-
     old_bids = {(i.advert_id, i.nm_id, i.placement): i.bid for i in (await session.scalars(
         select(Item).where(Item.seller_id == seller.id))).all()}
     _note_external(session, seller.id, old_bids, rows)
@@ -96,14 +108,16 @@ async def sync_seller(session, seller: Seller) -> int:
                          min_bid=floors.get((r["advert_id"], r["nm_id"], r["placement"])),
                          views=st.get("views", 0), clicks=st.get("clicks", 0),
                          orders=st.get("orders", 0), spend=st.get("spend", 0.0),
-                         revenue=st.get("revenue", 0.0), spend_today=st.get("spend_today", 0.0)))
+                         revenue=st.get("revenue", 0.0),
+                         # WB не прислал статистику вовсе — расход неизвестен (None), а не ноль
+                         spend_today=st.get("spend_today", 0.0) if stats else None))
     seller.last_sync = now()
     seller.last_error = None
     await session.commit()
     return len(rows)
 
 
-async def apply_decision(session, seller: Seller, d: Decision, source: str = "user"):
+async def apply_decision(session, seller: Seller, d: Decision, source: str = "user", user: str = None):
     """Отправляет ставку в WB. Вызывать только при DRY_RUN=false.
     source: user — по кнопке, auto — автопилот (для истории ставок)."""
     client = WBClient(decrypt(seller.token_enc), seller.id)
@@ -114,7 +128,7 @@ async def apply_decision(session, seller: Seller, d: Decision, source: str = "us
         return
     d.status, d.error = "applied", None
     session.add(BidChange(seller_id=seller.id, advert_id=d.advert_id, nm_id=d.nm_id, placement=d.placement,
-                          old_bid=d.old_bid, new_bid=d.new_bid, source=source, reason=d.reason))
+                          old_bid=d.old_bid, new_bid=d.new_bid, source=source, reason=d.reason, user=user))
     await session.execute(update(Item).where(
         Item.seller_id == seller.id, Item.advert_id == d.advert_id,
         Item.nm_id == d.nm_id, Item.placement == d.placement).values(bid=d.new_bid))
@@ -164,11 +178,16 @@ async def decide_seller(session, seller: Seller) -> int:
 
     # расход товара за сегодня: статистика общая для зон одной кампании, считаем кампанию один раз
     spent_today: dict[int, float] = {}
+    unknown: set[int] = set()  # товары, по которым WB не прислал расход за сегодня
     seen = set()
     for it in items:
         if (it.advert_id, it.nm_id) not in seen:
             seen.add((it.advert_id, it.nm_id))
+            if it.spend_today is None:
+                unknown.add(it.nm_id)
             spent_today[it.nm_id] = spent_today.get(it.nm_id, 0.0) + (it.spend_today or 0.0)
+    cabinet_spent = sum(spent_today.values())
+    over_cap = bool(seller.daily_cap) and cabinet_spent >= seller.daily_cap
 
     zstats = await _zone_stats(session, seller.id, items)
     orders_by_zone: dict[tuple[int, str], int] = {}  # (товар, зона) -> заказы по всем кампаниям
@@ -195,7 +214,19 @@ async def decide_seller(session, seller: Seller) -> int:
         low_stock = eco.stock_days is not None and eco.stock_days < r.low_stock_days
         floor = it.min_bid or 0.0
 
-        if budget and spent_today.get(it.nm_id, 0.0) >= budget:
+        urgent = False  # снижение ради денег: идёт в обход паузы между изменениями
+        if over_cap:
+            res = eng.Result(floor if it.bid > floor else None,
+                             f"Потолок расхода кабинета: потрачено {cabinet_spent:.0f} из {seller.daily_cap:g} ₽ за сутки — ставка на минимум")
+            urgent = True
+        elif budget and it.nm_id in unknown:
+            res = eng.Result(None, "WB не прислал расход за сегодня — темп бюджета не считаем, ставку не трогаем")
+        elif budget and spent_today.get(it.nm_id, 0.0) >= budget:
+            urgent = True
+            from . import notify
+            name = (p.vendor_code or str(it.nm_id)) if p else str(it.nm_id)
+            await notify.send(f"💸 Дневной бюджет товара {name} исчерпан: {spent_today[it.nm_id]:.0f} из {budget:g} ₽ — ставки на минимум до конца суток",
+                              seller=seller, key=f"budget:{seller.id}:{it.nm_id}:{t.date()}", window=86400)
             res = eng.pace(it.payment_type, it.bid, it.min_bid, r, budget, spent_today[it.nm_id], share)
         elif low_stock:
             res = econ
@@ -216,17 +247,81 @@ async def decide_seller(session, seller: Seller) -> int:
                      placement=it.placement, payment_type=it.payment_type,
                      old_bid=it.bid, new_bid=res.new_bid, reason=res.reason)
         session.add(d)
-        created.append(d)
+        created.append((d, urgent and res.new_bid < it.bid))
     await session.flush()
 
-    # автоприменение: сервис не в DRY_RUN, владелец отдал управление рекламой (кабинет) и включил ИИ у товара
-    if not settings.dry_run and seller.autopilot:
-        for d in created:
+    # автоприменение: сервис не в DRY_RUN, кабинет не остановлен стоп-краном, владелец отдал управление
+    # рекламой (кабинет) и включил ИИ у товара; не чаще раза в MIN_GAP_MIN и не после ручной правки
+    if not settings.dry_run and seller.autopilot and not seller.halted:
+        last = await last_changes(session, seller.id)
+        t_now = now()
+        for d, urgent in created:
             p = products.get(d.nm_id)
-            if p and p.ai_enabled:
-                await apply_decision(session, seller, d, source="auto")
+            if not (p and p.ai_enabled):
+                continue
+            hold = hold_reason(last.get((d.advert_id, d.nm_id, d.placement), {}), t_now, urgent)
+            if hold:
+                d.reason = f"{d.reason}. Не применено: {hold}"
+                continue
+            await apply_decision(session, seller, d, source="auto")
     await session.commit()
     return len(created)
+
+
+async def rollback_plan(session, seller_id: int, at) -> list[dict]:
+    """Ставки на момент at по истории: последняя запись до at (new_bid) или, если её нет, первая после (old_bid).
+    Возвращает только позиции активных кампаний, где ставка сейчас другая."""
+    at = _aware(at)
+    items = (await session.scalars(select(Item).where(Item.seller_id == seller_id, Item.status.in_((9, 11))))).all()
+    hist: dict = {}
+    for c in (await session.scalars(select(BidChange).where(BidChange.seller_id == seller_id)
+                                    .order_by(BidChange.created_at))).all():
+        hist.setdefault((c.advert_id, c.nm_id, c.placement), []).append(c)
+    out = []
+    for it in items:
+        changes = hist.get((it.advert_id, it.nm_id, it.placement)) or []
+        before = [c for c in changes if _aware(c.created_at) <= at]
+        after = [c for c in changes if _aware(c.created_at) > at]
+        then = before[-1].new_bid if before else (after[0].old_bid if after else None)
+        if then is None or abs(then - (it.bid or 0)) < 0.005:
+            continue
+        out.append({"advert_id": it.advert_id, "nm_id": it.nm_id, "placement": it.placement,
+                    "payment_type": it.payment_type, "now": it.bid, "then": then})
+    return out
+
+
+def _aware(t):
+    from datetime import timezone
+    return t if t is None or t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+async def last_changes(session, seller_id: int) -> dict:
+    """Последнее изменение ставки позиции: сервисом/кнопкой и вне сервиса."""
+    out: dict = {}
+    rows = (await session.execute(
+        select(BidChange.advert_id, BidChange.nm_id, BidChange.placement, BidChange.source, func.max(BidChange.created_at))
+        .where(BidChange.seller_id == seller_id, BidChange.created_at >= now() - timedelta(hours=EXTERNAL_FREEZE_H))
+        .group_by(BidChange.advert_id, BidChange.nm_id, BidChange.placement, BidChange.source))).all()
+    for a, nm, z, src, t in rows:
+        k = "external" if src == "external" else "ours"
+        d = out.setdefault((a, nm, z), {})
+        t = _aware(t)
+        if d.get(k) is None or t > d[k]:
+            d[k] = t
+    return out
+
+
+def hold_reason(last: dict, t_now, urgent: bool) -> str:
+    """Почему автопилот сейчас не трогает позицию (пустая строка — можно)."""
+    ext = last.get("external")
+    if ext and t_now - ext < timedelta(hours=EXTERNAL_FREEZE_H):
+        left = EXTERNAL_FREEZE_H * 60 - int((t_now - ext).total_seconds() // 60)
+        return f"ставку меняли вручную, позицию не трогаем ещё {left // 60} ч {left % 60} мин"
+    ours = last.get("ours")
+    if not urgent and ours and t_now - ours < timedelta(minutes=MIN_GAP_MIN):
+        left = MIN_GAP_MIN - int((t_now - ours).total_seconds() // 60)
+        return f"ставку меняли {MIN_GAP_MIN - left} мин назад, следующее изменение не раньше чем через {left} мин"
+    return ""
 
 
 async def pace_seller(session, seller: Seller) -> int:
@@ -237,7 +332,11 @@ async def pace_seller(session, seller: Seller) -> int:
     if not ids:
         return 0
     client = WBClient(decrypt(seller.token_enc), seller.id)
-    rows = parsing.adverts(await client.adverts(ids))
+    import time as _t
+    rows = []
+    if _t.time() - _adverts_at.get(seller.id, 0) >= ADVERTS_EVERY_MIN * 60:
+        rows = parsing.adverts(await client.adverts(ids))
+        _adverts_at[seller.id] = _t.time()
     by_key = {(i.advert_id, i.nm_id, i.placement): i for i in items}
     _note_external(session, seller.id, {k: i.bid for k, i in by_key.items()}, rows)
     for r in rows:
@@ -246,8 +345,8 @@ async def pace_seller(session, seller: Seller) -> int:
             it.bid, it.status = r["bid"], r["status"]
     today = msk_now().date().isoformat()
     stats = parsing.fullstats(await client.fullstats(ids, today, today), today=today)
-    for it in items:
-        it.spend_today = stats.get((it.advert_id, it.nm_id), {}).get("spend_today", 0.0)
+    for it in items:  # пустой ответ WB — расход неизвестен: темп по нему не считаем
+        it.spend_today = stats.get((it.advert_id, it.nm_id), {}).get("spend_today", 0.0) if stats else None
     await session.flush()
     return await decide_seller(session, seller)
 
@@ -262,64 +361,124 @@ async def run_all():
 
 async def run_seller(sid: int):
     """Полный проход по одному кабинету (плановый цикл и первая загрузка нового кабинета)."""
-    if True:  # отступ сохранён от прежнего цикла в run_all
-        async with LOCK, Session() as session:
-            seller = await session.get(Seller, sid)
-            if seller is None:
-                return
-            try:
-                ads_error = None
-                try:  # реклама: сбой (например, лимит WB) не должен отменять продажи, воронку и финансы
-                    await sync_seller(session, seller)
-                    from . import cluster_runner  # импорт здесь: модуль сам импортирует runner
-                    try:  # кластеры до ставок: по ним статистика делится на поиск и рекомендации
-                        await cluster_runner.sync_clusters(session, seller)
-                    except Exception:
-                        log.exception("clusters, seller %s", sid)
-                        await session.rollback()
-                        await session.refresh(seller)  # rollback сбрасывает объект продавца
-                    await decide_seller(session, seller)
-                    try:  # сбой кластеров не должен отменять основную синхронизацию
-                        await cluster_runner.decide_clusters(session, seller)
-                    except Exception:
-                        log.exception("cluster actions, seller %s", sid)
-                        await session.rollback()
-                        await session.refresh(seller)
-                except Exception as e:
-                    log.exception("ads, seller %s", sid)
-                    await session.rollback()
-                    await session.refresh(seller)
-                    ads_error = f"Реклама: {e}"[:500]
-                try:
-                    from . import sales_runner
-                    await sales_runner.sync_sales(session, seller)
+    async with LOCK, Session() as session:
+        seller = await session.get(Seller, sid)
+        if seller is None:
+            return
+        try:
+            ads_error = None
+            try:  # реклама: сбой (например, лимит WB) не должен отменять продажи, воронку и финансы
+                await sync_seller(session, seller)
+                from . import cluster_runner  # импорт здесь: модуль сам импортирует runner
+                try:  # кластеры до ставок: по ним статистика делится на поиск и рекомендации
+                    await cluster_runner.sync_clusters(session, seller)
                 except Exception:
-                    log.exception("sales, seller %s", sid)
+                    log.exception("clusters, seller %s", sid)
                     await session.rollback()
                     await session.refresh(seller)  # rollback сбрасывает объект продавца
-                try:  # воронка по дням: лимит WB жёсткий, поэтому не чаще раза в 2 часа
-                    from . import sales_runner
-                    await sales_runner.sync_funnel(session, seller, min_interval_hours=2)
+                await decide_seller(session, seller)
+                try:  # сбой кластеров не должен отменять основную синхронизацию
+                    await cluster_runner.decide_clusters(session, seller)
                 except Exception:
-                    log.exception("funnel, seller %s", sid)
+                    log.exception("cluster actions, seller %s", sid)
                     await session.rollback()
                     await session.refresh(seller)
-                try:  # финансовый отчёт меняется раз в неделю — тянем не чаще раза в 6 часов
-                    from . import finance_runner
-                    await finance_runner.sync_finance(session, seller, min_interval_hours=6)
-                except Exception:
-                    log.exception("finance, seller %s", sid)
-                    await session.rollback()
-                    await session.refresh(seller)  # rollback сбрасывает объект продавца
-                if ads_error:  # остальное собрали — ошибку рекламы показываем в панели
-                    seller.last_error = ads_error
-                    await session.commit()
             except Exception as e:
-                log.exception("seller %s", sid)
+                log.exception("ads, seller %s", sid)
                 await session.rollback()
-                seller = await session.get(Seller, sid)
-                seller.last_error = str(e)[:500]
+                await session.refresh(seller)
+                ads_error = f"Реклама: {e}"[:500]
+            try:
+                from . import sales_runner
+                await sales_runner.sync_sales(session, seller)
+            except Exception:
+                log.exception("sales, seller %s", sid)
+                await session.rollback()
+                await session.refresh(seller)  # rollback сбрасывает объект продавца
+            try:  # воронка по дням: лимит WB жёсткий, поэтому не чаще раза в 2 часа
+                from . import sales_runner
+                await sales_runner.sync_funnel(session, seller, min_interval_hours=2)
+            except Exception:
+                log.exception("funnel, seller %s", sid)
+                await session.rollback()
+                await session.refresh(seller)
+            try:  # финансовый отчёт меняется раз в неделю — тянем не чаще раза в 6 часов
+                from . import finance_runner
+                await finance_runner.sync_finance(session, seller, min_interval_hours=6)
+            except Exception:
+                log.exception("finance, seller %s", sid)
+                await session.rollback()
+                await session.refresh(seller)  # rollback сбрасывает объект продавца
+            if ads_error:  # остальное собрали — ошибку рекламы показываем в панели
+                seller.last_error = ads_error
                 await session.commit()
+                from . import notify
+                await notify.send("⚠️ " + ads_error, seller=seller)
+        except Exception as e:
+            log.exception("seller %s", sid)
+            await session.rollback()
+            seller = await session.get(Seller, sid)
+            seller.last_error = str(e)[:500]
+            await session.commit()
+
+
+async def cabinet_spend(session, seller_id: int):
+    """Расход кабинета на рекламу за сегодня, ₽ (по активным кампаниям); None — WB не прислал расход."""
+    total, seen = 0.0, set()
+    for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
+        if (it.advert_id, it.nm_id) in seen:
+            continue
+        seen.add((it.advert_id, it.nm_id))
+        if it.spend_today is None and it.status == 9:
+            return None
+        total += it.spend_today or 0.0
+    return total
+
+
+async def enforce_cap(session, seller: Seller) -> str:
+    """Потолок расхода кабинета: при превышении — пауза кампаний с товарами под ИИ; в новые сутки — запуск
+    тех, что ставил на паузу сервис. Работает только при отданном управлении и без DRY_RUN/стоп-крана."""
+    if settings.dry_run or seller.halted or not seller.autopilot:
+        return ""
+    client = WBClient(decrypt(seller.token_enc), seller.id)
+    today = msk_now().date().isoformat()
+    from . import notify
+    msg = ""
+    for cp in (await session.scalars(select(CapPause).where(
+            CapPause.seller_id == seller.id, CapPause.resumed.is_(False), CapPause.day < today))).all():
+        try:
+            await client.start(int(cp.advert_id))
+            cp.resumed, cp.error = True, None
+            msg += f"Кампания {cp.advert_id} снова запущена (новые сутки после потолка расхода). "
+        except WBError as e:
+            cp.error = str(e)[:500]
+        await session.commit()
+    if not seller.daily_cap:
+        return msg
+    spent = await cabinet_spend(session, seller.id)
+    if spent is None or spent < seller.daily_cap:
+        return msg
+    ai = {p.nm_id for p in (await session.scalars(select(Product).where(
+        Product.seller_id == seller.id, Product.ai_enabled.is_(True)))).all()}
+    done_today = {c.advert_id for c in (await session.scalars(select(CapPause).where(
+        CapPause.seller_id == seller.id, CapPause.day == today))).all()}
+    targets = sorted({it.advert_id for it in (await session.scalars(select(Item).where(
+        Item.seller_id == seller.id, Item.status == 9))).all() if it.nm_id in ai} - done_today)
+    paused = []
+    for aid in targets:
+        row = CapPause(seller_id=seller.id, advert_id=aid, day=today)
+        try:
+            await client.pause(int(aid))
+            paused.append(aid)
+        except WBError as e:
+            row.error = str(e)[:500]
+        session.add(row)
+        await session.commit()
+    if paused:
+        msg += (f"Потолок расхода кабинета: потрачено {spent:.0f} из {seller.daily_cap:g} ₽ — на паузу до завтра: "
+                + ", ".join(map(str, paused)))
+        await notify.send("⛔ " + msg, seller=seller)
+    return msg
 
 
 async def pace_all():
@@ -333,6 +492,11 @@ async def pace_all():
                 await pace_seller(session, seller)
             except Exception:
                 log.exception("bid cycle, seller %s", sid)
+                await session.rollback()
+            try:
+                await enforce_cap(session, seller)
+            except Exception:
+                log.exception("daily cap, seller %s", sid)
                 await session.rollback()
             try:
                 from .budget_runner import topup_seller  # здесь, чтобы не было циклического импорта

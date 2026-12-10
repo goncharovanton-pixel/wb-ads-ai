@@ -22,6 +22,11 @@ class Seller(Base):
     name: Mapped[str] = mapped_column(String(200))
     token_enc: Mapped[str] = mapped_column(Text)
     autopilot: Mapped[bool] = mapped_column(Boolean, default=False)  # управление рекламой отдано сервису
+    # жёсткий потолок расхода на рекламу по кабинету за сутки МСК, ₽: выше — ставки на минимум, пополнений нет,
+    # кампании под ИИ — на паузу до следующих суток. None — без потолка
+    daily_cap: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # стоп-кран: сервис ничего не отправляет в WB по этому кабинету (ставки, пополнения, ответы, поставки)
+    halted: Mapped[bool] = mapped_column(Boolean, default=False)
     # отзывы, вопросы и чаты: off — не трогать, draft — черновики ИИ на утверждение, auto — отправлять сразу
     reviews_mode: Mapped[str] = mapped_column(String(10), default="draft")
     reviews_auto_min: Mapped[int] = mapped_column(Integer, default=4)  # автоответ только на отзывы с оценкой от N
@@ -210,7 +215,7 @@ class Item(Base):
     orders: Mapped[int] = mapped_column(Integer, default=0)
     spend: Mapped[float] = mapped_column(Float, default=0.0)
     revenue: Mapped[float] = mapped_column(Float, default=0.0)
-    spend_today: Mapped[Optional[float]] = mapped_column(Float, default=0.0, nullable=True)
+    spend_today: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # None — WB не прислал расход (не ноль!)
     # статистика именно этой зоны (поиск — по кластерам, рекомендации — остаток); None — не делится
     z_views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     z_clicks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -234,6 +239,73 @@ class BidChange(Base):
     new_bid: Mapped[float] = mapped_column(Float)
     source: Mapped[str] = mapped_column(String(10))
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    user: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)  # кто нажал (для source=user)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CapPause(Base):
+    """Кампании, которые сервис поставил на паузу из-за потолка расхода кабинета: в новые сутки запускает обратно."""
+    __tablename__ = "cap_pauses"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))  # сутки МСК, когда поставили на паузу
+    resumed: Mapped[bool] = mapped_column(Boolean, default=False)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Account(Base):
+    """Пространство клиента: свои кабинеты WB, пользователи, уведомления. 1 — владелец платформы."""
+    __tablename__ = "accounts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), default="")
+    kind: Mapped[str] = mapped_column(String(10), default="tester")  # platform / tester
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    max_cabinets: Mapped[int] = mapped_column(Integer, default=3)
+    invite: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Invite(Base):
+    """Одноразовая ссылка-приглашение в фокус-группу: человек сам создаёт аккаунт, логин и пароль."""
+    __tablename__ = "invites"
+    code: Mapped[str] = mapped_column(String(64), primary_key=True)
+    note: Mapped[str] = mapped_column(String(300), default="")  # кому: имя, компания
+    created_by: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    account_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class ActionLog(Base):
+    """Журнал действий людей и важных действий сервиса: кто, что, где."""
+    __tablename__ = "action_log"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    seller_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    user: Mapped[str] = mapped_column(String(100))
+    action: Mapped[str] = mapped_column(String(100))
+    details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+
+class AppSetting(Base):
+    """Настройки сервиса целиком (не кабинета): токен Telegram-бота (зашифрован), версии сессий и т. п."""
+    __tablename__ = "app_settings"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class TgChat(Base):
+    """Чаты Telegram, куда сервис шлёт уведомления (привязываются кодом из Настроек)."""
+    __tablename__ = "tg_chats"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, default=1, index=True)  # чьи уведомления получает чат
+    title: Mapped[str] = mapped_column(String(200), default="")
+    user: Mapped[str] = mapped_column(String(100), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -260,7 +332,7 @@ class BudgetTopup(Base):
     source: Mapped[int] = mapped_column(Integer)
     budget_before: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     budget_after: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    status: Mapped[str] = mapped_column(String(10))  # done / dry_run / failed
+    status: Mapped[str] = mapped_column(String(10))  # pending / done / unknown / dry_run / failed
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -368,6 +440,7 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(200), default="")
     role: Mapped[str] = mapped_column(String(10), default="manager")  # owner / manager
     password_hash: Mapped[str] = mapped_column(String(200))
+    token_version: Mapped[int] = mapped_column(Integer, default=0)  # +1 — все выданные сессии недействительны
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

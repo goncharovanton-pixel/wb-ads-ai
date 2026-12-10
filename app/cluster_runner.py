@@ -51,7 +51,8 @@ async def sync_clusters(session, seller: Seller) -> int:
     if items:
         rule = await get_rule(session, seller.id)
         days = max(1, min(31, rule.window_days))
-        end = date.today()
+        from .runner import msk_now
+        end = msk_now().date()  # сутки WB — по Москве, как и остальная статистика
         begin = end - timedelta(days=days - 1)
         client = WBClient(decrypt(seller.token_enc), seller.id)
         pairs = [{"advert_id": a, "nm_id": n} for a, n in sorted(items)]

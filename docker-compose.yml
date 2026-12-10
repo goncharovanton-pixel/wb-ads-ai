@@ -16,6 +16,9 @@ services:
     expose:
       - "8000"
     restart: unless-stopped
+    logging: &logs  # логи не съедят диск: 5 файлов по 10 МБ
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
 
   # HTTPS: Caddy сам получает сертификат Let's Encrypt для домена из SITE_ADDRESS.
   # Без домена — SITE_ADDRESS=:80 (только http, пароль идёт открытым текстом — лучше завести домен).
@@ -33,6 +36,7 @@ services:
     depends_on:
       - app
     restart: unless-stopped
+    logging: *logs
 
   # SSH-туннель до сервера-посредника: SOCKS5 на tunnel:1080 внутри docker-сети (наружу не открыт).
   # На посреднике ничего ставить не нужно — только SSH-доступ по ключу.

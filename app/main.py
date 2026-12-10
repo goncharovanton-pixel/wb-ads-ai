@@ -9,21 +9,22 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import notify, reports
 from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
-from .auth import ROLES, Principal, check_password, hash_password, make_token, read_token
+from .auth import ROLES, Principal, check_password, hash_password, login_blocked, login_failed, login_ok, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
 from .config import settings
 from .crypto import decrypt, encrypt
 from .db import Session as SessionMaker, engine, get_session
-from .models import (Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
+from .models import (Account, Invite, ActionLog, AppSetting, CapPause, TgChat, Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
 logging.basicConfig(level=logging.INFO)
@@ -39,8 +40,23 @@ async def _loop(minutes: int, job, name: str, first: float = None):
         delay = minutes
         try:
             await job()
+            reports.HEARTBEAT[name] = time.time()
         except Exception:
             log.exception("%s упал", name)
+
+
+def _periods() -> dict[str, int]:
+    """Циклы, за которыми следит сторож (минуты)."""
+    return {"плановый цикл": settings.cycle_minutes, "цикл ставок": settings.bid_cycle_minutes,
+            "отзывы и чаты": settings.comms_minutes}
+
+
+async def _watchdog():
+    """Сообщить в Telegram, если цикл давно не проходил (сервис жив, но работа встала)."""
+    from . import notify
+    bad = reports.stale(_periods())
+    if bad:
+        await notify.send("🛑 Сервис работает, но циклы встали:\n" + "\n".join(bad))
 
 
 async def _backup():
@@ -84,7 +100,11 @@ def _ensure_columns(conn):
         "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0"},
         "sellers": {"reviews_mode": "VARCHAR(10) DEFAULT 'draft'", "reviews_auto_min": "INTEGER DEFAULT 4",
                     "reviews_days": "INTEGER DEFAULT 30", "reply_style": "TEXT", "chat_mode": "VARCHAR(10) DEFAULT 'draft'",
-                    "chat_next": "BIGINT"},
+                    "chat_next": "BIGINT", "daily_cap": "FLOAT", "halted": f"BOOLEAN DEFAULT {false}"},
+        "bid_changes": {"user": "VARCHAR(100)"},
+        "action_log": {"account_id": "INTEGER DEFAULT 1"},
+        "tg_chats": {"account_id": "INTEGER DEFAULT 1"},
+        "users": {"token_version": "INTEGER DEFAULT 0"},
     }
     insp = inspect(conn)
     for table, columns in wanted.items():
@@ -102,6 +122,10 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_columns)
     await _migrate_costs()
+    async with SessionMaker() as s:  # аккаунт владельца платформы: к нему относится всё, что было до фокус-группы
+        if await s.get(Account, 1) is None:
+            s.add(Account(id=1, name="Владелец", kind="platform", max_cabinets=100))
+            await s.commit()
     if not settings.dry_run:  # очередь ответов, прерванная перезапуском, продолжается сама
         async with SessionMaker() as s:
             for sid in set((await s.scalars(select(Review.seller_id).where(Review.status == "queued"))).all()):
@@ -112,7 +136,10 @@ async def lifespan(app: FastAPI):
              # новости, уведомления, тарифы, комиссии, замеры WB: раз в час, первый раз через 2 минуты после запуска
              asyncio.create_task(_loop(60, news_runner.run_all, "изменения WB", first=2)),
              asyncio.create_task(_loop(60, _daily_briefs, "советы на сводке", first=20)),
-             asyncio.create_task(_loop(settings.comms_minutes, comms_runner.run_all, "отзывы и чаты"))]
+             asyncio.create_task(_loop(settings.comms_minutes, comms_runner.run_all, "отзывы и чаты")),
+             asyncio.create_task(_loop(1, notify.poll, "telegram", first=0.2)),
+             asyncio.create_task(_loop(15, reports.daily, "ежедневный отчёт", first=1)),
+             asyncio.create_task(_loop(15, _watchdog, "сторож циклов"))]
     await _backup()  # копия при каждом запуске: перед обновлением версии она особенно нужна
     yield
     for t in tasks:
@@ -125,18 +152,80 @@ app = FastAPI(title="WB Ads AI", lifespan=lifespan)
 bearer = HTTPBearer(auto_error=False)
 
 
-async def auth(creds: HTTPAuthorizationCredentials = Depends(bearer),
+# объект в пути запроса -> модель, по которой видно, чей это кабинет
+_OWNED = (("/api/reviews/", "rid", "Review"), ("/api/chats/", "cid", "Chat"),
+          ("/api/supply-requests/", "rid", "SupplyRequest"), ("/api/decisions/", "decision_id", "Decision"),
+          ("/api/cluster-actions/", "action_id", "ClusterAction"))
+
+
+async def _tenant_guard(request: Request, p: Principal, session) -> None:
+    """Изоляция клиентов: кабинет (или объект кабинета) из пути запроса должен принадлежать аккаунту
+    пользователя. Чужой — 404, как будто его нет. Одна проверка на все эндпоинты: новые защищены сами."""
+    from . import models as M
+    seller_id = request.path_params.get("seller_id")
+    if seller_id is None:
+        for prefix, param, model in _OWNED:
+            if request.url.path.startswith(prefix) and param in request.path_params:
+                try:
+                    obj = await session.get(getattr(M, model), int(request.path_params[param]))
+                except ValueError:
+                    obj = None
+                seller_id = obj.seller_id if obj is not None else None
+                break
+    if seller_id is None:
+        return
+    try:
+        seller = await session.get(Seller, int(seller_id))
+    except ValueError:
+        seller = None
+    if seller is not None and (seller.account_id or 1) != p.account_id:
+        raise HTTPException(404, "Не найдено")
+
+
+async def auth(request: Request, creds: HTTPAuthorizationCredentials = Depends(bearer),
                session: AsyncSession = Depends(get_session)) -> Principal:
     """Кто делает запрос. Токен выдаёт /api/login."""
     p = read_token(creds.credentials) if creds else None
     if p is None:
         raise HTTPException(401, "Войдите заново")
+    if p.account_id != 1:
+        acc = await session.get(Account, p.account_id)
+        if acc is None or not acc.active:
+            raise HTTPException(401, "Доступ закрыт")
     if p.user_id is not None:  # пользователя могли удалить или сменить ему роль
         user = await session.get(User, p.user_id)
         if user is None:
             raise HTTPException(401, "Пользователь удалён")
+        if (user.token_version or 0) != p.version:
+            raise HTTPException(401, "Сессия завершена — войдите заново")
         p.role = user.role
+    elif p.version != await _admin_version(session):
+        raise HTTPException(401, "Сессия завершена — войдите заново")
+    await _tenant_guard(request, p, session)
     return p
+
+
+def is_platform(p: Principal) -> bool:
+    """Владелец платформы: руководитель аккаунта 1 (приглашения, фокус-группа, Telegram-бот)."""
+    return p.is_owner and p.account_id == 1
+
+
+async def platform(user: Principal = Depends(auth)) -> Principal:
+    if not is_platform(user):
+        raise HTTPException(403, "Доступно только владельцу сервиса")
+    return user
+
+
+async def _admin_version(session) -> int:
+    row = await session.get(AppSetting, "admin_version")
+    return int(row.value) if row and row.value else 0
+
+
+async def audit(session, user, action: str, details: str = "", seller_id: Optional[int] = None):
+    """Журнал действий людей: кто, что, где. Пишется в той же транзакции, что и само действие."""
+    who = user.login if hasattr(user, "login") else str(user)
+    session.add(ActionLog(account_id=getattr(user, "account_id", 1), seller_id=seller_id, user=who, action=action,
+                          details=(details or "")[:2000]))
 
 
 async def owner(user: Principal = Depends(auth)) -> Principal:
@@ -172,14 +261,15 @@ class SellerPatch(BaseModel):
     reviews_days: Optional[int] = Field(default=None, ge=1, le=365)
     reply_style: Optional[str] = Field(default=None, max_length=2000)
     chat_mode: Optional[str] = Field(default=None, pattern="^(off|draft|auto)$")
+    daily_cap: Optional[float] = Field(default=None, ge=0, le=10_000_000)  # 0 — снять потолок
 
 
 class RuleIO(BaseModel):
     mode: str = Field(pattern="^(drr|profit)$")
     target_drr: float = Field(gt=0, le=100)
     profit_share: float = Field(gt=0, le=100)
-    max_cpm: float = Field(gt=0)
-    max_cpc: float = Field(gt=0)
+    max_cpm: float = Field(gt=0, le=5000)  # ₽ за 1000 показов: выше — почти наверняка опечатка
+    max_cpc: float = Field(gt=0, le=500)  # ₽ за клик
     step_pct: float = Field(gt=0, le=50)
     min_clicks: int = Field(ge=1)
     min_views: int = Field(ge=1)
@@ -211,16 +301,46 @@ class LoginIn(BaseModel):
 
 
 @app.post("/api/login")
-async def login(body: LoginIn, session: AsyncSession = Depends(get_session)):
+async def login(body: LoginIn, request: Request, session: AsyncSession = Depends(get_session)):
     name = body.login.strip().lower()
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")).split(",")[0].strip()
+    keys = ("ip:" + ip, "login:" + name)
+    left = login_blocked(*keys)
+    if left:
+        raise HTTPException(429, f"Слишком много неудачных попыток входа. Попробуйте через {left // 60 + 1} мин.")
     if name == "admin" and hmac.compare_digest(body.password.encode(), settings.admin_token.encode()):
-        p = Principal(None, "admin", "owner")
+        p = Principal(None, "admin", "owner", 1, await _admin_version(session))
     else:
         user = await session.scalar(select(User).where(User.login == name))
         if user is None or not check_password(body.password, user.password_hash):
+            login_failed(*keys)
+            if login_blocked(*keys):
+                from . import notify
+                await notify.send(f"🔐 Подбор пароля к панели: 5 неудачных входов (логин «{name}», адрес {ip}). Вход с этого адреса закрыт на 15 минут.")
             raise HTTPException(401, "Неверный логин или пароль")
-        p = Principal(user.id, user.login, user.role, user.account_id)
+        acc = await session.get(Account, user.account_id) if user.account_id != 1 else None
+        if acc is not None and not acc.active:
+            raise HTTPException(403, "Доступ закрыт владельцем сервиса")
+        p = Principal(user.id, user.login, user.role, user.account_id, user.token_version or 0)
+    login_ok(*keys)
     return {"token": make_token(p), "login": p.login, "role": p.role}
+
+
+@app.post("/api/logout-all")
+async def logout_all(user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    """Завершить все сессии пользователей своего аккаунта (в том числе свою): например, если потерян телефон."""
+    for u in (await session.scalars(select(User).where(User.account_id == user.account_id))).all():
+        u.token_version = (u.token_version or 0) + 1
+    if user.account_id == 1:  # аварийный вход admin — только у владельца платформы
+        row = await session.get(AppSetting, "admin_version")
+        v = str(await _admin_version(session) + 1)
+        if row is None:
+            session.add(AppSetting(key="admin_version", value=v))
+        else:
+            row.value = v
+    await audit(session, user, "Завершены все сессии")
+    await session.commit()
+    return {"ok": True}
 
 
 @app.get("/api/state")
@@ -228,7 +348,145 @@ async def state(user: Principal = Depends(auth)):
     return {"dry_run": settings.dry_run, "cycle_minutes": settings.cycle_minutes,
             "bid_cycle_minutes": settings.bid_cycle_minutes,
             "ai": bool(settings.llm_api_key), "ai_model": memory.model_name(), "login": user.login, "role": user.role,
-            "role_name": ROLES[user.role]}
+            "role_name": ROLES[user.role], "platform": is_platform(user), "tester": user.account_id != 1}
+
+
+# ---------- фокус-группа: приглашения и аккаунты (только владелец платформы) ----------
+
+class InviteIn(BaseModel):
+    note: str = Field(default="", max_length=300)
+    days: int = Field(default=14, ge=1, le=90)
+
+
+def _invite_out(i: Invite) -> dict:
+    t = datetime.now(timezone.utc)
+    exp = i.expires_at if i.expires_at.tzinfo else i.expires_at.replace(tzinfo=timezone.utc)
+    state = "revoked" if i.revoked else "used" if i.used_at else "expired" if exp < t else "active"
+    return {"code": i.code, "note": i.note, "created_at": i.created_at, "expires_at": i.expires_at,
+            "used_at": i.used_at, "account_id": i.account_id, "state": state}
+
+
+@app.get("/api/invites")
+async def invites(user: Principal = Depends(platform), session: AsyncSession = Depends(get_session)):
+    return [_invite_out(i) for i in (await session.scalars(select(Invite).order_by(Invite.created_at.desc()))).all()]
+
+
+@app.post("/api/invites")
+async def create_invite(body: InviteIn, user: Principal = Depends(platform), session: AsyncSession = Depends(get_session)):
+    import secrets
+    i = Invite(code=secrets.token_urlsafe(18), note=body.note.strip(), created_by=user.login,
+               expires_at=datetime.now(timezone.utc) + timedelta(days=body.days))
+    session.add(i)
+    await audit(session, user, "Приглашение создано", f"{i.note or 'без пометки'}, на {body.days} дн.")
+    await session.commit()
+    return _invite_out(i)
+
+
+@app.delete("/api/invites/{code}")
+async def revoke_invite(code: str, user: Principal = Depends(platform), session: AsyncSession = Depends(get_session)):
+    i = await session.get(Invite, code)
+    if i is None:
+        raise HTTPException(404, "Приглашение не найдено")
+    i.revoked = True
+    await audit(session, user, "Приглашение отозвано", i.note)
+    await session.commit()
+    return _invite_out(i)
+
+
+@app.get("/api/accounts")
+async def accounts(user: Principal = Depends(platform), session: AsyncSession = Depends(get_session)):
+    """Участники фокус-группы: кабинеты, пользователи, когда подключились и последнее обновление данных."""
+    out = []
+    for a in (await session.scalars(select(Account).order_by(Account.id))).all():
+        sellers = (await session.scalars(select(Seller).where(Seller.account_id == a.id))).all()
+        users_ = (await session.scalars(select(User).where(User.account_id == a.id))).all()
+        out.append({"id": a.id, "name": a.name, "kind": a.kind, "active": a.active, "max_cabinets": a.max_cabinets,
+                    "created_at": a.created_at, "users": [u.login for u in users_],
+                    "cabinets": [{"name": x.name, "last_sync": x.last_sync, "last_error": x.last_error,
+                                  "autopilot": x.autopilot} for x in sellers]})
+    return out
+
+
+class AccountPatch(BaseModel):
+    active: Optional[bool] = None
+    max_cabinets: Optional[int] = Field(default=None, ge=0, le=50)
+
+
+@app.patch("/api/accounts/{account_id}")
+async def patch_account(account_id: int, body: AccountPatch, user: Principal = Depends(platform),
+                        session: AsyncSession = Depends(get_session)):
+    a = await session.get(Account, account_id)
+    if a is None or a.kind == "platform":
+        raise HTTPException(404, "Аккаунт не найден")
+    if body.active is not None:
+        a.active = body.active
+        # отключённый аккаунт: сервис перестаёт что-либо делать в WB по его кабинетам
+        for x in (await session.scalars(select(Seller).where(Seller.account_id == account_id))).all():
+            x.halted = not body.active or x.halted
+    if body.max_cabinets is not None:
+        a.max_cabinets = body.max_cabinets
+    await audit(session, user, "Аккаунт фокус-группы изменён", f"{a.name}: " + ", ".join(f"{k}={v}" for k, v in body.model_dump(exclude_none=True).items()))
+    await session.commit()
+    return {"ok": True}
+
+
+class JoinIn(BaseModel):
+    code: str = Field(min_length=10, max_length=64)
+    company: str = Field(min_length=1, max_length=200)
+    name: str = Field(default="", max_length=200)
+    login: str = Field(min_length=3, max_length=100, pattern=r"^[A-Za-z0-9._-]+$")
+    password: str = Field(min_length=8, max_length=200)
+
+
+async def _valid_invite(session, code: str) -> Invite:
+    i = await session.get(Invite, code)
+    exp = (i.expires_at if i.expires_at.tzinfo else i.expires_at.replace(tzinfo=timezone.utc)) if i else None
+    if i is None or i.revoked or i.used_at or exp < datetime.now(timezone.utc):
+        raise HTTPException(404, "Приглашение недействительно: оно уже использовано, отозвано или истекло. Попросите новое.")
+    return i
+
+
+@app.get("/api/join/{code}")
+async def join_check(code: str, request: Request, session: AsyncSession = Depends(get_session)):
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")).split(",")[0].strip()
+    if login_blocked("join:" + ip):
+        raise HTTPException(429, "Слишком много попыток. Попробуйте позже.")
+    try:
+        i = await _valid_invite(session, code)
+    except HTTPException:
+        login_failed("join:" + ip)
+        raise
+    return {"ok": True, "note": i.note}
+
+
+@app.post("/api/join")
+async def join(body: JoinIn, request: Request, session: AsyncSession = Depends(get_session)):
+    """Регистрация по приглашению: новый аккаунт (своё пространство) и его руководитель. Сразу выдаём вход."""
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")).split(",")[0].strip()
+    if login_blocked("join:" + ip):
+        raise HTTPException(429, "Слишком много попыток. Попробуйте позже.")
+    try:
+        i = await _valid_invite(session, body.code)
+    except HTTPException:
+        login_failed("join:" + ip)
+        raise
+    login_ = body.login.lower()
+    if login_ == "admin" or await session.scalar(select(User).where(User.login == login_)):
+        raise HTTPException(409, "Такой логин уже занят — придумайте другой")
+    acc = Account(name=body.company.strip(), kind="tester", invite=i.code)
+    session.add(acc)
+    await session.flush()
+    u = User(account_id=acc.id, login=login_, name=body.name.strip(), role="owner", password_hash=hash_password(body.password))
+    session.add(u)
+    i.used_at, i.account_id = datetime.now(timezone.utc), acc.id
+    await session.flush()
+    session.add(ActionLog(account_id=1, user=login_, action="Новый участник фокус-группы", details=f"{acc.name} ({i.note})"))
+    session.add(ActionLog(account_id=acc.id, user=login_, action="Аккаунт создан по приглашению", details=acc.name))
+    await session.commit()
+    from . import notify
+    await notify.send(f"👋 Новый участник фокус-группы: {acc.name}, логин {login_} (приглашение: {i.note or 'без пометки'})", dedup=False)
+    p = Principal(u.id, u.login, u.role, acc.id, 0)
+    return {"token": make_token(p), "login": p.login, "role": p.role}
 
 
 # ---------- пользователи (только руководитель) ----------
@@ -255,6 +513,7 @@ async def add_user(body: UserIn, user: Principal = Depends(owner), session: Asyn
     u = User(account_id=user.account_id, login=login_, name=body.name, role=body.role,
              password_hash=hash_password(body.password))
     session.add(u)
+    await audit(session, user, "Пользователь добавлен", f"{login_} ({ROLES[body.role]})")
     await session.commit()
     return as_dict(u, skip=("password_hash",))
 
@@ -266,6 +525,7 @@ async def delete_user(user_id: int, user: Principal = Depends(owner), session: A
         raise HTTPException(404, "Пользователь не найден")
     if u.id == user.user_id:
         raise HTTPException(409, "Нельзя удалить самого себя")
+    await audit(session, user, "Пользователь удалён", u.login)
     await session.delete(u)
     await session.commit()
     return {"ok": True}
@@ -298,10 +558,10 @@ def _totals(camps) -> dict:
     return t
 
 
-@app.get("/api/sellers", dependencies=[Depends(auth)])
-async def sellers(session: AsyncSession = Depends(get_session)):
+@app.get("/api/sellers")
+async def sellers(user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     out = []
-    for s in (await session.scalars(select(Seller).order_by(Seller.id))).all():
+    for s in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
         d = as_dict(s)
         by_nm = _campaigns((await session.scalars(select(Item).where(Item.seller_id == s.id))).all())
         camps = [c for cs in by_nm.values() for c in cs.values()]
@@ -403,26 +663,34 @@ async def feed(seller_id: int, session: AsyncSession = Depends(get_session)):
     return events[:300]
 
 
-@app.post("/api/sellers", dependencies=[Depends(owner)])
-async def add_seller(body: SellerIn, session: AsyncSession = Depends(get_session)):
+@app.post("/api/sellers")
+async def add_seller(body: SellerIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """Новый кабинет WB: проверяем токен (обязательные категории), не даём добавить тот же кабинет дважды,
     сохраняем и сразу в фоне собираем данные."""
     tok = body.token.strip()
+    mine = 0
     for s in (await session.scalars(select(Seller))).all():
+        mine += (s.account_id or 1) == user.account_id
         try:
             same = decrypt(s.token_enc) == tok
         except Exception:
             same = False
-        if same:
-            raise HTTPException(409, f"Этот токен уже подключён: кабинет «{s.name}»")
+        if same:  # чужое имя кабинета не раскрываем
+            raise HTTPException(409, f"Этот токен уже подключён: кабинет «{s.name}»" if (s.account_id or 1) == user.account_id
+                                else "Этот кабинет WB уже подключён к сервису другим пользователем")
+    acc = await session.get(Account, user.account_id)
+    if acc is not None and acc.kind != "platform" and mine >= (acc.max_cabinets or 3):
+        raise HTTPException(409, f"В тестовом доступе — до {acc.max_cabinets} кабинетов. Напишите владельцу сервиса, если нужно больше.")
     res = await wb_client.check_scopes(tok)
     if all(v is False for v in res.values()):
         raise HTTPException(422, "WB не принял токен ни для одной категории — проверьте, что скопирован весь токен")
     missing = [wb_client.SCOPES[k][0] for k, v in res.items() if wb_client.SCOPES[k][3] and v is False]
     if missing:
         raise HTTPException(422, "В токене нет обязательных категорий: " + ", ".join(missing) + ". Кабинет не добавлен.")
-    seller = Seller(name=body.name.strip(), token_enc=encrypt(tok))
+    seller = Seller(name=body.name.strip(), token_enc=encrypt(tok), account_id=user.account_id)
     session.add(seller)
+    await session.flush()
+    await audit(session, user, "Кабинет добавлен", seller.name, seller.id)
     await session.commit()
     sid = seller.id
 
@@ -435,13 +703,130 @@ async def add_seller(body: SellerIn, session: AsyncSession = Depends(get_session
     return {**as_dict(seller), "scopes": _scopes_out(res)}
 
 
-@app.patch("/api/sellers/{seller_id}", dependencies=[Depends(owner)])
-async def patch_seller(seller_id: int, body: SellerPatch, session: AsyncSession = Depends(get_session)):
+@app.patch("/api/sellers/{seller_id}")
+async def patch_seller(seller_id: int, body: SellerPatch, user: Principal = Depends(owner),
+                       session: AsyncSession = Depends(get_session)):
     seller = await seller_or_404(seller_id, session)
+    changed = []
     for k, v in body.model_dump(exclude_none=True).items():
+        if k == "daily_cap":
+            v = v or None
+        if getattr(seller, k) != v:
+            changed.append(f"{k}: {getattr(seller, k) if k != 'reply_style' else '…'} → {v if k != 'reply_style' else '…'}")
         setattr(seller, k, v)
+    if changed:
+        await audit(session, user, "Настройки кабинета", "; ".join(changed), seller_id)
     await session.commit()
     return as_dict(seller)
+
+
+class HaltIn(BaseModel):
+    on: bool
+
+
+@app.post("/api/sellers/{seller_id}/halt")
+async def halt(seller_id: int, body: HaltIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    """Стоп-кран: сервис ничего не отправляет в WB по кабинету — ставки, пополнения, паузы, ответы, поставки.
+    Действует сразу, без перезапуска. Данные собираются как обычно."""
+    seller = await seller_or_404(seller_id, session)
+    seller.halted = body.on
+    await audit(session, user, "Стоп-кран " + ("включён" if body.on else "снят"), "", seller_id)
+    await session.commit()
+    from . import notify
+    await notify.send(("⛔ Стоп-кран включён: сервис ничего не отправляет в WB." if body.on
+                       else "▶️ Стоп-кран снят: сервис снова управляет кабинетом по настройкам.") + f" ({user.login})",
+                      seller=seller, dedup=False)
+    if not body.on and not settings.dry_run:
+        _start_queue(seller_id)
+    return as_dict(seller)
+
+
+@app.get("/api/sellers/{seller_id}/rollback")
+async def rollback_preview(seller_id: int, at: datetime, user: Principal = Depends(owner),
+                           session: AsyncSession = Depends(get_session)):
+    """Какие ставки были на момент at (по истории ставок) и чем отличаются от текущих."""
+    await seller_or_404(seller_id, session)
+    return {"rows": await runner.rollback_plan(session, seller_id, at)}
+
+
+@app.post("/api/sellers/{seller_id}/rollback")
+async def rollback_apply(seller_id: int, at: datetime, user: Principal = Depends(owner),
+                         session: AsyncSession = Depends(get_session)):
+    if settings.dry_run:
+        raise HTTPException(409, "Включён DRY_RUN: ставки в WB не отправляются")
+    seller = await seller_or_404(seller_id, session)
+    if seller.halted:
+        raise HTTPException(409, "Включён стоп-кран: в WB ничего не отправляется")
+    async with runner.LOCK:
+        plan = await runner.rollback_plan(session, seller_id, at)
+        done = failed = 0
+        for r in plan:
+            d = Decision(seller_id=seller_id, advert_id=r["advert_id"], nm_id=r["nm_id"], placement=r["placement"],
+                         payment_type=r["payment_type"], old_bid=r["now"], new_bid=r["then"],
+                         reason=f"Откат ставок на {at:%d.%m.%Y %H:%M}")
+            session.add(d)
+            await runner.apply_decision(session, seller, d, user=user.login)
+            done, failed = (done + 1, failed) if d.status == "applied" else (done, failed + 1)
+        await audit(session, user, "Откат ставок", f"на {at:%d.%m.%Y %H:%M}: применено {done}, ошибок {failed}", seller_id)
+        await session.commit()
+    return {"applied": done, "failed": failed}
+
+
+@app.get("/api/sellers/{seller_id}/actions")
+async def action_log(seller_id: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    """Журнал действий людей и важных действий сервиса по кабинету (и общих), последние 200."""
+    rows = (await session.scalars(select(ActionLog).where(ActionLog.account_id == user.account_id).where(
+        (ActionLog.seller_id == seller_id) | (ActionLog.seller_id.is_(None)))
+        .order_by(ActionLog.created_at.desc()).limit(200))).all()
+    return [as_dict(r) for r in rows]
+
+
+class TgIn(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+
+
+@app.get("/api/telegram")
+async def tg_status(user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    from . import notify
+    return {**await notify.status(session, user.account_id), "can_setup": is_platform(user)}
+
+
+@app.put("/api/telegram")
+async def tg_connect(body: TgIn, user: Principal = Depends(platform), session: AsyncSession = Depends(get_session)):
+    from . import notify
+    try:
+        out = await notify.connect(session, body.token, user.account_id)
+    except Exception as e:
+        raise HTTPException(422, f"Telegram не принял токен бота: {e}")
+    await audit(session, user, "Telegram-бот подключён", out.get("bot") or "")
+    await session.commit()
+    return out
+
+
+@app.delete("/api/telegram")
+async def tg_disconnect(user: Principal = Depends(platform), session: AsyncSession = Depends(get_session)):
+    from . import notify
+    await notify.disconnect(session)
+    await audit(session, user, "Telegram-бот отключён")
+    await session.commit()
+    return {"ok": True}
+
+
+@app.post("/api/telegram/test")
+async def tg_test(user: Principal = Depends(owner)):
+    from . import notify
+    await notify.send(f"🔔 Проверка уведомлений WB Ads AI ({user.login})", dedup=False, account_id=user.account_id)
+    return {"ok": True}
+
+
+@app.get("/api/health")
+async def health():
+    """Для внешнего мониторинга и healthcheck Docker: 503, если какой-то цикл давно не проходил."""
+    from . import reports
+    bad = reports.stale(_periods())
+    if bad:
+        return JSONResponse({"ok": False, "stale": bad}, status_code=503)
+    return {"ok": True}
 
 
 class TokenIn(BaseModel):
@@ -459,8 +844,8 @@ async def token_scopes(seller_id: int, session: AsyncSession = Depends(get_sessi
     return {"scopes": _scopes_out(await wb_client.check_scopes(decrypt(seller.token_enc)))}
 
 
-@app.put("/api/sellers/{seller_id}/token", dependencies=[Depends(owner)])
-async def replace_token(seller_id: int, body: TokenIn, session: AsyncSession = Depends(get_session)):
+@app.put("/api/sellers/{seller_id}/token")
+async def replace_token(seller_id: int, body: TokenIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """Заменить токен WB. Сначала проверяем доступы нового: без обязательных категорий не сохраняем."""
     seller = await seller_or_404(seller_id, session)
     tok = body.token.strip()
@@ -471,17 +856,19 @@ async def replace_token(seller_id: int, body: TokenIn, session: AsyncSession = D
     if missing:
         raise HTTPException(422, "В новом токене нет обязательных категорий: " + ", ".join(missing) + ". Токен не сохранён.")
     seller.token_enc = encrypt(tok)
+    await audit(session, user, "Токен WB заменён", "", seller_id)
     await session.commit()
     return {"ok": True, "scopes": _scopes_out(res)}
 
 
-@app.delete("/api/sellers/{seller_id}", dependencies=[Depends(owner)])
-async def delete_seller(seller_id: int, session: AsyncSession = Depends(get_session)):
+@app.delete("/api/sellers/{seller_id}")
+async def delete_seller(seller_id: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """Удалить кабинет и все его данные: каждая таблица с колонкой seller_id (SQLite без PRAGMA не каскадирует)."""
     seller = await seller_or_404(seller_id, session)
     for table in reversed(Base.metadata.sorted_tables):
         if "seller_id" in table.c and table.name != "sellers":
             await session.execute(table.delete().where(table.c.seller_id == seller_id))
+    await audit(session, user, "Кабинет удалён", seller.name)
     await session.delete(seller)
     await session.commit()
     return {"ok": True}
@@ -608,8 +995,9 @@ class BudgetRuleIn(BaseModel):
     start_after: bool = False
 
 
-@app.put("/api/sellers/{seller_id}/budgets/{advert_id}", dependencies=[Depends(owner)])
-async def put_budget_rule(seller_id: int, advert_id: int, body: BudgetRuleIn, session: AsyncSession = Depends(get_session)):
+@app.put("/api/sellers/{seller_id}/budgets/{advert_id}")
+async def put_budget_rule(seller_id: int, advert_id: int, body: BudgetRuleIn, user: Principal = Depends(owner),
+                          session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     data = body.model_dump()
     err = budget.check_rule(data)
@@ -621,6 +1009,7 @@ async def put_budget_rule(seller_id: int, advert_id: int, body: BudgetRuleIn, se
         session.add(rule)
     for k, v in data.items():
         setattr(rule, k, v)
+    await audit(session, user, "Правило пополнения бюджета", f"кампания {advert_id}: " + ", ".join(f"{k}={v}" for k, v in data.items()), seller_id)
     await session.commit()
     return as_dict(rule)
 
@@ -660,12 +1049,29 @@ async def put_product(seller_id: int, body: ProductIO, user: Principal = Depends
         product = Product(seller_id=seller_id, nm_id=body.nm_id)
         session.add(product)
     cost_changed = False
+    given = body.model_fields_set  # меняем только присланные поля: неполный запрос не выключит ИИ и не сотрёт бюджет
+    money = {"ai_enabled", "strategy", "daily_budget", "target_drr", "cost_price"} & given
+    if money and not user.is_owner:
+        raise HTTPException(403, "ИИ-управление, стратегию, дневной бюджет и себестоимость меняет только руководитель")
+    before = {k: getattr(product, k, None) for k in ("ai_enabled", "strategy", "daily_budget", "target_drr", "cost_price")}
     if user.is_owner:  # менеджер не видит и не меняет себестоимость и цель ДРР; маржа считается сама
-        cost_changed = product.cost_price != body.cost_price
-        product.target_drr = body.target_drr
-    product.buyout_pct, product.stock_days = body.buyout_pct, body.stock_days
-    product.ai_enabled, product.strategy = body.ai_enabled, body.strategy
-    product.daily_budget = body.daily_budget or None
+        if "cost_price" in given:
+            cost_changed = product.cost_price != body.cost_price
+        if "target_drr" in given:
+            product.target_drr = body.target_drr
+    if "buyout_pct" in given:
+        product.buyout_pct = body.buyout_pct
+    if "ai_enabled" in given:
+        product.ai_enabled = body.ai_enabled
+    if "strategy" in given:
+        product.strategy = body.strategy
+    if "daily_budget" in given:
+        product.daily_budget = body.daily_budget or None
+    # stock_days считает сервис из остатков: от клиента не принимаем
+    changed = [f"{k}: {before[k]} → {getattr(product, k, None) if k != 'cost_price' else body.cost_price}"
+               for k in before if k in given and before[k] != (body.cost_price if k == "cost_price" else getattr(product, k, None))]
+    if changed:
+        await audit(session, user, f"Товар {body.nm_id}: настройки", "; ".join(changed), seller_id)
     await session.commit()
     if cost_changed:
         await _save_costs(session, seller_id, {body.nm_id: body.cost_price}, valid_from=_cost_day(body.cost_from))
@@ -1319,6 +1725,8 @@ async def supply_request_approve(rid: int, user: Principal = Depends(owner), ses
         raise HTTPException(409, "Включён DRY_RUN: в WB ничего не отправляется. Поставьте DRY_RUN=false и "
                                  "перезапустите сервис — черновик создастся по этой же заявке.")
     seller = await seller_or_404(r.seller_id, session)
+    if seller.halted:
+        raise HTTPException(409, "Включён стоп-кран: в WB ничего не отправляется")
     items = json.loads(r.items or "[]")
     products = {p.nm_id: p for p in (await session.scalars(select(Product).where(
         Product.seller_id == r.seller_id, Product.nm_id.in_([i["nm_id"] for i in items])))).all()}
@@ -1348,6 +1756,7 @@ async def supply_request_approve(rid: int, user: Principal = Depends(owner), ses
         raise HTTPException(502, f"WB не принял черновик: {e}")
     r.status, r.draft_id, r.error = "sent", draft_id, "; ".join(warnings) or None
     r.decided_by, r.decided_at = user.login, datetime.now(timezone.utc)
+    await audit(session, user, "Черновик поставки создан в WB", f"{draft_id}, {r.okrug}", r.seller_id)
     await session.commit()
     await _remember(r.seller_id, "supply", user.login, f"Руководитель подтвердил заявку на поставку в {r.okrug}",
                     f"Создан черновик поставки в WB {draft_id}: {sum(int(i['qty']) for i in items)} шт., "
@@ -1360,6 +1769,7 @@ async def supply_request_approve(rid: int, user: Principal = Depends(owner), ses
 async def supply_request_reject(rid: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     r = await _open_request(rid, session)
     r.status, r.decided_by, r.decided_at = "rejected", user.login, datetime.now(timezone.utc)
+    await audit(session, user, "Заявка на поставку отклонена", r.okrug or "", r.seller_id)
     await session.commit()
     return _supply_req(r)
 
@@ -1580,15 +1990,17 @@ async def _queue_worker(seller_id: int):
     deadline = time.time() + 3 * 86400
     while time.time() < deadline:
         try:
+            # замок отзывов — только на одну отправку: пауза между ответами идёт без него
             async with comms_runner.LOCK, SessionMaker() as s:
                 sel = await s.get(Seller, seller_id)
-                if sel is None:
+                if sel is None or sel.halted:  # стоп-кран: очередь продолжится, когда его снимут
                     return
                 client = comms_runner.CommClient(decrypt(sel.token_enc))
-                await comms_runner.send_queue(s, sel, client, limit=500)
+                await comms_runner.send_queue(s, sel, client, limit=1)
                 left = (await s.execute(select(func.count()).where(Review.seller_id == seller_id, Review.status == "queued"))).scalar()
             if not left:
                 return
+            await asyncio.sleep(comms_runner.SEND_GAP["sec"])
         except comms_runner.RateLimited as e:
             log.warning("очередь ответов, seller %s: %s", seller_id, e)
             await asyncio.sleep(max(wb_client._blocked.get((client._key, "feedbacks"), 0) - time.time(), 0) + 15)
@@ -1603,8 +2015,8 @@ def _start_queue(seller_id: int):
         _bulk_tasks[seller_id] = asyncio.create_task(_queue_worker(seller_id))
 
 
-@app.post("/api/sellers/{seller_id}/reviews/answer-positive", dependencies=[Depends(auth)])
-async def answer_positive(seller_id: int, body: BulkIn, session: AsyncSession = Depends(get_session)):
+@app.post("/api/sellers/{seller_id}/reviews/answer-positive")
+async def answer_positive(seller_id: int, body: BulkIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """Кнопка «Ответить на все 4–5★»: ставит в очередь отзывы с такой оценкой без пометки «нужен человек»
     (новые и черновики); отправка идёт сразу в фоне и продолжается в цикле — по одному, в лимитах WB."""
     seller = await seller_or_404(seller_id, session)
@@ -1613,6 +2025,7 @@ async def answer_positive(seller_id: int, body: BulkIn, session: AsyncSession = 
         Review.status.in_(("new", "draft")), Review.needs_human.is_(False)))).all()
     for r in rows:
         r.status, r.note = "queued", None
+    await audit(session, user, f"Ответить на все {body.min_rating}–5★", f"в очередь: {len(rows)}", seller_id)
     await session.commit()
     queued = (await session.execute(select(func.count()).where(Review.seller_id == seller_id, Review.status == "queued"))).scalar()
     if not settings.dry_run and queued:
@@ -1874,15 +2287,26 @@ async def _proposed(decision_id: int, session: AsyncSession) -> Decision:
     return d
 
 
-@app.post("/api/decisions/{decision_id}/apply", dependencies=[Depends(auth)])
-async def apply(decision_id: int, session: AsyncSession = Depends(get_session)):
+@app.post("/api/decisions/{decision_id}/apply")
+async def apply(decision_id: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     if settings.dry_run:
         raise HTTPException(409, "Включён DRY_RUN: ставки в WB не отправляются. "
                                  "Поставьте DRY_RUN=false и перезапустите сервис.")
-    d = await _proposed(decision_id, session)
-    seller = await seller_or_404(d.seller_id, session)
-    await runner.apply_decision(session, seller, d)
-    await session.commit()
+    async with runner.LOCK:  # не пересекаться с циклом ставок
+        d = await _proposed(decision_id, session)
+        seller = await seller_or_404(d.seller_id, session)
+        if seller.halted:
+            raise HTTPException(409, "Включён стоп-кран: в WB ничего не отправляется")
+        it = await session.scalar(select(Item).where(Item.seller_id == d.seller_id, Item.advert_id == d.advert_id,
+                                                     Item.nm_id == d.nm_id, Item.placement == d.placement))
+        if it is None or abs((it.bid or 0) - (d.old_bid or 0)) >= 0.005:
+            d.status = "rejected"
+            await session.commit()
+            raise HTTPException(409, "Ставка в WB уже другая, чем в совете: совет устарел. Обновите данные.")
+        await runner.apply_decision(session, seller, d, user=user.login)
+        await audit(session, user, "Ставка применена", f"кампания {d.advert_id}, товар {d.nm_id}, {d.placement}: "
+                    f"{d.old_bid:g} → {d.new_bid:g} ₽ ({d.status})", d.seller_id)
+        await session.commit()
     return as_dict(d)
 
 
@@ -1960,8 +2384,8 @@ async def _proposed_action(action_id: int, session: AsyncSession) -> ClusterActi
     return a
 
 
-@app.post("/api/cluster-actions/{action_id}/apply", dependencies=[Depends(auth)])
-async def apply_cluster_action(action_id: int, session: AsyncSession = Depends(get_session)):
+@app.post("/api/cluster-actions/{action_id}/apply")
+async def apply_cluster_action(action_id: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     a = await _proposed_action(action_id, session)
     if a.kind != "exclude":
         raise HTTPException(409, "Ставки по кластерам пока только совет: единицы ставки в методе WB "
@@ -1970,7 +2394,11 @@ async def apply_cluster_action(action_id: int, session: AsyncSession = Depends(g
         raise HTTPException(409, "Включён DRY_RUN: изменения в WB не отправляются. "
                                  "Поставьте DRY_RUN=false и перезапустите сервис.")
     seller = await seller_or_404(a.seller_id, session)
-    await cluster_runner.apply_exclusion(session, seller, a)
+    if seller.halted:
+        raise HTTPException(409, "Включён стоп-кран: в WB ничего не отправляется")
+    async with runner.LOCK:
+        await cluster_runner.apply_exclusion(session, seller, a)
+    await audit(session, user, "Кластер исключён", f"кампания {a.advert_id}, товар {a.nm_id}", a.seller_id)
     await session.commit()
     return as_dict(a)
 

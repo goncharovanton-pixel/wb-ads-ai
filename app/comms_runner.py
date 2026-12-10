@@ -5,6 +5,8 @@
 """
 import asyncio
 import logging
+
+import httpx
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -27,18 +29,30 @@ def now():
     return datetime.now(timezone.utc)
 
 
+_turn: dict[int, int] = {}  # чей черёд: отзывы или вопросы (лимит WB у токена — 1 запрос в ~12 мин)
+TAKE = 100
+
+
 async def sync_reviews(session, seller: Seller, client: CommClient) -> int:
-    """Новые неотвеченные отзывы и вопросы (последние 100 каждого вида). Отвеченные в WB помечаем отправленными."""
+    """Новые неотвеченные отзывы или вопросы — по очереди через цикл: за раз WB даёт сделать один запрос.
+    Что мы ждали ответа, а WB уже не отдаёт в неотвеченных, — ответили в кабинете WB: убираем из работы."""
     got = 0
-    for kind, fetch, key in (("review", client.feedbacks, "feedbacks"), ("question", client.questions, "questions")):
-        data = await fetch(answered=False, take=100)
+    kinds = (("review", client.feedbacks, "feedbacks"), ("question", client.questions, "questions"))
+    i = _turn.get(seller.id, 0)
+    _turn[seller.id] = (i + 1) % 2
+    for kind, fetch, key in (kinds[i],):
+        data = await fetch(answered=False, take=TAKE)
         seen = set()
+        oldest = None
         await session.commit()
-        for f in data.get(key) or []:
+        items = data.get(key) or []
+        for f in items:
             r = comms.parse_feedback(f, kind)
             if not r:
                 continue
             seen.add(r["wb_id"])
+            if r.get("created") and (oldest is None or r["created"] < oldest):
+                oldest = r["created"]
             row = await session.scalar(select(Review).where(Review.seller_id == seller.id, Review.wb_id == r["wb_id"]))
             if row is None:
                 row = Review(seller_id=seller.id, **{k: v for k, v in r.items() if k != "answered"})
@@ -46,6 +60,15 @@ async def sync_reviews(session, seller: Seller, client: CommClient) -> int:
                     row.status, row.note = "skipped", f"старше {seller.reviews_days or 30} дней"
                 session.add(row)
                 got += 1
+        # список полный (меньше TAKE) — всё, чего в нём нет, отвечено; иначе — только не старше самого старого в списке
+        waiting = (await session.scalars(select(Review).where(
+            Review.seller_id == seller.id, Review.kind == kind,
+            Review.status.in_(("new", "draft", "queued", "error"))))).all()
+        for row in waiting:
+            if row.wb_id in seen:
+                continue
+            if len(items) < TAKE or (oldest and row.created and row.created >= oldest):
+                row.status, row.note = "skipped", "Уже отвечено в кабинете WB"
     await session.commit()
     return got
 
@@ -129,16 +152,31 @@ async def draft_chat(session, seller: Seller, ch: Chat) -> None:
     ch.status = "draft"
 
 
+class Halted(PermissionError):
+    pass
+
+
+async def _guard(session, seller_id: int):
+    seller = await session.get(Seller, seller_id)
+    if settings.dry_run:
+        raise PermissionError("Включён DRY_RUN: в WB ничего не отправляется")
+    if seller is not None and seller.halted:
+        raise Halted("Включён стоп-кран: в WB ничего не отправляется")
+
+
 async def send_review(session, client: CommClient, row: Review, who: str) -> None:
     text, bad = comms.check_reply(row.draft or "", comms.REVIEW_MAX)
     if bad:
         raise ValueError(bad)
-    if settings.dry_run:
-        raise PermissionError("Включён DRY_RUN: ответы в WB не отправляются")
-    if row.kind == "question":
-        await client.answer_question(row.wb_id, text)
-    else:
-        await client.answer_feedback(row.wb_id, text)
+    await _guard(session, row.seller_id)
+    try:
+        if row.kind == "question":
+            await client.answer_question(row.wb_id, text)
+        else:
+            await client.answer_feedback(row.wb_id, text)
+    except httpx.HTTPError as e:  # ответ WB не дошёл — ответ мог уйти: повторно не шлём, проверит человек
+        row.status, row.note = "error", f"Исход неизвестен (сбой сети: {type(e).__name__}) — проверьте в кабинете WB, прежде чем отправлять снова"
+        raise RuntimeError(row.note) from e
     row.status, row.sent_at, row.sent_by, row.note = "sent", now(), who, None
 
 
@@ -148,9 +186,12 @@ async def send_chat(session, client: CommClient, ch: Chat, who: str) -> None:
         raise ValueError(bad)
     if not ch.reply_sign:
         raise ValueError("Нет подписи чата (replySign) — обновите чаты")
-    if settings.dry_run:
-        raise PermissionError("Включён DRY_RUN: сообщения в WB не отправляются")
-    await client.send_chat(ch.reply_sign, text)
+    await _guard(session, ch.seller_id)
+    try:
+        await client.send_chat(ch.reply_sign, text)
+    except httpx.HTTPError as e:  # сообщение могло уйти — повторно не шлём
+        ch.status, ch.note = "error", f"Исход неизвестен (сбой сети: {type(e).__name__}) — проверьте чат в кабинете WB"
+        raise RuntimeError(ch.note) from e
     ch.status, ch.note = "sent", f"отправил: {who}"
 
 
@@ -160,7 +201,7 @@ SEND_GAP = {"sec": 60.0}  # пауза между ответами в очере
 async def send_queue(session, seller: Seller, client: CommClient, limit: int = SENDS_PER_CYCLE) -> int:
     """Очередь, поставленная кнопкой «Ответить на все 4–5★»: черновик (если нет) и отправка по одному.
     Что ИИ пометил «нужен человек» — возвращается в черновики. Лимит WB — останавливаемся, продолжим в цикле."""
-    if settings.dry_run:
+    if settings.dry_run or seller.halted:  # стоп-кран: очередь ждёт, ответы остаются в ней
         return 0
     sent = 0
     for row in (await session.scalars(select(Review).where(Review.seller_id == seller.id, Review.status == "queued")
@@ -220,11 +261,11 @@ async def run(session, seller: Seller) -> dict:
             drafts += 1
             await session.commit()
     out["drafts"] = drafts
-    if settings.dry_run:
+    if settings.dry_run or seller.halted:
         return out
     sent = 0
     try:
-        sent += await send_queue(session, seller, client)
+        sent += await send_queue(session, seller, client, limit=1)  # остальное шлёт фоновая очередь
         if seller.reviews_mode == "auto":
             for row in (await session.scalars(select(Review).where(Review.seller_id == seller.id, Review.status == "draft",
                                                                    Review.needs_human.is_(False)).limit(SENDS_PER_CYCLE))).all():

@@ -1,5 +1,15 @@
 {$SITE_ADDRESS} {
 	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		# панель — один файл со встроенными скриптами; картинки товаров — с CDN WB
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.wbbasket.ru https://*.wildberries.ru https://*.wbstatic.net; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+		-Server
+	}
 	reverse_proxy app:8000 {
 		# ответы ИИ бывают долгими
 		transport http {

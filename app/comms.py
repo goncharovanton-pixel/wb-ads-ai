@@ -64,8 +64,8 @@ def auto_ok(kind: str, rating: Optional[int], min_rating: int, needs_human: bool
     """Можно ли отправить без человека. Негатив и сложные случаи — только черновик."""
     if needs_human:
         return False, "ИИ просит проверить человеком"
-    if kind == "question":
-        return True, ""
+    if kind == "question":  # ответ на вопрос — это факты о товаре (состав, размеры): только после проверки человеком
+        return False, "вопросы покупателей — ответ на утверждение"
     if rating is None or rating < min_rating:
         return False, f"оценка ниже {min_rating} — ответ на утверждение"
     return True, ""

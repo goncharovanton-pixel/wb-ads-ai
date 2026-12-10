@@ -20,7 +20,7 @@ def test_unit_price_and_urls():
     assert market.WB_ORIGIN.match("https://www.wildberries.ru") and not market.WB_ORIGIN.match("https://wildberries.ru.evil.com")
 
 
-def test_long_429_does_not_sleep(monkeypatch):
+def test_long_429_does_not_sleep(monkeypatch, tmp_path):
     """Долгий запрет WB (X-Ratelimit-Retry > минуты) — ошибка сразу, повторный вызов не идёт в сеть."""
     import asyncio, httpx, pytest
     from app import wb_client
@@ -32,9 +32,15 @@ def test_long_429_does_not_sleep(monkeypatch):
     real = httpx.AsyncClient
     monkeypatch.setattr(wb_client.httpx, "AsyncClient", lambda *a, **kw: real(transport=httpx.MockTransport(handler),
                                                                                base_url=kw.get("base_url", "")))
+    monkeypatch.setattr(wb_client, "_store_path", lambda: str(tmp_path / "wb_limits.json"))
+    monkeypatch.setattr(wb_client, "_penalty", {})
     c = wb_client.WBClient("x" * 40, 999)
     with pytest.raises(wb_client.WBError, match="1409"):
         asyncio.run(c._call("balance"))
     with pytest.raises(wb_client.WBError, match="ещё на"):
         asyncio.run(c._call("balance"))
     assert len(calls) == 1
+    # запрет пережил «перезапуск»: загружается из файла
+    wb_client._penalty.clear()
+    wb_client._load_blocks()
+    assert wb_client.block_left("x" * 40, "balance") > 1000
