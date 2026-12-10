@@ -442,7 +442,10 @@ function renderDashboard(id) {
   const money_ = owner ? group("Деньги", [
     kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(d.profit_coverage_pct)}% выкупов с себестоимостью`),
     kpi("Маржинальность", d.missing_cost ? "—" : pct(f.margin_pct), null, null, d.missing_cost ? "нужна себестоимость всех товаров" : `ROI ${pct(f.roi, 0)} · по финотчёту WB`),
-    kpi("Комиссия WB", pct(f.wb_fee_pct), null, null, f.wb_fee ? money(f.wb_fee) + " по финотчёту" : "по финотчёту"),
+    f.commission_rate_pct != null
+      ? kpi("Комиссия WB", pct(f.commission_rate_pct), null, null,
+          `<span title="Комиссию по ставке категории WB берёт с цены после вашей скидки, а скидку постоянного покупателя (СПП) оплачивает из неё. Фактическая доля — продажа минус к перечислению.">${money(f.commission_rub)} по ставке · из неё ${money(f.spp_rub)} WB отдал на СПП (${pct(f.spp_pct)}) · фактически ${pct(f.wb_fee_pct)} выручки</span>`)
+      : kpi("Доля WB", pct(f.wb_fee_pct), null, null, (f.wb_fee ? money(f.wb_fee) + " · " : "") + "продажа минус к перечислению; ставка комиссии выше — часть её WB отдаёт на СПП"),
     kpi("Логистика на единицу", f.logistics_unit == null ? "—" : num(f.logistics_unit) + " ₽", null, null, f.logistics ? money(f.logistics) + " всего" : ""),
     kpi("Хранение", money(f.storage), null, null, "по финотчёту WB"),
     kpi("Штрафы", money(f.penalty), null, null, f.penalty ? `${pct(f.penalty_pct, 2)} выручки · по финотчёту WB` : "по финотчёту WB"),
@@ -1311,20 +1314,20 @@ async function viewFinance(id) {
   const t = r.totals, sc = r.shop_costs;
   const per = [7, 30, 90].map((d) => `<button class="small ${d === finDays ? "" : "plain"}" data-action="fin-days" data-id="${id}" data-d="${d}">${d} дней</button>`).join(" ");
   const head = `<tr><th>ABC выручка</th><th>ABC прибыль</th><th>Артикул WB</th><th>Артикул продавца</th><th class="num">Продано, шт.</th>
-    <th class="num">Выручка ₽</th><th class="num">К перечислению ₽</th><th class="num">Доля WB %</th><th class="num">Комиссия %</th>
+    <th class="num">Выручка ₽</th><th class="num">К перечислению ₽</th><th class="num" title="Продажа минус к перечислению, в % выручки: комиссия по ставке минус СПП, которую WB оплатил покупателю">Доля WB факт. %</th><th class="num">Комиссия по ставке %</th><th class="num" title="Скидка постоянного покупателя за счёт WB, % от цены до СПП">СПП %</th>
     <th class="num">Логистика ₽</th><th class="num">Хранение ₽</th><th class="num">Штрафы ₽</th><th class="num">Прочие удержания ₽</th><th class="num">Реклама ₽</th><th class="num">ДРР %</th>
     <th class="num">Себест. ед. ₽</th><th class="num">Прибыль ₽</th><th class="num">на ед. ₽</th><th class="num">Маржа %</th></tr>`;
   const g = (x) => `<span class="chip ${x === "A" ? "" : x === "B" ? "warn" : "gray"}">${x}</span>`;
   const rows = r.products.map((p) => `<tr><td>${g(p.abc_revenue)}</td><td>${g(p.abc_profit)}</td>
     <td><a href="#/shop/${id}/product/${p.nm_id}">${p.nm_id}</a></td><td>${esc(p.article || "—")}</td><td class="num">${num(p.net_qty)}</td>
-    <td class="num">${num(p.revenue)}</td><td class="num">${num(p.for_pay)}</td><td class="num">${num(p.wb_fee_pct, 1)}</td><td class="num">${num(p.commission_pct, 1)}</td>
+    <td class="num">${num(p.revenue)}</td><td class="num">${num(p.for_pay)}</td><td class="num">${num(p.wb_fee_pct, 1)}</td><td class="num">${num(p.commission_pct, 1)}</td><td class="num">${num(p.spp_pct, 1)}</td>
     <td class="num" title="логистика + возмещение издержек по перевозке">${num(p.logistics + (p.rebill || 0))}</td><td class="num">${num(p.storage)}</td><td class="num">${num(p.penalty)}</td><td class="num">${num(p.deduction)}</td>
     <td class="num">${num(p.ads)}</td><td class="num">${num(p.drr_pct, 1)}</td>
     <td class="num">${p.cost_price == null ? `<button class="small plain" data-action="product-settings" data-id="${id}" data-nm="${p.nm_id}">указать</button>` : num(p.cost_price)}</td>
     <td class="num ${p.profit < 0 ? "down" : ""}"><b>${num(p.profit)}</b></td><td class="num">${num(p.profit_per_unit)}</td><td class="num">${num(p.margin_pct, 1)}</td></tr>`);
   view.innerHTML = shopHead(o, "finance") + `<section><div class="between"><h2 style="margin:0">Прибыль за ${r.period.days} дней</h2><div>${per}</div></div>
       <p class="mute" style="font-size:13px">По детальному отчёту WB о реализации. Последний день в отчёте: ${r.period.last_report_day || "отчёта нет"}. WB формирует отчёт раз в неделю, поэтому последние дни могут быть ещё не учтены.</p>
-      <div class="tiles">${tile("Выручка, ₽", num(t.revenue))}${tile("К перечислению, ₽", num(t.for_pay))}${tile("Доля WB, ₽", num(t.wb_fee))}
+      <div class="tiles">${tile("Выручка, ₽", num(t.revenue))}${tile("К перечислению, ₽", num(t.for_pay))}${t.commission_rub ? tile("Комиссия по ставке, ₽", num(t.commission_rub)) + tile("Из неё на СПП, ₽", num(t.spp_rub)) : ""}${tile("Доля WB факт., ₽", num(t.wb_fee))}
         ${tile("Логистика, ₽", num(t.logistics + (t.rebill || 0) + (sc.logistics || 0) + (sc.rebill || 0)))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}${tile("Штрафы, ₽", num(t.penalty + (sc.penalty || 0)))}
         ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
       ${r.missing_cost.length ? `<p class="down" style="margin-bottom:0">Не указана себестоимость у ${r.missing_cost.length} товаров — их прибыль не посчитана. Нажмите «указать» в таблице.</p>` : ""}

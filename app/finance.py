@@ -28,6 +28,10 @@ DEDUCTION_KINDS = {  # вид -> слова в bonusTypeName (в нижнем р
     "deduction_ads": ("продвижени", "реклам", "вб.медиа", "wb.медиа", "буст"),
 }
 INFO_FIELDS = tuple(DEDUCTION_KINDS)  # показываются, но в прибыль не вычитаются
+# Комиссия WB по ставке категории берётся с цены после скидки продавца (до СПП), а скидку постоянного покупателя
+# (СПП) WB оплачивает из этой комиссии. Поэтому «продажа − к перечислению» (фактическая доля WB) намного меньше
+# ставки. Для разбора храним цену до СПП (base) и комиссию по ставке (commission_rub) по продажам и возвратам.
+COMMISSION_FIELDS = ("base", "commission_rub")
 
 
 def deduction_kind(name: str) -> str:
@@ -71,7 +75,7 @@ def report_days(rows: Any) -> list[dict]:
             continue
         x = out.setdefault((nm, day), {
             "nm_id": nm, "day": day, "article": None, "sales_qty": 0, "returns_qty": 0,
-            **{k: 0.0 for k in AMOUNT_FIELDS}, **{k: 0.0 for k in INFO_FIELDS},
+            **{k: 0.0 for k in AMOUNT_FIELDS}, **{k: 0.0 for k in INFO_FIELDS}, **{k: 0.0 for k in COMMISSION_FIELDS},
             "commission_pct_sum": 0.0, "commission_pct_n": 0})
         x["article"] = x["article"] or _get(r, "saname", "supplierarticle", "vendorcode")
         doc = str(_get(r, "doctypename", default="")).lower()
@@ -83,6 +87,9 @@ def report_days(rows: Any) -> list[dict]:
                 x["sales_qty"] += qty
             else:
                 x["returns_qty"] += qty
+            base = _num(_get(r, "retailpricewithdiscrub", "retailpricewithdisc", default=0)) * qty * sign
+            x["base"] += base
+            x["commission_rub"] += base * _num(_get(r, "commissionpercent", default=0)) / 100
         for field, names in AMOUNT_FIELDS.items():
             value = _num(_get(r, *names, default=0))
             if field == "deduction":  # удержание — в свою корзину по виду
@@ -109,6 +116,19 @@ def deduction_types(rows: Any) -> list[dict]:
         name = str(_get(r, "bonustypename", default="") or "без названия").strip()
         out[(day, name)] = out.get((day, name), 0.0) + value
     return [{"day": d, "name": n, "kind": deduction_kind(n), "amount": round(v, 2)} for (d, n), v in out.items()]
+
+
+def _commission_split(base: float, commission: float, retail: float, wb_fee: float) -> dict:
+    """Из чего сложилась доля WB: комиссия по ставке − СПП, которую WB оплатил покупателю, + прочее
+    (эквайринг, корректировки). Пусто, если в отчёте нет цены до СПП (старые данные)."""
+    if not base:
+        return {"base": 0.0, "commission_rub": 0.0, "commission_rate_pct": None, "spp_rub": None, "spp_pct": None,
+                "wb_other_rub": None}
+    spp = base - retail
+    return {"base": round(base, 2), "commission_rub": round(commission, 2),
+            "commission_rate_pct": round(commission / base * 100, 1),
+            "spp_rub": round(spp, 2), "spp_pct": round(spp / base * 100, 1),
+            "wb_other_rub": round(wb_fee - (commission - spp), 2)}
 
 
 def abc(values: dict[Any, float], a: float = 80.0, b: float = 95.0) -> dict[Any, str]:
@@ -152,15 +172,15 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
                 cogs_by_nm[d["nm_id"]] = cogs_by_nm.get(d["nm_id"], 0.0) + c * ((d.get("sales_qty") or 0) - (d.get("returns_qty") or 0))
         x = by_nm.setdefault(d["nm_id"], {"nm_id": d["nm_id"], "article": None, "sales_qty": 0, "returns_qty": 0,
                                           **{k: 0.0 for k in AMOUNT_FIELDS}, **{k: 0.0 for k in INFO_FIELDS},
-                                          "commission_pct_sum": 0.0, "commission_pct_n": 0})
+                                          **{k: 0.0 for k in COMMISSION_FIELDS}, "commission_pct_sum": 0.0, "commission_pct_n": 0})
         x["article"] = x["article"] or d.get("article")
-        for k in ("sales_qty", "returns_qty", *AMOUNT_FIELDS, *INFO_FIELDS, "commission_pct_sum", "commission_pct_n"):
+        for k in ("sales_qty", "returns_qty", *AMOUNT_FIELDS, *INFO_FIELDS, *COMMISSION_FIELDS, "commission_pct_sum", "commission_pct_n"):
             x[k] += d.get(k) or 0
     shop = by_nm.pop(0, None)
     for nm in ads:
         by_nm.setdefault(nm, {"nm_id": nm, "article": None, "sales_qty": 0, "returns_qty": 0,
                               **{k: 0.0 for k in AMOUNT_FIELDS}, **{k: 0.0 for k in INFO_FIELDS},
-                              "commission_pct_sum": 0.0, "commission_pct_n": 0})
+                              **{k: 0.0 for k in COMMISSION_FIELDS}, "commission_pct_sum": 0.0, "commission_pct_n": 0})
 
     products, missing_cost = [], []
     for nm, x in by_nm.items():
@@ -183,6 +203,7 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
             "wb_fee": round(wb_fee, 2),
             "wb_fee_pct": round(wb_fee / x["retail"] * 100, 1) if x["retail"] else None,
             "commission_pct": round(x["commission_pct_sum"] / x["commission_pct_n"], 1) if x["commission_pct_n"] else None,
+            **_commission_split(x["base"], x["commission_rub"], x["retail"], wb_fee),
             "logistics": round(x["logistics"], 2), "rebill": round(x["rebill"], 2), "storage": round(x["storage"], 2),
             "penalty": round(x["penalty"], 2), "deduction": round(x["deduction"], 2),
             "acceptance": round(x["acceptance"], 2), "ads": round(ad, 2),
@@ -204,6 +225,9 @@ def profit_report(days: list[dict], costs, ads: dict[int, float],
     totals = {k: round(sum(p[k] or 0 for p in products), 2)
               for k in ("revenue", "for_pay", "wb_fee", *EXPENSE_FIELDS, "ads", "cogs", "tax", "vat")}
     totals["net_qty"] = sum(p["net_qty"] for p in products)
+    if any(p["base"] for p in products):
+        totals.update(_commission_split(sum(p["base"] for p in products), sum(p["commission_rub"] for p in products),
+                                        totals["revenue"], totals["wb_fee"]))
     # удержания за рекламу с баланса и за кредит: по товарам и без товара вместе, в прибыль не входят
     for k in INFO_FIELDS:
         totals[k] = round(sum(p[k] for p in products) + shop_info.get(k, 0.0), 2)

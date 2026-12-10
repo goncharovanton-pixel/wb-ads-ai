@@ -463,6 +463,8 @@ class FinanceDay(Base):
     deduction: Mapped[float] = mapped_column(Float, default=0.0)  # прочие удержания (входят в прибыль)
     deduction_ads: Mapped[float] = mapped_column(Float, default=0.0)  # оплата рекламы с баланса (уже в AdDay)
     deduction_loan: Mapped[float] = mapped_column(Float, default=0.0)  # погашение кредита/займа WB
+    base: Mapped[float] = mapped_column(Float, default=0.0)  # цена после скидки продавца, до СПП (база комиссии)
+    commission_rub: Mapped[float] = mapped_column(Float, default=0.0)  # комиссия WB по ставке категории, ₽
     acceptance: Mapped[float] = mapped_column(Float, default=0.0)
     commission_pct_sum: Mapped[float] = mapped_column(Float, default=0.0)
     commission_pct_n: Mapped[int] = mapped_column(Integer, default=0)

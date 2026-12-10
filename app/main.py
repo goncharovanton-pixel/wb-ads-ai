@@ -97,7 +97,8 @@ def _ensure_columns(conn):
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
         "items": {"spend_today": "FLOAT DEFAULT 0", "z_views": "INTEGER", "z_clicks": "INTEGER",
                   "z_orders": "INTEGER", "z_spend": "FLOAT"},
-        "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0"},
+        "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0",
+                         "base": "FLOAT DEFAULT 0", "commission_rub": "FLOAT DEFAULT 0"},
         "sellers": {"reviews_mode": "VARCHAR(10) DEFAULT 'draft'", "reviews_auto_min": "INTEGER DEFAULT 4",
                     "reviews_days": "INTEGER DEFAULT 30", "reply_style": "TEXT", "chat_mode": "VARCHAR(10) DEFAULT 'draft'",
                     "chat_next": "BIGINT", "daily_cap": "FLOAT", "halted": f"BOOLEAN DEFAULT {false}"},
@@ -1171,6 +1172,8 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
     out["finance"] = {  # по финотчёту WB за период: в нём есть только закрытые недели
         "revenue": t.get("revenue"), "for_pay": t.get("for_pay"), "wb_fee": t.get("wb_fee"),
         "wb_fee_pct": round(t["wb_fee"] / t["revenue"] * 100, 1) if t.get("revenue") else None,
+        "commission_rate_pct": t.get("commission_rate_pct"), "commission_rub": t.get("commission_rub"),
+        "spp_rub": t.get("spp_rub"), "spp_pct": t.get("spp_pct"),
         "logistics": round((t.get("logistics") or 0) + (t.get("rebill") or 0), 2),
         "logistics_unit": round(((t.get("logistics") or 0) + (t.get("rebill") or 0)) / net, 1) if net > 0 else None,
         # хранение и штрафы WB часто начисляет на магазин целиком (без товара) — их тоже считаем
@@ -2575,7 +2578,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
     digest["sales_factors"] = factors.compact(await factors_runner.build(session, seller_id))
     if user.is_owner:  # руководителю менеджер отчитывается и по деньгам
         fin = await finance_runner.get_report(session, seller_id, 30)
-        keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct",
+        keep = ("nm_id", "article", "net_qty", "revenue", "for_pay", "wb_fee_pct", "commission_pct", "spp_pct",
                 "logistics", "rebill", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
                 "margin_pct", "abc_revenue", "abc_profit")
         digest["fulfillment"] = _fulfillment_compact(await _fulfillment(session, seller_id), limit=40)

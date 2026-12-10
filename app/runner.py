@@ -488,19 +488,27 @@ async def pace_all():
     for sid in seller_ids:
         async with LOCK, Session() as session:
             seller = await session.get(Seller, sid)
+
+            async def failed(what: str, e: Exception):
+                # запрет WB — обычное дело, без трассировки; после rollback объект кабинета просрочен —
+                # перечитываем, иначе следующий шаг (потолок расхода, пополнение) падает на ленивой загрузке
+                if isinstance(e, WBError):
+                    log.warning("%s, seller %s: %s", what, sid, e)
+                else:
+                    log.exception("%s, seller %s", what, sid)
+                await session.rollback()
+                await session.refresh(seller)
+
             try:
                 await pace_seller(session, seller)
-            except Exception:
-                log.exception("bid cycle, seller %s", sid)
-                await session.rollback()
+            except Exception as e:
+                await failed("bid cycle", e)
             try:
                 await enforce_cap(session, seller)
-            except Exception:
-                log.exception("daily cap, seller %s", sid)
-                await session.rollback()
+            except Exception as e:
+                await failed("daily cap", e)
             try:
                 from .budget_runner import topup_seller  # здесь, чтобы не было циклического импорта
                 await topup_seller(session, seller)
-            except Exception:
-                log.exception("budget top-up, seller %s", sid)
-                await session.rollback()
+            except Exception as e:
+                await failed("budget top-up", e)

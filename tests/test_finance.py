@@ -139,3 +139,19 @@ def test_deductions_split_by_kind():
     assert rep["totals"]["deduction_loan"] == 1000 and rep["totals"]["deduction_ads"] == 500
     assert deduction_kind("Займ на развитие") == "deduction_loan" and deduction_kind("Штраф") == "deduction"
     assert {t["kind"] for t in deduction_types(rows)} == {"deduction_ads", "deduction_loan", "deduction"}
+
+
+def test_commission_split_spp():
+    """Доля WB (продажа − к перечислению) меньше ставки: СПП WB оплачивает из своей комиссии.
+    Цена после скидки продавца 1000, комиссия 32 % = 320, СПП 25 % — покупатель платит 750, нам 680."""
+    rows = [{"nmId": 7, "docTypeName": "Продажа", "sellerOperName": "Продажа", "quantity": 1, "rrDate": "2026-11-20",
+             "retailPriceWithDiscRub": "1000", "retailAmount": "750", "forPay": "680", "commissionPercent": 32}]
+    r = profit_report(report_days(rows), {}, {})
+    p, t = r["products"][0], r["totals"]
+    assert p["wb_fee"] == 70 and p["wb_fee_pct"] == 9.3
+    assert p["commission_rub"] == 320 and p["commission_rate_pct"] == 32
+    assert p["spp_rub"] == 250 and p["spp_pct"] == 25 and p["wb_other_rub"] == 0
+    assert t["commission_rub"] == 320 and t["spp_pct"] == 25
+    # старые данные без цены до СПП — разбора нет, остальное работает
+    old = [{**rows[0]}]; del old[0]["retailPriceWithDiscRub"]
+    assert profit_report(report_days(old), {}, {})["products"][0]["commission_rate_pct"] is None
