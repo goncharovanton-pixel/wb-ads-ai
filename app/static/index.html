@@ -426,7 +426,7 @@ function structureCard(st, fp, id, missing) {
     <div class="slist">${rows.map((r) => `<div><i style="background:${r.k === "profit" && r.value < 0 ? "transparent;border:2px solid var(--s8)" : r.color}"></i>
       <span>${r.k === "profit" && r.value < 0 ? "Убыток" : esc(r.label)}</span><span class="val ${r.k === "profit" ? (r.value < 0 ? "down" : "up") : ""}">${num(r.value)} ₽</span>
       <span class="pc">${num(r.value / st.revenue * 100, 1)}%</span></div>`).join("")}</div>
-    ${missing ? `<p class="note" style="margin-top:10px">Себестоимость не указана у ${missing} товаров, поэтому прибыль здесь завышена. <a href="#/shop/${id}/economics">Заполнить</a></p>` : ""}
+    ${missing ? `<p class="note" style="margin-top:10px">Себестоимость не указана у ${missing} товаров, поэтому прибыль здесь завышена. ${shopA(id, "economics", "Заполнить")}</p>` : ""}
     ${v.deduction ? `<p class="sub" style="margin-top:10px">В том числе прочие удержания WB ${num(v.deduction)} ₽.</p>` : ""}
     ${st.deduction_ads || st.deduction_loan ? `<p class="sub" style="margin-top:6px">Не входят в расходы: ${st.deduction_ads ? `реклама, оплаченная с баланса, ${num(st.deduction_ads)} ₽ (уже учтена в «Рекламе»)` : ""}${st.deduction_ads && st.deduction_loan ? "; " : ""}${st.deduction_loan ? `погашение кредита WB ${num(st.deduction_loan)} ₽ (возврат долга, не расход)` : ""}.</p>` : ""}</section>`;
 }
@@ -443,11 +443,20 @@ async function viewDashboard(id) {
   const [o, d] = await Promise.all([loadOverview(id), api(`/sellers/${id}/dashboard?days=${dashDays}`)]);
   dashData = { o, d }; renderDashboard(id);
 }
+const dashId = (el) => el.dataset.id === "all" ? "all" : Number(el.dataset.id);
+const shopA = (id, path, text) => id === "all" ? text : `<a href="#/shop/${id}/${path}">${text}</a>`;
 function renderDashboard(id) {
-  const { o, d } = dashData, t = d.totals, dl = d.delta, owner = isOwner(), labels = d.current.map((r) => r.day);
+  if (id === "all") return renderShops();
+  const { o, d } = dashData;
+  const seg = `<div class="seg">${[7, 14, 30].map((n) => `<button class="${n === dashDays ? "on" : ""}" data-action="dash-days" data-id="${id}" data-d="${n}">${n} дней</button>`).join("")}</div>`;
+  view.innerHTML = shopHead(o, "dashboard", seg) + dashBody(id, d);
+  bindCharts();
+  if (isOwner()) loadAdvice(id);
+}
+function dashBody(id, d, extra = "") {
+  const all = id === "all", t = d.totals, dl = d.delta, owner = isOwner(), labels = d.current.map((r) => r.day);
   const noProfit = !d.profit_coverage_pct, f = d.finance || {}, st = d.stock || {};
   if (dashMetric === "profit" && (!owner || noProfit)) dashMetric = "orders_sum";
-  const seg = `<div class="seg">${[7, 14, 30].map((n) => `<button class="${n === dashDays ? "on" : ""}" data-action="dash-days" data-id="${id}" data-d="${n}">${n} дней</button>`).join("")}</div>`;
   const prevNote = d.prev_totals.orders_sum == null ? "сравнения нет: история короче" : `к прошлым ${d.days} дн.`;
   const fNote = t.funnel_partial ? `воронка есть за ${t.funnel_days} из ${d.days} дн.` : "";
   const sales = group("Продажи", [
@@ -467,7 +476,7 @@ function renderDashboard(id) {
     kpi("В корзину / в заказ", `${pct(t.cart_conv, 0)} / ${pct(t.order_conv, 0)}`, null, null, "конверсия из переходов / из корзины"),
   ]);
   const money_ = owner ? group("Деньги", [
-    kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? "нет данных финотчёта" : d.missing_cost ? `без себестоимости у ${d.missing_cost} тов. — прибыль завышена, <a href="#/shop/${id}/economics">укажите</a>` : "по марже товаров"),
+    kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? "нет данных финотчёта" : d.missing_cost ? `без себестоимости у ${d.missing_cost} тов. — прибыль завышена, ${shopA(id, "economics", "укажите")}` : "по марже товаров"),
     kpi("Маржинальность", pct(f.margin_pct), null, null, d.missing_cost ? `без себестоимости ${d.missing_cost} тов. — завышена` : `ROI ${pct(f.roi, 0)} · по финотчёту WB`),
     f.commission_rate_pct != null
       ? kpi("Комиссия WB", pct(f.commission_rate_pct), null, null,
@@ -478,13 +487,13 @@ function renderDashboard(id) {
     kpi("Штрафы", money(f.penalty), null, null, f.penalty ? `${pct(f.penalty_pct, 2)} выручки · по финотчёту WB` : "по финотчёту WB"),
     kpi("Налоги", f.tax_label && f.tax_label !== "налоги не учитываются" ? money(f.tax) : "—", null, null,
       f.tax_label && f.tax_label !== "налоги не учитываются" ? `${f.tax_pct_profit == null ? "прибыли до налогов нет" : pct(f.tax_pct_profit, 0) + " прибыли"} · ${pct(f.tax_pct_revenue)} выручки`
-        : `<a href="#/shop/${id}/settings">укажите режим</a>`),
+        : `${shopA(id, "settings", "укажите режим")}`),
   ]) : "";
   const stock = group("Склад", [
     kpi("Остаток", num(st.total) + " шт.", null, null, `на WB ${num(st.wb)} · на своём складе ${num(st.mp)}`),
     kpi("Остаток по цене продажи", money(st.retail_value), null, null, "по данным воронки WB"),
-    owner ? kpi("Остаток по себестоимости", st.cost_value == null ? "—" : money(st.cost_value), null, null, st.cost_value == null ? `<a href="#/shop/${id}/economics">укажите себестоимость</a>` : `по ${num(st.cost_covered)} товарам с себестоимостью`) : "",
-    kpi("Скоро закончатся", num(d.low_stock.length), null, null, `<a href="#/shop/${id}/supply">план поставок</a>`),
+    owner ? kpi("Остаток по себестоимости", st.cost_value == null ? "—" : money(st.cost_value), null, null, st.cost_value == null ? `${shopA(id, "economics", "укажите себестоимость")}` : `по ${num(st.cost_covered)} товарам с себестоимостью`) : "",
+    kpi("Скоро закончатся", num(d.low_stock.length), null, null, `${shopA(id, "supply", "план поставок")}`),
   ]);
   const m = METRIC[dashMetric];
   const val = (r) => dashMetric === "avg_check" ? (r.orders_qty ? r.orders_sum / r.orders_qty : null) : r[dashMetric];
@@ -495,7 +504,7 @@ function renderDashboard(id) {
     { unit: m[1], digits: m[2] });
   const metricSeg = `<div class="seg wrap">${Object.entries(METRIC).filter(([k]) => k !== "profit" || (owner && !noProfit))
     .map(([k, v]) => `<button class="${k === dashMetric ? "on" : ""}" data-action="dash-metric" data-id="${id}" data-m="${k}">${v[0].split(",")[0]}</button>`).join("")}</div>`;
-  view.innerHTML = shopHead(o, "dashboard", seg) + sales + ads + money_ + stock + (owner ? '<div id="advice"></div>' : "")
+  return sales + ads + money_ + stock + (owner && !all ? '<div id="advice"></div>' : "") + extra
     + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
         ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
     ${sppCard(d, labels)}
@@ -506,8 +515,6 @@ function renderDashboard(id) {
       <p class="sub" style="margin:8px 0 0">* Выкуп — доля выкупленных заказов за 30 дней (оценка: часть заказов ещё в пути). Переходы и конверсии — по воронке WB.</p>
       ${d.products.length > PROD_LIMIT ? `<p style="margin:10px 0 0"><button class="plain small" data-action="dash-all" data-id="${id}">${dashAll ? "Свернуть" : `Показать все ${d.products.length}`}</button></p>` : ""}</section>
     ${owner ? `<div class="grid2">${attentionCard(id, d)}${supplyTeaser(id, d)}</div>` : supplyTeaser(id, d)}`;
-  bindCharts();
-  if (owner) loadAdvice(id);
 }
 function sppCard(d, labels) {
   const rows = (d.spp_subjects || []).slice(0, 8);
@@ -524,9 +531,9 @@ function attentionCard(id, d) {
   return `<section><h2>Требует внимания</h2>${d.alerts.length ? `<ul class="alerts">${d.alerts.slice(0, 8).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : '<p class="mute">Тревог нет.</p>'}</section>`;
 }
 function supplyTeaser(id, d) {
-  return `<section><div class="between"><h2 style="margin:0">Скоро закончатся</h2><a href="#/shop/${id}/supply">План поставок →</a></div>
+  return `<section><div class="between"><h2 style="margin:0">Скоро закончатся</h2>${shopA(id, "supply", "План поставок →")}</div>
     ${d.low_stock.length ? `<div class="scroll"><table><tr><th>Артикул</th><th class="num">Остаток</th><th class="num">Хватит, дн.</th><th class="num">Заказы 7 дн.</th></tr>
-      ${d.low_stock.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a></td><td class="num">${num(p.stock)}</td>
+      ${d.low_stock.map((p) => `<tr><td><a href="#/shop/${p.shop_id || id}/product/${p.nm_id}">${esc(p.article || p.nm_id)}</a>${p.shop ? ` <span class="mute" style="font-size:11.5px">${esc(p.shop)}</span>` : ""}</td><td class="num">${num(p.stock)}</td>
         <td class="num"><span class="chip ${p.days_left < 3 ? "bad" : "warn"}">${num(p.days_left, 1)}</span></td><td class="num">${num(p.orders_qty_7)}</td></tr>`).join("")}</table></div>`
       : '<p class="mute">Остатка хватает всем товарам больше чем на 14 дней.</p>'}</section>`;
 }
@@ -548,7 +555,7 @@ function heatCard(id, h) {
   };
   return `<section><h2>Заказы по дням: тепловая карта</h2><p class="sub" style="margin:-8px 0 10px">${h.rows.length} самых продаваемых товаров, заказы в штуках. Темнее — больше.</p>
     <div class="scroll"><table class="heat"><tr><th>Артикул</th>${h.days.map((d) => `<th class="num">${dayLabel(d)}</th>`).join("")}<th class="num">Всего</th></tr>
-    ${h.rows.map((r) => `<tr><td><a href="#/shop/${id}/product/${r.nm_id}">${esc(r.article || r.nm_id)}</a></td>${r.values.map((v, i) => cell(v, h.days[i], r.article || r.nm_id)).join("")}<td class="num"><b>${num(r.total)}</b></td></tr>`).join("")}</table></div></section>`;
+    ${h.rows.map((r) => `<tr><td><a href="#/shop/${r.shop_id || id}/product/${r.nm_id}">${esc(r.article || r.nm_id)}</a>${r.shop ? ` <span class="mute" style="font-size:11.5px">${esc(r.shop)}</span>` : ""}</td>${r.values.map((v, i) => cell(v, h.days[i], r.article || r.nm_id)).join("")}<td class="num"><b>${num(r.total)}</b></td></tr>`).join("")}</table></div></section>`;
 }
 const PCOLS = [["abc", "ABC"], ["article", "Артикул"], ["orders_qty", "Заказы, шт.", 0], ["orders_sum", "Заказы, ₽", 0], ["orders_delta", "Δ к прошл.", 1],
   ["buyout_pct", "Выкуп*", 0], ["spp", "СПП", 1], ["avg_price", "Ср. цена", 0], ["open_count", "Переходы", 0], ["cart_conv", "В корзину", 0],
@@ -567,7 +574,7 @@ function productsTable(id, rows, owner) {
   const fmt = (r, c) => {
     const v = r[c[0]];
     if (c[0] === "abc") return v ? `<span class="chip ${v === "A" ? "" : v === "B" ? "warn" : "gray"}">${v}</span>` : "";
-    if (c[0] === "article") return `<a href="#/shop/${id}/product/${r.nm_id}">${esc(v || r.nm_id)}</a>`;
+    if (c[0] === "article") return `<a href="#/shop/${r.shop_id || id}/product/${r.nm_id}">${esc(v || r.nm_id)}</a>${r.shop ? `<div class="mute" style="font-size:11.5px">${esc(r.shop)}</div>` : ""}`;
     if (v == null) return "—";
     if (c[0] === "orders_delta") return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${v > 0 ? "+" : ""}${num(v, 0)}%</span>`;
     if (c[0] === "days_left") return v < 14 ? `<span class="chip ${v < 7 ? "bad" : "warn"}">${num(v, 1)}</span>` : num(v, 0);
@@ -1033,8 +1040,15 @@ function connSection(conns) {
       ${isOwner() ? `<div class="conn add"><b>Подключить ещё кабинет</b><span class="mute" style="font-size:13px">Wildberries или Ozon: каждый кабинет — со своим токеном. Можно несколько кабинетов одной площадки.</span>
         <button class="small" data-action="add-open">+ Добавить магазин</button></div>` : ""}</div></section>`;
 }
+let shopsData = null;
 async function viewShops(explicit = false, focusAdd = false) {
-  const [list, sm, conns] = await Promise.all([api("/sellers"), api(`/summary?days=${sumDays}`), api("/connections")]);
+  const [list, sm, conns, all] = await Promise.all([api("/sellers"), api(`/summary?days=${sumDays}`), api("/connections"),
+    api(`/summary/dashboard?days=${sumDays}`).catch(() => ({}))]);
+  shopsData = { list, sm, conns, all, focusAdd };
+  renderShops();
+}
+function renderShops() {
+  const { list, sm, conns, all, focusAdd } = shopsData;
   shopsList = list.map((x) => ({ id: x.id, name: x.name, platform: x.platform }));
   overviewNav(list);
   const back = lastShop && list.some((x) => x.id === lastShop.id) ? lastShop : list[0];
@@ -1053,7 +1067,7 @@ async function viewShops(explicit = false, focusAdd = false) {
   ]);
   const days = sm.daily.map((r) => r.day);
   const series = list.filter((x) => sm.daily.some((r) => r.by_shop[x.id])).map((x) => ({ name: x.name, color: color(x.id), values: sm.daily.map((r) => r.by_shop[x.id] ?? null) }));
-  const chart = series.length ? `<section><h2>Заказы по дням, ₽</h2>${lineChart("chShops", days, series, { h: 240 })}</section>` : "";
+  const chart = series.length ? `<section><h2>Заказы по магазинам, ₽ в день</h2>${lineChart("chShops", days, series, { h: 240 })}</section>` : "";
   const rows = sm.shops.map((x) => {
     const tt = x.totals || {}, d = x.delta || {};
     const dlt = (v, good = "up") => v == null ? "" : ` <span class="${(v > 0) === (good === "up") ? "up" : "down"}" style="font-size:12px">${v > 0 ? "+" : ""}${num(v, 1)}%</span>`;
@@ -1083,7 +1097,10 @@ async function viewShops(explicit = false, focusAdd = false) {
           <span style="background:#f0f1f4;border-radius:4px;height:12px;overflow:hidden"><i style="display:block;height:100%;width:${!v ? 0 : Math.max(2, Math.abs(v) / max * 100)}%;background:${v < 0 ? "var(--s8)" : color(x.id)};border-radius:0 4px 4px 0"></i></span>
           <b class="num" style="text-align:right">${v == null ? "—" : num(v, dg)}${best && best.x.id === x.id && vals.length > 1 ? " ★" : ""}</b></div>`).join("")}</div>`;
     }).join("")}</div><p class="mute" style="font-size:12.5px;margin-bottom:0">★ — лучший магазин по показателю. Цвет полосы — цвет магазина на графике.</p></section>` : "";
-  view.innerHTML = head + addShopBlock(focusAdd) + `<section>${kpis}</section>${compare}${chart}
+  const body = all && all.current ? dashBody("all", all, compare + chart)
+    + (all.failed && all.failed.length ? `<p class="down">Не удалось собрать сводку: ${all.failed.map(esc).join(", ")}</p>` : "")
+    : `<section>${kpis}</section>${compare}${chart}`;
+  view.innerHTML = head + addShopBlock(focusAdd) + body + `
     <section><h2>Магазины</h2><div class="scroll"><table><tr><th>Магазин</th><th class="num">Заказы, ₽</th><th class="num">шт.</th><th class="num">Доля</th>
       <th class="num">Реклама, ₽</th><th class="num">ДРР</th>${owner ? '<th class="num">Прибыль, ₽</th>' : ""}<th class="num">Остаток, шт.</th><th>Состояние</th><th></th></tr>${rows}</table></div>
       <p class="mute" style="font-size:13px;margin-bottom:0">Подробности по магазину — кнопка «Открыть» или переключатель кабинетов слева. Суммы кабинетов в другой валюте пересчитаны в рубли по курсу ЦБ.</p></section>` + connSection(conns);
@@ -1838,11 +1855,12 @@ const actions = {
   }); },
   logout() { logout(); },
   async "dash-days"(btn) { dashDays = Number(btn.dataset.d); await viewDashboard(Number(btn.dataset.id)); },
-  "dash-all"(btn) { dashAll = !dashAll; renderDashboard(Number(btn.dataset.id)); },
-  "dash-metric"(btn) { dashMetric = btn.dataset.m; renderDashboard(Number(btn.dataset.id)); },
+  "dash-all"(btn) { dashAll = !dashAll; renderDashboard(dashId(btn)); },
+  "dash-metric"(btn) { dashMetric = btn.dataset.m; renderDashboard(dashId(btn)); },
   "dash-sort"(th) {
     const k = th.dataset.k; dashSort = { k, dir: dashSort.k === k ? -dashSort.dir : (k === "article" || k === "days_left" ? 1 : -1) };
-    $("#prodTable").innerHTML = productsTable(Number(th.dataset.id), dashData.d.products, isOwner());
+    const id = dashId(th);
+    $("#prodTable").innerHTML = productsTable(id, id === "all" ? shopsData.all.products : dashData.d.products, isOwner());
   },
   async "supply-cover"(btn) { supplyCover = Number(btn.dataset.d); await viewSupply(Number(btn.dataset.id)); },
   async "supply-advice"(btn) { await busy(btn, async () => {

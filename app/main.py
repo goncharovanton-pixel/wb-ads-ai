@@ -1516,6 +1516,23 @@ SUM_KEYS = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "returns_qty",
             "ad_views", "ad_clicks", "ad_orders", "cancels")
 
 
+@app.get("/api/summary/dashboard")
+async def summary_dashboard(days: int = 7, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Общая «Сводка» по всем магазинам аккаунта — та же форма, что у магазина, суммы в рублях."""
+    from . import dashboard_all
+    days = days if days in (7, 14, 30) else 7
+    parts, failed = [], []
+    for x in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
+        try:
+            parts.append(({"id": x.id, "name": x.name}, await dashboard_view(x.id, days, user, session)))
+        except Exception:
+            log.exception("общая сводка, кабинет %s", x.id)
+            failed.append(x.name)
+    out = dashboard_all.merge(parts)
+    out["shops_count"], out["failed"] = len(parts), failed
+    return out
+
+
 @app.get("/api/summary")
 async def summary(days: int = 7, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     """Все магазины аккаунта: итоги каждого (из той же сводки, что экран магазина) и общий итог в рублях.

@@ -211,3 +211,27 @@ def test_gross_margin_not_used_for_bids():
     assert e["gross_unit"] == 700.0 and e["margin_unit"] is None
     assert e["breakeven_drr"] is None and e["recommended_drr"] is None
     assert economics.target_drr(e, None)[0] is None
+
+
+def test_dashboard_merge_two_shops():
+    """Общая сводка: суммы складываются, ДРР и средний чек считаются из сумм, товары помнят магазин."""
+    from datetime import date
+    from app import dashboard, dashboard_all
+    today = date(2026, 12, 10)
+    def shop(k):
+        sales = [{"nm_id": 1, "day": f"2026-12-{d:02d}", "orders_qty": 2 * k, "orders_sum": 1000.0 * k, "sales_qty": k,
+                  "sales_sum": 400.0 * k, "returns_qty": 0, "buyer_sum": 800.0 * k, "fbs_qty": 0, "cancels": 0, "subject": "Свечи"}
+                 for d in range(1, 11)]
+        ads = [{"nm_id": 1, "day": f"2026-12-{d:02d}", "spend": 100.0 * k, "views": 1000, "clicks": 10, "orders": 1}
+               for d in range(1, 11)]
+        d = dashboard.build(sales, ads, {}, 7, today, "2026-11-01", "2026-11-01", [], None)
+        d["products"] = [{"nm_id": 1, "orders_sum": 7000.0 * k}]
+        return d
+    a, b = shop(1), shop(3)
+    m = dashboard_all.merge([({"id": 1, "name": "A"}, a), ({"id": 2, "name": "B"}, b)])
+    assert m["totals"]["orders_sum"] == a["totals"]["orders_sum"] + b["totals"]["orders_sum"] == 28000
+    assert m["totals"]["ad_spend"] == 2800 and m["totals"]["drr"] == 10.0     # 2800 / 28000, не среднее ДРР
+    assert m["totals"]["avg_check"] == 500 and len(m["current"]) == 7
+    assert m["current"][0]["orders_sum"] == 4000
+    assert [(p["shop_id"], p["shop"]) for p in m["products"]] == [(2, "B"), (1, "A")]
+    assert dashboard_all.merge([]) == {}
