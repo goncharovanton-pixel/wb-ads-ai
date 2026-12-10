@@ -145,6 +145,17 @@
   .slist .val { font-variant-numeric:tabular-nums; font-weight:600; }
   details.tbl summary { cursor:pointer; color:var(--mute); font-size:12.5px; margin-top:6px; }
   .login { max-width:420px; margin:10vh auto 0; }
+  /* «Агенты за работой»: декоративная полоса внизу, не перехватывает клики */
+  #crew { position:fixed; left:232px; bottom:0; width:calc(100% - 232px); height:92px; pointer-events:none; z-index:5; display:none; }
+  /* фон «склад за стеклом»: рисуется в низком разрешении и растягивается — мягкий, не в фокусе */
+  #scene { position:fixed; left:232px; top:0; width:calc(100% - 232px); height:100%; pointer-events:none; z-index:0; display:none; opacity:.42; }
+  #side.hidden ~ #scene { left:0; width:100%; }
+  @media (max-width:860px) { #scene { left:0; width:100%; } }
+  .app { position:relative; z-index:1; }
+  body.crew-on #scene { display:block; }
+  body.crew-on #crew { display:block; } body.crew-on main { padding-bottom:120px; }
+  #side.hidden ~ #crew { left:0; width:100%; }
+  @media (max-width:860px) { #crew { left:0; width:100%; } }
   @media (max-width:860px) { #side { display:none; } .app { margin-left:0; } main, header { padding-left:14px; padding-right:14px; } }
 </style>
 </head>
@@ -155,16 +166,323 @@
   <a class="logo" href="#/shops">WB Ads AI</a>
   <span id="mode" class="chip hidden"></span>
   <span id="who" class="mute hidden" style="font-size:13px"></span>
+  <button id="crewBtn" class="small plain hidden" data-action="crew-toggle" title="Анимация агентов внизу экрана">Агенты</button>
   <button id="logout" class="small plain hidden" data-action="logout">Выйти</button>
 </header>
 <main id="view"></main>
 </div>
+<canvas id="scene" aria-hidden="true"></canvas>
+<canvas id="crew" aria-hidden="true"></canvas>
 <div id="modal"></div>
 <div id="msg"></div>
 
 <script>
 const $ = (sel, el = document) => el.querySelector(sel);
 const view = $("#view");
+/* ---------- «Агенты за работой» ----------
+   Декорация: со склада продавца человечки носят коробки в грузовик, полный грузовик едет на склад WB или Ozon.
+   Пока панель ждёт ответа сервера, людей и машин больше, они быстрее, а над головами — чем заняты.
+   Выключается кнопкой «Агенты» (запоминается); при «уменьшить движение» в системе по умолчанию выключено. */
+const scene = (() => {
+  // Склад в разрезе: несколько этажей, на каждом — зоны (стеллаж, упаковка, конвейер, рабочее место, кулер)
+  // и погрузчик. Человечки выбирают зону, идут, работают там своё время, переходят дальше. Всё в CSS-пикселях,
+  // холст — в RES от размера: картинка выходит размытой «сама», а пикселей в разы меньше.
+  const RES = 0.36, SHIRTS = ["#5b8def", "#f08a5d", "#4fb59a", "#e0b341", "#b07cd8", "#e56b8a", "#6b7a8f", "#3fa7c9"];
+  const KINDS = ["rack", "pack", "belt", "desk", "rack", "cooler", "desk", "pack", "rack", "belt"];
+  let cv, cx, W = 0, H = 0, floors = [], people = [], lifts = [], acc = 0;
+  const rnd = (a, b) => a + Math.random() * (b - a), pick = (a) => a[Math.floor(Math.random() * a.length)];
+  function build() {
+    floors = []; people = []; lifts = [];
+    const n = Math.max(2, Math.round(H / 230)), gap = H / n;
+    for (let i = 0; i < n; i++) {
+      const y = Math.round(gap * (i + 1) - 18), zones = [];
+      let x = 30 + (i % 2) * 70, k = i * 3;
+      while (x < W - 120) {
+        const kind = KINDS[k++ % KINDS.length], w = kind === "belt" ? 220 : kind === "rack" ? 120 : kind === "cooler" ? 50 : 100;
+        zones.push({ kind, x, w, y, boxes: kind === "rack" ? Array.from({ length: 9 }, () => Math.random() < 0.7) : null, items: [] });
+        x += w + rnd(50, 110);
+      }
+      floors.push({ y, zones });
+      lifts.push({ f: i, x: rnd(40, W - 100), dir: Math.random() < 0.5 ? -1 : 1, wait: 0, load: Math.random() < 0.5 });
+      const count = Math.max(3, Math.round(zones.length * 1.3));
+      for (let j = 0; j < count; j++) people.push(newPerson(i));
+    }
+  }
+  function newPerson(f) {
+    const z = pick(floors[f].zones);
+    return { f, x: z.x + rnd(0, z.w), zone: null, state: "idle", t: rnd(0, 3), dur: rnd(0.5, 3), carry: false,
+             shirt: pick(SHIRTS), ph: Math.random() * 6, h: rnd(0.9, 1.1) };
+  }
+  function plan(p) {  // следующее дело: с коробкой — на упаковку или конвейер, без — к стеллажу, иногда к столу или кулеру
+    const zs = floors[p.f].zones;
+    const want = p.carry ? ["pack", "belt"] : Math.random() < 0.55 ? ["rack"] : ["desk", "cooler", "pack"];
+    const opts = zs.filter((z) => want.includes(z.kind));
+    p.zone = opts.length ? pick(opts) : pick(zs);
+    p.tx = p.zone.x + (p.zone.kind === "belt" ? 20 : rnd(12, p.zone.w - 12));
+    p.state = "walk";
+  }
+  function update(dt, sp) {
+    for (const p of people) {
+      p.ph += dt * sp * 8;
+      if (p.state === "idle") { p.t -= dt * sp; if (p.t <= 0) plan(p); continue; }
+      if (p.state === "walk") {
+        const d = p.tx - p.x; p.dir = Math.sign(d) || 1;
+        p.x += p.dir * Math.min(Math.abs(d), 32 * sp * dt);
+        if (Math.abs(d) < 1) {
+          const z = p.zone; p.state = "work";
+          p.t = z.kind === "desk" ? rnd(4, 10) : z.kind === "cooler" ? rnd(2, 5) : z.kind === "pack" ? rnd(2, 4) : rnd(1, 2);
+        }
+        continue;
+      }
+      p.t -= dt * sp;                                                         // работа
+      if (p.t > 0) continue;
+      const z = p.zone;
+      if (z.kind === "rack" && !p.carry) { const i = z.boxes.indexOf(true); if (i >= 0) { z.boxes[i] = false; p.carry = true; } }
+      else if (z.kind === "rack" && p.carry) { const i = z.boxes.indexOf(false); if (i >= 0) { z.boxes[i] = true; p.carry = false; } }
+      else if (z.kind === "belt" && p.carry) { z.items.push(0); p.carry = false; }
+      else if (z.kind === "pack" && p.carry) { p.carry = Math.random() < 0.5; }   // упаковал: несёт дальше или оставил
+      p.state = "idle"; p.t = rnd(0.2, 1.2);
+    }
+    for (const f of floors) for (const z of f.zones) {
+      if (z.kind === "belt") z.items = z.items.map((v) => v + dt * sp * 30).filter((v) => v < z.w - 12);
+      if (z.kind === "rack" && Math.random() < dt * 0.05 * sp) { const i = z.boxes.indexOf(false); if (i >= 0) z.boxes[i] = true; }  // пополнение
+    }
+    for (const l of lifts) {
+      if (l.wait > 0) { l.wait -= dt * sp; continue; }
+      l.x += l.dir * 48 * sp * dt;
+      if (l.x < 20 || l.x > W - 90) { l.dir *= -1; l.wait = rnd(1, 3); l.load = !l.load; l.x = Math.max(20, Math.min(W - 90, l.x)); }
+    }
+  }
+  const box = (x, y, w = 10, h = 8) => { cx.fillStyle = "#c8955a"; cx.fillRect(x, y, w, h); cx.fillStyle = "#a87640"; cx.fillRect(x, y + h / 2 - 1, w, 2); };
+  function drawZone(z, t) {
+    const y = z.y;
+    if (z.kind === "rack") {
+      cx.fillStyle = "#8d96a5";
+      for (let c = 0; c <= 3; c++) cx.fillRect(z.x + c * (z.w / 3) - 1, y - 78, 3, 78);
+      for (let r = 0; r < 3; r++) cx.fillRect(z.x, y - 26 - r * 26, z.w, 3);
+      z.boxes.forEach((b, i) => { if (b) box(z.x + (i % 3) * (z.w / 3) + 8, y - 26 - Math.floor(i / 3) * 26 - 15, z.w / 3 - 16, 15); });
+    } else if (z.kind === "pack") {
+      cx.fillStyle = "#9aa3b1"; cx.fillRect(z.x, y - 30, z.w, 5); cx.fillRect(z.x + 6, y - 25, 4, 25); cx.fillRect(z.x + z.w - 10, y - 25, 4, 25);
+      box(z.x + 20, y - 44, 18, 14); box(z.x + 58, y - 40, 14, 10);
+      cx.fillStyle = "#e8e2d4"; cx.fillRect(z.x + 42, y - 36, 10, 6);
+    } else if (z.kind === "belt") {
+      cx.fillStyle = "#6b7280"; cx.fillRect(z.x, y - 24, z.w, 7);
+      cx.fillStyle = "#9aa3b1"; for (let k = 0; k < z.w; k += 14) cx.fillRect(z.x + ((k + t * 30) % z.w), y - 23, 2, 5);
+      for (let k = 10; k < z.w; k += 40) cx.fillRect(z.x + k, y - 17, 4, 17);
+      z.items.forEach((v) => box(z.x + 6 + v, y - 36, 12, 12));
+    } else if (z.kind === "desk") {
+      cx.fillStyle = "#9aa3b1"; cx.fillRect(z.x, y - 32, z.w, 4); cx.fillRect(z.x + 4, y - 28, 3, 28); cx.fillRect(z.x + z.w - 7, y - 28, 3, 28);
+      cx.fillStyle = "#2f3541"; cx.fillRect(z.x + z.w / 2 - 16, y - 58, 32, 22); cx.fillRect(z.x + z.w / 2 - 2, y - 36, 4, 4);
+      cx.strokeStyle = "#57d39b"; cx.lineWidth = 2; cx.beginPath();          // график на мониторе живёт
+      for (let k = 0; k < 6; k++) cx.lineTo(z.x + z.w / 2 - 13 + k * 5, y - 42 - 10 * Math.abs(Math.sin(t * 0.7 + k + z.x)));
+      cx.stroke();
+      cx.fillStyle = "#c9d3e3"; cx.fillRect(z.x + 14, y - 40, 12, 8);
+    } else if (z.kind === "cooler") {
+      cx.fillStyle = "#b9c6d8"; cx.fillRect(z.x + 14, y - 40, 22, 40);
+      cx.fillStyle = "#7fb3e6"; cx.beginPath(); cx.roundRect(z.x + 16, y - 62, 18, 22, 6); cx.fill();
+    }
+  }
+  function drawPerson(p) {
+    const y = floors[p.f].y, x = p.x, k = p.h, walk = p.state === "walk", work = p.state === "work" ? p.zone.kind : "";
+    const sw = walk ? Math.sin(p.ph) : 0, sit = work === "desk";
+    cx.lineCap = "round"; cx.strokeStyle = "#2f3541"; cx.lineWidth = 3;
+    const hip = y - (sit ? 16 : 20) * k, sh = hip - 18 * k;
+    cx.beginPath();
+    if (sit) { cx.moveTo(x, hip); cx.lineTo(x + 9, hip); cx.lineTo(x + 9, y); }
+    else { cx.moveTo(x, hip); cx.lineTo(x + sw * 6, y); cx.moveTo(x, hip); cx.lineTo(x - sw * 6, y); }
+    cx.stroke();
+    cx.strokeStyle = p.shirt; cx.lineWidth = 7; cx.beginPath(); cx.moveTo(x, hip); cx.lineTo(x, sh); cx.stroke();
+    cx.strokeStyle = "#2f3541"; cx.lineWidth = 2.5; cx.beginPath();
+    const busyArm = Math.sin(p.ph * 2.2) * 4;
+    if (p.carry) { cx.moveTo(x, sh + 3); cx.lineTo(x + (p.dir || 1) * 9, sh + 6); }
+    else if (work === "rack") { cx.moveTo(x, sh + 2); cx.lineTo(x + 3, sh - 16 + busyArm); }
+    else if (work === "desk" || work === "pack") { cx.moveTo(x, sh + 3); cx.lineTo(x + 11, sh + 8 + busyArm * 0.5); cx.moveTo(x, sh + 3); cx.lineTo(x + 12, sh + 10 - busyArm * 0.5); }
+    else if (work === "cooler") { cx.moveTo(x, sh + 3); cx.lineTo(x + 5, sh - 4); }
+    else { cx.moveTo(x, sh + 3); cx.lineTo(x - sw * 5, sh + 15); cx.moveTo(x, sh + 3); cx.lineTo(x + sw * 5, sh + 15); }
+    cx.stroke();
+    cx.fillStyle = "#e9c3a0"; cx.beginPath(); cx.arc(x, sh - 7 * k, 6 * k, 0, 7); cx.fill();
+    if (p.carry) box(x + (p.dir || 1) * 7 - 6, sh - 2, 12, 10);
+    if (work === "cooler") { cx.fillStyle = "#fff"; cx.fillRect(x + 4, sh - 8, 4, 5); }
+  }
+  function drawLift(l) {
+    const y = floors[l.f].y, x = l.x, d = l.dir;
+    cx.fillStyle = "#e0a526"; cx.fillRect(x, y - 22, 40, 14); cx.fillRect(x + (d > 0 ? 26 : 2), y - 38, 12, 16);
+    cx.fillStyle = "#4b5160"; cx.fillRect(x + (d > 0 ? 44 : -6), y - 46, 3, 46); cx.fillRect(x + (d > 0 ? 44 : -16), y - 4, 14, 3);
+    if (l.load) box(x + (d > 0 ? 46 : -18), y - 22, 16, 18);
+    cx.fillStyle = "#2f3541"; for (const wx of [x + 8, x + 32]) { cx.beginPath(); cx.arc(wx, y - 6, 6, 0, 7); cx.fill(); }
+  }
+  function draw(t) {
+    cx.setTransform(RES, 0, 0, RES, 0, 0);
+    cx.clearRect(0, 0, W, H);
+    for (const f of floors) {
+      cx.fillStyle = "#cfd4dc"; cx.fillRect(0, f.y, W, 5);
+      for (const z of f.zones) drawZone(z, t);
+    }
+    lifts.forEach(drawLift);
+    people.forEach(drawPerson);
+  }
+  function resize() {
+    if (!cv) { cv = $("#scene"); cx = cv.getContext("2d"); }
+    W = cv.clientWidth; H = cv.clientHeight;
+    if (!W || !H) return;
+    cv.width = Math.round(W * RES); cv.height = Math.round(H * RES);
+    build();
+  }
+  let t = 0;
+  return {
+    resize,
+    frame(dt, hot) {                       // 30 кадров в секунду: фону больше не нужно
+      if (!cv || !W) return;
+      acc += dt; if (acc < 1 / 30) return;
+      const d = acc; acc = 0; t += d;
+      update(d, hot ? 1.8 : 1); draw(t);
+    },
+  };
+})();
+const crew = (() => {
+  const TASKS = [[/campaign|advert|bids|ads/, "Настраиваю рекламу"], [/summary/, "Сравниваю магазины"], [/dashboard/, "Собираю сводку"],
+    [/financ|econom|tax/, "Сверяю финотчёт"], [/review|question|chat/, "Читаю отзывы"], [/suppl/, "Планирую поставку"],
+    [/pric|competit/, "Смотрю цены конкурентов"], [/connection|check|ping|token/, "Проверяю подключение"], [/cluster/, "Чищу кластеры"],
+    [/stock|product/, "Пересчитываю остатки"], [/sync|refresh|run/, "Загружаю данные WB"], [/advice|ai|chat/, "Думаю над советом"]];
+  const IDLE = ["Проверяю остатки", "Считаю ДРР", "Собираю заказы", "Слежу за ставками", "Сверяю СПП", "Упаковываю коробки", "Смотрю тарифы складов"];
+  const WB = "#8a2be2", OZ = "#005bff", INK = "#3b3f46";
+  let cv, cx, W = 0, H = 92, dpr = 1, on = false, raf = 0, last = 0, busy = 0, busyUntil = 0, task = "";
+  let workers = [], trucks = [], seq = 0;
+  const G = () => H - 16;                         // линия земли
+  const home = () => 150, dock = () => 190;       // дверь склада продавца и место погрузки
+  const dests = () => {
+    const oz = typeof shopsList !== "undefined" && Array.isArray(shopsList) && shopsList.some((x) => x.platform === "ozon");
+    return oz ? [{ x: W - 110, c: WB, n: "WB" }, { x: W - 250, c: OZ, n: "Ozon" }] : [{ x: W - 110, c: WB, n: "WB" }];
+  };
+  const isBusy = (now) => busy > 0 || now < busyUntil;
+  const pick = (a) => a[Math.floor(Math.random() * a.length)];
+  function resize() {
+    dpr = window.devicePixelRatio || 1; W = cv.clientWidth; H = cv.clientHeight;
+    cv.width = W * dpr; cv.height = H * dpr; cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  function addWorker() { workers.push({ id: ++seq, x: home() - 10 - Math.random() * 30, dir: 1, box: true, t: Math.random() * 6, say: "", sayT: 0, wait: Math.random() * 1.5 }); }
+  function dockTruck() { return trucks.find((t) => t.state === "load"); }
+  function newTruck() {
+    const d = pick(dests());
+    trucks.push({ x: -70, state: "arrive", load: 0, cap: 6, dest: d, wheel: 0, t: 0 });
+  }
+  function step(dt, now) {
+    const hot = isBusy(now), sp = hot ? 2 : 1;
+    const want = hot ? 7 : 3;
+    while (workers.length < want) addWorker();
+    if (workers.length > want) workers = workers.filter((w, i) => i < want || w.box);
+    if (!trucks.some((t) => t.state === "load" || t.state === "arrive") && trucks.length < (hot ? 4 : 2)) newTruck();
+    const tr = dockTruck();
+    for (const w of workers) {
+      w.t += dt * sp; if (w.sayT > 0) w.sayT -= dt;
+      if (w.wait > 0) { w.wait -= dt * sp; continue; }
+      const target = w.box ? dock() - 4 : home() - 8;
+      if (w.box && !tr && Math.abs(w.x - target) < 30) { continue; }   // машины нет — ждёт с коробкой
+      w.dir = target > w.x ? 1 : -1;
+      w.x += w.dir * 34 * sp * dt;
+      if (Math.abs(w.x - target) < 2) {
+        if (w.box) { if (tr && tr.load < tr.cap) { tr.load++; w.box = false; w.wait = 0.3; } }
+        else { w.box = true; w.wait = 0.4 + Math.random() * 0.8; }
+      }
+      if (w.sayT <= 0 && Math.random() < dt * (hot ? 0.5 : 0.08)) { w.say = hot && task ? task : pick(IDLE); w.sayT = 2.6; }
+    }
+    for (const t of trucks) {
+      t.t += dt * sp;
+      const v = 130 * sp;
+      if (t.state === "arrive") { t.x += v * dt; t.wheel += v * dt; if (t.x >= dock()) { t.x = dock(); t.state = "load"; } }
+      else if (t.state === "load") { if (t.load >= t.cap) { t.state = "go"; t.dest = pick(dests()); } }
+      else if (t.state === "go") { t.x += v * dt; t.wheel += v * dt; if (t.x >= t.dest.x - 70) { t.x = t.dest.x - 70; t.state = "unload"; t.t = 0; } }
+      else if (t.state === "unload") { if (t.t > 0.25) { t.load = Math.max(0, t.load - 1); t.t = 0; } if (!t.load) t.state = "back"; }
+      else if (t.state === "back") { t.x -= v * 1.2 * dt; t.wheel -= v * dt; if (t.x < -90) t.gone = true; }
+    }
+    trucks = trucks.filter((t) => !t.gone);
+  }
+  function building(x, w, h, color, label, sub) {
+    const g = G();
+    cx.fillStyle = color; cx.globalAlpha = 0.14; cx.fillRect(x, g - h, w, h); cx.globalAlpha = 1;
+    cx.strokeStyle = color; cx.lineWidth = 1.5; cx.strokeRect(x + 0.5, g - h + 0.5, w - 1, h - 1);
+    cx.beginPath(); cx.moveTo(x - 4, g - h); cx.lineTo(x + w / 2, g - h - 12); cx.lineTo(x + w + 4, g - h); cx.stroke();
+    cx.fillStyle = color; cx.globalAlpha = 0.35; cx.fillRect(x + w / 2 - 9, g - 20, 18, 20); cx.globalAlpha = 1;
+    cx.fillStyle = color; cx.font = "700 12px system-ui, sans-serif"; cx.textAlign = "center";
+    cx.fillText(label, x + w / 2, g - h + 14);
+    if (sub) { cx.font = "11px system-ui, sans-serif"; cx.fillStyle = "#8a8f98"; cx.fillText(sub, x + w / 2, g + 13); }
+  }
+  function person(w) {
+    const g = G(), x = w.x, moving = w.wait <= 0, ph = moving ? Math.sin(w.t * 9) : 0;
+    cx.strokeStyle = INK; cx.lineWidth = 1.6; cx.lineCap = "round";
+    cx.beginPath();
+    cx.moveTo(x, g - 10); cx.lineTo(x + ph * 4, g);            // ноги
+    cx.moveTo(x, g - 10); cx.lineTo(x - ph * 4, g);
+    cx.moveTo(x, g - 10); cx.lineTo(x, g - 21);                 // тело
+    if (w.box) { cx.moveTo(x, g - 18); cx.lineTo(x + w.dir * 6, g - 16); }
+    else { cx.moveTo(x, g - 18); cx.lineTo(x - ph * 4, g - 12); cx.moveTo(x, g - 18); cx.lineTo(x + ph * 4, g - 12); }
+    cx.stroke();
+    cx.fillStyle = INK; cx.beginPath(); cx.arc(x, g - 25, 3.6, 0, 7); cx.fill();
+    if (w.box) { cx.fillStyle = "#c8955a"; cx.fillRect(x + w.dir * 4 - 5, g - 25, 10, 9); cx.strokeStyle = "#9b6b35"; cx.lineWidth = 1; cx.strokeRect(x + w.dir * 4 - 5, g - 25, 10, 9); }
+    if (w.sayT > 0) {
+      cx.font = "11px system-ui, sans-serif"; const tw = cx.measureText(w.say).width + 12;
+      const bx = Math.min(Math.max(4, x - tw / 2), W - tw - 4), by = g - 52;
+      cx.globalAlpha = Math.min(1, w.sayT * 2); cx.fillStyle = "#fff"; cx.strokeStyle = "#d5d8de";
+      cx.beginPath(); cx.roundRect(bx, by, tw, 17, 8); cx.fill(); cx.stroke();
+      cx.fillStyle = INK; cx.textAlign = "left"; cx.fillText(w.say, bx + 6, by + 12.5); cx.globalAlpha = 1;
+    }
+  }
+  function truck(t) {
+    const g = G(), x = t.x, back = t.state === "back", y = back ? g - 6 : g;   // обратно — по дальней полосе
+    cx.save(); cx.globalAlpha = back ? 0.55 : 1;
+    if (back) { cx.translate(x + 30, 0); cx.scale(-1, 1); cx.translate(-(x + 30), 0); }
+    const c = t.dest.c;
+    cx.fillStyle = "#fff"; cx.strokeStyle = c; cx.lineWidth = 1.5;
+    cx.fillRect(x - 40, y - 30, 52, 24); cx.strokeRect(x - 40, y - 30, 52, 24);                  // кузов
+    for (let i = 0; i < t.load; i++) { cx.fillStyle = "#c8955a"; cx.fillRect(x - 37 + (i % 3) * 16, y - 14 - Math.floor(i / 3) * 10, 13, 8); }
+    if (!t.load && !back) { cx.fillStyle = c; cx.font = "700 10px system-ui, sans-serif"; cx.textAlign = "center"; cx.fillText(t.dest.n, x - 14, y - 15); }
+    cx.fillStyle = c; cx.beginPath(); cx.roundRect(x + 13, y - 22, 20, 16, [6, 6, 0, 0]); cx.fill();   // кабина
+    cx.fillStyle = "#dfe9ff"; cx.fillRect(x + 22, y - 19, 8, 6);
+    for (const wx of [x - 28, x + 24]) {
+      cx.fillStyle = INK; cx.beginPath(); cx.arc(wx, y - 4, 5, 0, 7); cx.fill();
+      cx.strokeStyle = "#fff"; cx.lineWidth = 1; cx.beginPath();
+      const a = t.wheel / 5; cx.moveTo(wx, y - 4); cx.lineTo(wx + Math.cos(a) * 4, y - 4 + Math.sin(a) * 4); cx.stroke();
+    }
+    cx.restore();
+  }
+  function draw(now) {
+    cx.clearRect(0, 0, W, H);
+    const grd = cx.createLinearGradient(0, 0, 0, H); grd.addColorStop(0, "rgba(244,245,247,0)"); grd.addColorStop(0.12, "#f4f5f7"); grd.addColorStop(1, "#eceef2");
+    cx.fillStyle = grd; cx.fillRect(0, 0, W, H);
+    const g = G(); cx.strokeStyle = "#d5d8de"; cx.lineWidth = 1; cx.setLineDash([6, 6]);
+    cx.beginPath(); cx.moveTo(0, g + 0.5); cx.lineTo(W, g + 0.5); cx.stroke(); cx.setLineDash([]);
+    building(40, 110, 44, "#5b6170", "Склад продавца", "");
+    for (const d of dests()) building(d.x - 45, 90, 50, d.c, d.n, "склад");
+    trucks.filter((t) => t.state === "back").forEach(truck);
+    trucks.filter((t) => t.state !== "back").forEach(truck);
+    workers.forEach(person);
+    if (isBusy(now)) { cx.fillStyle = "#257de0"; cx.font = "600 11px system-ui, sans-serif"; cx.textAlign = "right"; cx.fillText("агенты работают" + ".".repeat(1 + Math.floor(now / 400) % 3), W - 12, 14); }
+  }
+  function loop(ts) {
+    raf = 0; if (!on) return;
+    const now = performance.now(), dt = Math.min(0.05, (ts - (last || ts)) / 1000); last = ts;
+    if (!document.hidden) { step(dt, now); draw(now); scene.frame(dt, isBusy(now)); }
+    raf = requestAnimationFrame(loop);
+  }
+  function enable(v, remember) {
+    on = !!v;
+    if (!cv) { cv = $("#crew"); cx = cv.getContext("2d"); addEventListener("resize", () => { if (on) { resize(); scene.resize(); } }); }
+    document.body.classList.toggle("crew-on", on);
+    const b = $("#crewBtn"); if (b) { b.textContent = on ? "Агенты: вкл" : "Агенты: выкл"; b.classList.toggle("plain", !on); }
+    if (remember) try { localStorage.setItem("wbads_crew", on ? "1" : "0"); } catch (e) {}
+    if (on) { resize(); scene.resize(); last = 0; if (!raf) raf = requestAnimationFrame(loop); }
+  }
+  function wanted() {
+    let v = null; try { v = localStorage.getItem("wbads_crew"); } catch (e) {}
+    if (v != null) return v === "1";
+    return !(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+  return {
+    get on() { return on; }, enable, wanted,
+    start(path) { busy++; const m = TASKS.find(([re]) => re.test(path)); task = m ? m[1] : "Работаю"; },
+    stop() { busy = Math.max(0, busy - 1); busyUntil = performance.now() + 1500; },
+  };
+})();
 let token = "", me = null, dryRun = true, aiReady = false, cache = {};
 try { token = localStorage.getItem("wbads_token") || ""; } catch (e) {}
 const isOwner = () => me && me.role === "owner";
@@ -178,9 +496,13 @@ function toast(text) {
   clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = "none", 6000);
 }
 async function api(path, method = "GET", body) {
-  const resp = await fetch("/api" + path, {
-    method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body) });
+  crew.start(path);
+  let resp;
+  try {
+    resp = await fetch("/api" + path, {
+      method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  } finally { crew.stop(); }
   const data = await resp.json().catch(() => ({}));
   if (resp.status === 401 && path !== "/login") { logout(); throw new Error(data.detail || "Войдите заново"); }
   if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Ошибка " + resp.status);
@@ -2000,6 +2322,7 @@ const actions = {
     const c = await api(`/sellers/${btn.dataset.id}/check`, "POST");
     $("#conn" + c.id).outerHTML = connCard(c); toast(`${c.name}: ${c.status.text.toLowerCase()}`);
   }); },
+  "crew-toggle"() { crew.enable(!crew.on, true); },
   async "sum-days"(btn) { sumDays = Number(btn.dataset.d); await viewShops(true); },
   "add-close"() { $("#addShop").classList.add("hidden"); if (location.hash === "#/shops/add") history.replaceState(null, "", "#/shops"); },
   "add-open"() { $("#addShop").classList.remove("hidden"); $("#addShop").scrollIntoView({ behavior: "smooth" }); (addPlatform === "wb" ? $("#sname") : $("#oname")).focus(); },
@@ -2277,7 +2600,8 @@ document.addEventListener("change", (e) => {
 function logout() {
   token = ""; me = null; cache = {};
   try { localStorage.removeItem("wbads_token"); } catch (e) {}
-  ["#mode", "#who", "#logout"].forEach((x) => $(x).classList.add("hidden"));
+  ["#mode", "#who", "#logout", "#crewBtn"].forEach((x) => $(x).classList.add("hidden"));
+  crew.enable(false, false);
   viewLogin();
 }
 // регистрация по приглашению: #/join/<код> — до входа
@@ -2310,6 +2634,7 @@ async function render() {
     const m = $("#mode"); m.classList.remove("hidden"); m.classList.toggle("warn", !dryRun);
     m.textContent = dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим";
     $("#who").textContent = `${me.login} · ${me.role_name}`; $("#who").classList.remove("hidden"); $("#logout").classList.remove("hidden");
+    $("#crewBtn").classList.remove("hidden"); crew.enable(crew.wanted(), false);
   }
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   try {
