@@ -45,6 +45,36 @@ def deduction_kind(name: str) -> str:
 QTY_OPERATIONS = ("продажа", "возврат")
 
 
+# Денежные поля отчёта (нормализованные имена): у кабинета другой страны они в валюте расчётов (BYN и т. п.)
+# и переводятся в рубли по курсу ЦБ на день строки. Проценты и количества не трогаем.
+MONEY_KEYS = {n for names in AMOUNT_FIELDS.values() for n in names} | {
+    "retailpricewithdiscrub", "retailpricewithdisc", "retailpricewithdiscount", "pricewithdisc",
+    "pricewithdiscount", "retailprice", "ppvzsalescommission", "ppvzvw", "ppvzvwnds",
+    "acquiringfee", "ppvzreward", "additionalpayment", "cashbackamount", "cashbackdiscount", "deliveryrub"}
+
+
+def row_day(row: dict) -> str:
+    r = _norm(row)
+    return str(_get(r, "rrdate", "rrdt", "saledt", "datefrom", default=""))[:10]
+
+
+def row_currency(row: dict):
+    return _get(_norm(row), "currencyname", "currency")
+
+
+def to_rub(rows: list, rate_by_day: dict[str, float]) -> list:
+    """Копия строк отчёта с денежными полями в рублях (курс дня строки; без курса строка остаётся как есть)."""
+    out = []
+    for row in rows or []:
+        k = rate_by_day.get(row_day(row))
+        if not k:
+            out.append(row)
+            continue
+        out.append({key: (round(_num(v) * k, 2) if str(key).replace("_", "").lower() in MONEY_KEYS
+                          and v not in (None, "") else v) for key, v in row.items()})
+    return out
+
+
 def _norm(row: dict) -> dict:
     return {str(k).replace("_", "").lower(): v for k, v in row.items()}
 
@@ -87,7 +117,8 @@ def report_days(rows: Any) -> list[dict]:
                 x["sales_qty"] += qty
             else:
                 x["returns_qty"] += qty
-            base = _num(_get(r, "retailpricewithdiscrub", "retailpricewithdisc", default=0)) * qty * sign
+            base = _num(_get(r, "retailpricewithdiscrub", "retailpricewithdisc", "retailpricewithdiscount",
+                             "pricewithdisc", "pricewithdiscount", default=0)) * qty * sign
             x["base"] += base
             x["commission_rub"] += base * _num(_get(r, "commissionpercent", default=0)) / 100
         for field, names in AMOUNT_FIELDS.items():

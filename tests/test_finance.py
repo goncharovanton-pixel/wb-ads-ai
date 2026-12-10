@@ -155,3 +155,42 @@ def test_commission_split_spp():
     # старые данные без цены до СПП — разбора нет, остальное работает
     old = [{**rows[0]}]; del old[0]["retailPriceWithDiscRub"]
     assert profit_report(report_days(old), {}, {})["products"][0]["commission_rate_pct"] is None
+
+
+def test_foreign_currency_report_to_rubles():
+    """Кабинет WB Беларусь: отчёт в BYN переводится в рубли по курсу дня, проценты и штуки не меняются."""
+    from app import fx
+    from app.finance import to_rub, row_currency
+    rows = [{"nmId": 7, "docTypeName": "Продажа", "sellerOperName": "Продажа", "quantity": 1, "rrDate": "2026-11-20",
+             "currencyName": "BYN", "retailPriceWithDiscRub": "40", "retailAmount": "30", "forPay": "27.2",
+             "commissionPercent": 32, "deliveryService": "2"}]
+    assert fx.code(row_currency(rows[0])) == "BYN" and fx.code("бел. руб") == "BYN" and fx.code("руб") == "RUB"
+    r = to_rub(rows, {"2026-11-20": 25.0})[0]
+    assert r["retailAmount"] == 750 and r["forPay"] == 680 and r["deliveryService"] == 50
+    assert r["commissionPercent"] == 32 and r["quantity"] == 1
+    d = report_days([r])[0]
+    assert d["retail"] == 750 and d["base"] == 1000 and d["logistics"] == 50
+
+
+def test_connection_status_levels():
+    """Статус подключения: истёкший токен и нет обязательных разделов — ошибка; лимит WB — замечание."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from app.main import connection_status
+    from app.models import Seller
+    t = datetime.now(timezone.utc)
+    ok = {k: True for k in ("promotion", "statistics", "analytics", "finance", "content", "supplies", "prices", "feedbacks", "chat")}
+    s = Seller(platform="wb", scopes=json.dumps(ok), token_exp=t + timedelta(days=100), last_sync=t, halted=False)
+    assert connection_status(s)["level"] == "ok"
+    s.token_exp = t + timedelta(days=5)
+    assert connection_status(s)["level"] == "warn"
+    s.token_exp = t - timedelta(days=1)
+    assert connection_status(s)["level"] == "error"
+    s.token_exp, s.scopes = t + timedelta(days=100), json.dumps({**ok, "finance": False, "chat": False})
+    st = connection_status(s)
+    assert st["level"] == "error" and any("Финансы" in i for i in st["issues"]) and any("Чат" in i for i in st["issues"])
+    s.scopes, s.last_error = json.dumps(ok), "Реклама: WB ограничил запросы на 60 с"
+    assert connection_status(s)["level"] == "warn"
+    oz = Seller(platform="ozon", scopes=json.dumps({"seller": True, "performance": "none"}), last_sync=None, halted=False)
+    st = connection_status(oz)
+    assert st["level"] == "loading" and "Реклама Ozon не подключена" in st["issues"][0]

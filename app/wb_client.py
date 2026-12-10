@@ -83,6 +83,8 @@ ENDPOINTS = {
     "deposit":   ("POST",  "/adv/v1/budget/deposit",    1.0),
     "start":     ("GET",   "/adv/v0/start",             0.25),
     "pause":     ("GET",   "/adv/v0/pause",             0.25),
+    "save_ad":   ("POST",  "/adv/v2/seacat/save-ad",    1.0),   # создать кампанию (тип 9), до 50 товаров
+    "auction_nms": ("PATCH", "/adv/v0/auction/nms",     1.0),   # добавить/убрать товары в кампании 4/9/11
     # продажи: API «Статистика», 1 запрос в минуту на метод
     "st_orders": ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/orders", 61.0),
     "st_sales":  ("GET", "https://statistics-api.wildberries.ru/api/v1/supplier/sales",  61.0),
@@ -293,6 +295,27 @@ class WBClient:
     async def pause(self, advert_id: int):
         """Поставить кампанию на паузу (статус 11)."""
         await self._call("pause", params={"id": advert_id})
+
+    async def create_campaign(self, name: str, nm_ids: list[int], bid_type: str, payment_type: str,
+                              placements: list[str]) -> int:
+        """Новая кампания (статус 4 «готова к запуску», ставки — минимальные WB). placement_types — только для
+        ручной ставки; для единой WB сам показывает и в поиске, и в рекомендациях."""
+        body = {"name": name, "nms": [int(n) for n in nm_ids], "bid_type": bid_type, "payment_type": payment_type}
+        if bid_type == "manual":
+            body["placement_types"] = placements or ["search"]
+        data = await self._call("save_ad", json=body)
+        if isinstance(data, dict):
+            data = data.get("id") or data.get("advertId") or data.get("advert_id")
+        return int(data)
+
+    async def campaign_products(self, advert_id: int, add: list[int] = (), delete: list[int] = ()) -> dict:
+        """Добавить/убрать товары в кампании. Добавленным WB ставит текущую минимальную ставку."""
+        data = await self._call("auction_nms", json={"nms": [{"advert_id": int(advert_id), "nms": {
+            "add": [int(n) for n in add], "delete": [int(n) for n in delete]}}]})
+        rows = data if isinstance(data, list) else (data or {}).get("nms") or []
+        r = rows[0] if rows else {}
+        nms = r.get("nms") or r
+        return {"added": nms.get("added") or [], "deleted": nms.get("deleted") or []}
 
     async def start(self, advert_id: int):
         """Запуск кампании в статусе 4 (готова) или 11 (пауза)."""
@@ -520,6 +543,32 @@ async def check_scopes(token: str) -> dict:
     keys = list(SCOPES)
     res = await asyncio.gather(*(one(SCOPES[k][1]) for k in keys))
     return dict(zip(keys, res))
+
+
+def token_expires(token: str):
+    """Срок действия токена WB (JWT, поле exp) — datetime UTC или None, если не прочитать."""
+    import base64
+    import json as _json
+    from datetime import datetime, timezone
+    try:
+        part = token.split(".")[1]
+        exp = _json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("exp")
+        return datetime.fromtimestamp(int(exp), timezone.utc) if exp else None
+    except Exception:
+        return None
+
+
+async def seller_info(token: str) -> Optional[dict]:
+    """Название продавца из WB: {name — юрлицо/ИП, trade_mark — торговая марка, sid}. None — WB не ответил."""
+    try:
+        async with httpx.AsyncClient(timeout=15, proxy=_proxy()) as http:
+            r = await http.get("https://common-api.wildberries.ru/api/v1/seller-info", headers={"Authorization": token})
+        if r.status_code != 200:
+            return None
+        d = r.json() or {}
+        return {"name": d.get("name"), "trade_mark": d.get("tradeMark") or d.get("trademark"), "sid": d.get("sid")}
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 async def card(token: str, nm_id: int) -> Optional[dict]:

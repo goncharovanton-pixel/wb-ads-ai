@@ -16,6 +16,8 @@ SCRIPT = textwrap.dedent(r'''
     async def no_sync(sid):
         return None
     wb_client.check_scopes = scopes
+    async def _no_info(tok): return {"name": "ИП Тест", "trade_mark": "Тест", "sid": "x"}
+    wb_client.seller_info = _no_info
     runner.run_seller = no_sync
     async def init():
         async with db.engine.begin() as conn:
@@ -63,6 +65,14 @@ SCRIPT = textwrap.dedent(r'''
     assert [x["name"] for x in c.get("/api/sellers", headers=T).json()] == ["Посуда WB"]
     assert [x["name"] for x in c.get("/api/sellers", headers=A).json()] == ["Мой магазин"]
     assert c.get(f"/api/sellers/{mine}/overview", headers=A).status_code == 404  # и наоборот
+    # подключения: у каждого свои; название подтянулось из WB
+    assert [x["name"] for x in c.get("/api/connections", headers=T).json()] == ["Посуда WB"]
+    cn = c.get("/api/connections", headers=A).json()[0]
+    assert cn["legal_name"] == "Тест · ИП Тест" and cn["status"]["level"] in ("ok", "loading")
+    assert c.post(f"/api/sellers/{own}/check", headers=T).status_code == 404
+    # общий дашборд: у каждого — только свои магазины
+    assert [x["name"] for x in c.get("/api/summary", headers=T).json()["shops"]] == ["Посуда WB"]
+    assert [x["name"] for x in c.get("/api/summary?days=30", headers=A).json()["shops"]] == ["Мой магазин"]
     # лимит кабинетов
     for k in "cd":
         c.post("/api/sellers", headers=T, json={"name": k, "token": k * 40})

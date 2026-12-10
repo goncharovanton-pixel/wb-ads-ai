@@ -305,7 +305,7 @@ async def run(session, seller: Seller) -> dict:
 async def run_all():
     from .db import Session
     async with Session() as session:
-        ids = (await session.scalars(select(Seller.id))).all()
+        ids = (await session.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
     for sid in ids:
         async with LOCK, Session() as session:
             seller = await session.get(Seller, sid)

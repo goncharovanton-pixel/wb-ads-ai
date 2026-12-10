@@ -15,18 +15,29 @@ class Base(DeclarativeBase):
 
 
 class Seller(Base):
-    """Кабинет продавца WB."""
+    """Кабинет продавца: WB или Ozon (platform)."""
     __tablename__ = "sellers"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     account_id: Mapped[int] = mapped_column(Integer, default=1, index=True)  # владелец в будущем SaaS
     name: Mapped[str] = mapped_column(String(200))
-    token_enc: Mapped[str] = mapped_column(Text)
+    platform: Mapped[str] = mapped_column(String(10), default="wb")  # wb | ozon
+    ext_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # Ozon: Client-Id
+    token_enc: Mapped[str] = mapped_column(Text)  # WB: токен API; Ozon: Api-Key (зашифрованы)
+    perf_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # Ozon Performance: client_id/secret (JSON, зашифрован)
+    # подключение: название продавца с площадки (ИП/ООО, торговая марка), доступы ключа, срок токена, когда проверяли
+    legal_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    scopes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON {категория: true/false/null}
+    token_exp: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     autopilot: Mapped[bool] = mapped_column(Boolean, default=False)  # управление рекламой отдано сервису
     # жёсткий потолок расхода на рекламу по кабинету за сутки МСК, ₽: выше — ставки на минимум, пополнений нет,
     # кампании под ИИ — на паузу до следующих суток. None — без потолка
     daily_cap: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     # стоп-кран: сервис ничего не отправляет в WB по этому кабинету (ставки, пополнения, ответы, поставки)
     halted: Mapped[bool] = mapped_column(Boolean, default=False)
+    # валюта расчётов кабинета по финотчёту WB (RUB; у кабинета Беларуси — BYN). Деньги из отчёта сервис
+    # переводит в рубли по курсу ЦБ на день операции; None — отчёт ещё не загружался
+    currency: Mapped[Optional[str]] = mapped_column(String(3), nullable=True)
     # отзывы, вопросы и чаты: off — не трогать, draft — черновики ИИ на утверждение, auto — отправлять сразу
     reviews_mode: Mapped[str] = mapped_column(String(10), default="draft")
     reviews_auto_min: Mapped[int] = mapped_column(Integer, default=4)  # автоответ только на отзывы с оценкой от N
@@ -442,6 +453,14 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(200))
     token_version: Mapped[int] = mapped_column(Integer, default=0)  # +1 — все выданные сессии недействительны
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class FxRate(Base):
+    """Курс ЦБ РФ: рублей за 1 единицу валюты на день (для кабинетов других стран)."""
+    __tablename__ = "fx_rates"
+    code: Mapped[str] = mapped_column(String(3), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    rate: Mapped[float] = mapped_column(Float)
 
 
 class FinanceDay(Base):

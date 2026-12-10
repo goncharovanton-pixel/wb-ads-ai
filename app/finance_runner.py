@@ -9,6 +9,9 @@ from .crypto import decrypt
 from .models import AdDay, CostPrice, DeductionDay, FinanceDay, TaxRate, Product, RuleRow, SaleDay, Seller
 from .wb_client import WBClient
 
+import logging
+log = logging.getLogger("wbads.finance")
+
 HISTORY_DAYS = 90
 _last_sync: dict[int, datetime] = {}
 
@@ -20,6 +23,10 @@ async def sync_finance(session, seller: Seller, min_interval_hours: float = 0) -
     client = WBClient(decrypt(seller.token_enc), seller.id)
     date_from = (date.today() - timedelta(days=HISTORY_DAYS)).isoformat()
     raw = await client.finance_report(date_from, date.today().isoformat())
+    sale = next((r for r in raw or [] if "продажа" in str(r.get("docTypeName") or r.get("doc_type_name") or "").lower()), None)
+    if sale:  # названия полей (без значений): WB меняет их, а по ним считается разбор комиссии и валюта
+        log.info("финотчёт, кабинет %s, поля строки продажи: %s", seller.id, ",".join(sorted(sale)))
+    raw = await _in_rubles(session, seller, raw)
     rows = finance.report_days(raw)
     await session.execute(delete(FinanceDay).where(FinanceDay.seller_id == seller.id))
     await session.execute(delete(DeductionDay).where(DeductionDay.seller_id == seller.id))
@@ -31,6 +38,26 @@ async def sync_finance(session, seller: Seller, min_interval_hours: float = 0) -
     _last_sync[seller.id] = datetime.now(timezone.utc)
     await update_economics(session, seller.id)
     return len(rows)
+
+
+async def _in_rubles(session, seller: Seller, raw: list) -> list:
+    """Кабинет другой страны (WB Беларусь — BYN): отчёт в валюте расчётов -> рубли по курсу ЦБ на день строки.
+    Валюту берём из отчёта (currency_name) и запоминаем в кабинете — её видно в панели."""
+    from collections import Counter
+    from . import fx
+    found = Counter(fx.code(finance.row_currency(r)) for r in raw or [] if finance.row_currency(r))
+    if not found:
+        return raw
+    cur = found.most_common(1)[0][0]
+    if cur is None:
+        log.warning("кабинет %s: валюта отчёта не распознана: %s", seller.id, list(found)[:3])
+        return raw
+    seller.currency = cur
+    if cur == "RUB":
+        return raw
+    days = sorted(d for d in (finance.row_day(r) for r in raw) if len(d) == 10)
+    rate = await fx.rates(session, cur, days[0], days[-1])
+    return finance.to_rub(raw, rate)
 
 
 ECON_DAYS = 30

@@ -101,7 +101,10 @@ def _ensure_columns(conn):
                          "base": "FLOAT DEFAULT 0", "commission_rub": "FLOAT DEFAULT 0"},
         "sellers": {"reviews_mode": "VARCHAR(10) DEFAULT 'draft'", "reviews_auto_min": "INTEGER DEFAULT 4",
                     "reviews_days": "INTEGER DEFAULT 30", "reply_style": "TEXT", "chat_mode": "VARCHAR(10) DEFAULT 'draft'",
-                    "chat_next": "BIGINT", "daily_cap": "FLOAT", "halted": f"BOOLEAN DEFAULT {false}"},
+                    "chat_next": "BIGINT", "daily_cap": "FLOAT", "halted": f"BOOLEAN DEFAULT {false}",
+                    "currency": "VARCHAR(3)", "platform": "VARCHAR(10) DEFAULT 'wb'", "ext_id": "VARCHAR(64)",
+                    "perf_enc": "TEXT", "legal_name": "VARCHAR(300)", "scopes": "TEXT", "token_exp": "DATETIME",
+                    "checked_at": "DATETIME"},
         "bid_changes": {"user": "VARCHAR(100)"},
         "action_log": {"account_id": "INTEGER DEFAULT 1"},
         "tg_chats": {"account_id": "INTEGER DEFAULT 1"},
@@ -238,7 +241,11 @@ async def owner(user: Principal = Depends(auth)) -> Principal:
 OWNER_ONLY_PRODUCT_FIELDS = ("margin", "cost_price", "breakeven_drr", "recommended_drr")
 
 
-def as_dict(obj, skip=("token_enc",)) -> dict:
+SECRET_COLUMNS = ("token_enc", "perf_enc")  # зашифрованные ключи никогда не уходят в ответ API
+
+
+def as_dict(obj, skip=()) -> dict:
+    skip = set(skip) | set(SECRET_COLUMNS)
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns if c.name not in skip}
 
 
@@ -250,7 +257,7 @@ async def seller_or_404(seller_id: int, session: AsyncSession) -> Seller:
 
 
 class SellerIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
+    name: str = Field(default="", max_length=200)  # пусто — название возьмём из WB
     token: str = Field(min_length=20)
 
 
@@ -688,7 +695,10 @@ async def add_seller(body: SellerIn, user: Principal = Depends(owner), session: 
     missing = [wb_client.SCOPES[k][0] for k, v in res.items() if wb_client.SCOPES[k][3] and v is False]
     if missing:
         raise HTTPException(422, "В токене нет обязательных категорий: " + ", ".join(missing) + ". Кабинет не добавлен.")
-    seller = Seller(name=body.name.strip(), token_enc=encrypt(tok), account_id=user.account_id)
+    seller = Seller(name=body.name.strip() or "Кабинет WB", token_enc=encrypt(tok), account_id=user.account_id)
+    await refresh_connection(seller, tok, res)
+    if not body.name.strip() and seller.legal_name:  # название не задали — берём из WB
+        seller.name = seller.legal_name.split(" · ")[0][:200]
     session.add(seller)
     await session.flush()
     await audit(session, user, "Кабинет добавлен", seller.name, seller.id)
@@ -701,7 +711,51 @@ async def add_seller(body: SellerIn, user: Principal = Depends(owner), session: 
         except Exception:
             log.exception("первая загрузка кабинета %s", sid)
     _bulk_tasks[-sid] = asyncio.create_task(first_sync())
-    return {**as_dict(seller), "scopes": _scopes_out(res)}
+    return {**as_dict(seller), "scopes": _scopes_out(res), "connection": _connection_out(seller)}
+
+
+class OzonIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    client_id: str = Field(min_length=1, max_length=64, pattern=r"^\d+$")
+    api_key: str = Field(min_length=10, max_length=200)
+    perf_client_id: str = Field(default="", max_length=200)
+    perf_secret: str = Field(default="", max_length=300)
+
+
+@app.post("/api/sellers/ozon")
+async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    """Новый кабинет Ozon: проверяем ключ Seller API (и Performance, если указан), сохраняем зашифрованными."""
+    import json as _json
+    from . import ozon_client
+    mine = 0
+    for x in (await session.scalars(select(Seller))).all():
+        mine += (x.account_id or 1) == user.account_id
+        if x.platform == "ozon" and x.ext_id == body.client_id.strip():
+            raise HTTPException(409, f"Этот кабинет Ozon уже подключён: «{x.name}»" if (x.account_id or 1) == user.account_id
+                                else "Этот кабинет Ozon уже подключён к сервису другим пользователем")
+    acc = await session.get(Account, user.account_id)
+    if acc is not None and acc.kind != "platform" and mine >= (acc.max_cabinets or 3):
+        raise HTTPException(409, f"В тестовом доступе — до {acc.max_cabinets} кабинетов.")
+    try:
+        info = await ozon_client.SellerAPI(body.client_id, body.api_key).check()
+    except ozon_client.OzonError as e:
+        raise HTTPException(422, f"Ozon не принял Client-Id и API-ключ Seller API: {e}")
+    perf = None
+    if body.perf_client_id.strip() or body.perf_secret.strip():
+        try:
+            perf = await ozon_client.PerfAPI(body.perf_client_id, body.perf_secret).check()
+        except ozon_client.OzonError as e:
+            raise HTTPException(422, f"Ozon не принял ключ Performance API (реклама): {e}")
+    seller = Seller(name=body.name.strip(), platform="ozon", ext_id=body.client_id.strip(),
+                    token_enc=encrypt(body.api_key.strip()), account_id=user.account_id,
+                    perf_enc=encrypt(_json.dumps({"client_id": body.perf_client_id.strip(), "client_secret": body.perf_secret.strip()}))
+                    if perf is not None else None)
+    await refresh_connection(seller)
+    session.add(seller)
+    await session.flush()
+    await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
+    await session.commit()
+    return {**as_dict(seller), "check": {"seller": info, "performance": perf}, "connection": _connection_out(seller)}
 
 
 @app.patch("/api/sellers/{seller_id}")
@@ -723,6 +777,141 @@ async def patch_seller(seller_id: int, body: SellerPatch, user: Principal = Depe
 
 class HaltIn(BaseModel):
     on: bool
+
+
+# ---------- реклама: создать кампанию, добавить/убрать товары (только руководитель: это деньги) ----------
+
+class CampaignIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    nm_ids: list[int] = Field(min_length=1, max_length=50)
+    bid_type: str = Field(default="manual", pattern="^(manual|unified)$")
+    payment_type: str = Field(default="cpm", pattern="^(cpm|cpc)$")
+    placements: list[str] = Field(default_factory=lambda: ["search"])
+    budget: int = Field(default=0, ge=0, le=1_000_000)  # 0 — не пополнять; иначе от 1000 ₽ (минимум WB)
+    source: int = Field(default=1)
+    start: bool = False
+
+
+async def _ads_writable(session, seller_id: int) -> Seller:
+    seller = await seller_or_404(seller_id, session)
+    if settings.dry_run:
+        raise HTTPException(409, "Режим советов: сервис ничего не меняет в WB. Создайте кампанию в кабинете WB или снимите режим советов.")
+    if seller.halted:
+        raise HTTPException(409, "Включён стоп-кран: сервис ничего не отправляет в WB по этому кабинету")
+    return seller
+
+
+def _resync_soon(sid: int, delay: float = 70.0):
+    """Новая кампания и состав товаров видны после загрузки списка кампаний; у WB он под жёстким лимитом —
+    берём его не сразу, а через минуту, одним запросом."""
+    async def go():
+        await asyncio.sleep(delay)
+        runner._adverts_at.pop(sid, None)
+        try:
+            await runner.run_seller(sid)
+        except Exception:
+            log.exception("обновление после изменения кампании, кабинет %s", sid)
+    _bulk_tasks[-sid] = asyncio.create_task(go())
+
+
+def _wb_fail(e: Exception, what: str) -> HTTPException:
+    if isinstance(e, wb_client.WBNetworkError):
+        return HTTPException(502, f"{what}: WB не ответил, исход неизвестен. Проверьте в кабинете WB, прежде чем повторять.")
+    return HTTPException(502, f"{what}: {e}")
+
+
+@app.post("/api/sellers/{seller_id}/campaigns")
+async def create_campaign(seller_id: int, body: CampaignIn, user: Principal = Depends(owner),
+                          session: AsyncSession = Depends(get_session)):
+    """Создать кампанию WB с товарами; по желанию сразу пополнить бюджет и запустить."""
+    seller = await _ads_writable(session, seller_id)
+    placements = [p for p in body.placements if p in ("search", "recommendations")] or ["search"]
+    if body.budget and body.budget < 1000:
+        raise HTTPException(422, "Минимальное пополнение бюджета WB — 1000 ₽")
+    if body.source not in budget.SOURCES:
+        raise HTTPException(422, "Неизвестный источник оплаты")
+    if body.start and not body.budget:
+        raise HTTPException(422, "Чтобы запустить кампанию, пополните её бюджет: без бюджета WB её не запустит")
+    client = wb_client.WBClient(decrypt(seller.token_enc), seller.id)
+    async with runner.LOCK:
+        try:
+            advert_id = await client.create_campaign(body.name.strip(), body.nm_ids, body.bid_type, body.payment_type, placements)
+        except Exception as e:
+            raise _wb_fail(e, "WB не создал кампанию")
+        what = (f"#{advert_id} «{body.name}»: {'единая ставка' if body.bid_type == 'unified' else 'ручная ставка, ' + '+'.join(placements)}, "
+                f"{'оплата за клики' if body.payment_type == 'cpc' else 'оплата за показы'}, товары {', '.join(map(str, body.nm_ids))}")
+        await audit(session, user, "Кампания создана", what, seller_id)
+        await session.commit()
+        out = {"advert_id": advert_id, "budget": None, "started": False, "warnings": []}
+        if body.budget:
+            row = BudgetTopup(seller_id=seller_id, advert_id=advert_id, amount=body.budget, source=body.source,
+                              status="pending", reason=f"бюджет новой кампании ({user.login})")
+            session.add(row)
+            await session.commit()
+            try:
+                row.budget_after = await client.deposit(advert_id, body.budget, body.source)
+                row.status = "done"
+                out["budget"] = row.budget_after or body.budget
+            except wb_client.WBNetworkError as e:
+                row.status, row.error = "unknown", str(e)[:500]
+                out["warnings"].append("Пополнение: WB не ответил, исход неизвестен — проверьте бюджет в кабинете WB")
+            except Exception as e:
+                row.status, row.error = "failed", str(e)[:500]
+                out["warnings"].append(f"Кампания создана, но бюджет не пополнен: {e}")
+            await audit(session, user, "Бюджет новой кампании", f"#{advert_id}: {body.budget} ₽ — {row.status}", seller_id)
+            await session.commit()
+        if body.start and row.status == "done":
+            try:
+                await client.start(advert_id)
+                out["started"] = True
+                await audit(session, user, "Кампания запущена", f"#{advert_id}", seller_id)
+                await session.commit()
+            except Exception as e:
+                out["warnings"].append(f"Кампания создана, но не запущена: {e}. Запустите её в кабинете WB или позже здесь.")
+    _resync_soon(seller_id)
+    from . import notify
+    await notify.send(f"🆕 Кампания {what}" + (f", бюджет {body.budget} ₽" if body.budget else "") + (", запущена" if out["started"] else ""),
+                      seller=seller, dedup=False)
+    return out
+
+
+class CampaignProductsIn(BaseModel):
+    add: list[int] = Field(default_factory=list, max_length=50)
+    delete: list[int] = Field(default_factory=list, max_length=50)
+
+
+@app.patch("/api/sellers/{seller_id}/campaigns/{advert_id}/products")
+async def campaign_products(seller_id: int, advert_id: int, body: CampaignProductsIn, user: Principal = Depends(owner),
+                            session: AsyncSession = Depends(get_session)):
+    """Добавить товары в кампанию (WB поставит им минимальную ставку) или убрать из неё."""
+    if not body.add and not body.delete:
+        raise HTTPException(422, "Нечего менять")
+    seller = await _ads_writable(session, seller_id)
+    items_ = (await session.scalars(select(Item).where(Item.seller_id == seller_id, Item.advert_id == advert_id))).all()
+    if not items_:
+        raise HTTPException(404, "Кампания не найдена в этом кабинете. Обновите данные, если она создана недавно.")
+    if items_[0].status not in (4, 9, 11):
+        raise HTTPException(409, "Состав товаров WB меняет только у кампаний, которые готовы к запуску, идут или на паузе")
+    inside = {i.nm_id for i in items_}
+    if body.delete and not set(inside) - set(body.delete) and not body.add:
+        raise HTTPException(409, "В кампании должен остаться хотя бы один товар. Чтобы остановить рекламу, поставьте кампанию на паузу.")
+    client = wb_client.WBClient(decrypt(seller.token_enc), seller.id)
+    async with runner.LOCK:
+        try:
+            res = await client.campaign_products(advert_id, [n for n in body.add if n not in inside],
+                                                 [n for n in body.delete if n in inside])
+        except Exception as e:
+            raise _wb_fail(e, "WB не изменил состав кампании")
+        gone = set(res["deleted"]) or (set(body.delete) & inside)
+        for i in items_:
+            if i.nm_id in gone:
+                await session.delete(i)
+        await audit(session, user, "Товары кампании изменены",
+                    f"#{advert_id}: добавлены {res['added'] or body.add or '—'}, убраны {sorted(gone) or '—'}", seller_id)
+        await session.commit()
+    if body.add:
+        _resync_soon(seller_id)
+    return res
 
 
 @app.post("/api/sellers/{seller_id}/halt")
@@ -838,6 +1027,127 @@ def _scopes_out(res: dict) -> list[dict]:
     return [{"key": k, "name": v[0], "for": v[2], "required": v[3], "ok": res.get(k)} for k, v in wb_client.SCOPES.items()]
 
 
+# ---------- подключения: видно, какие кабинеты подключены и что с каждым ----------
+
+async def refresh_connection(seller: Seller, token: Optional[str] = None, scopes: Optional[dict] = None) -> None:
+    """Проверить доступ кабинета у площадки и запомнить: название продавца, доступы ключа, срок токена."""
+    import json as _json
+    if seller.platform == "ozon":
+        from . import ozon_client, ozon_runner
+        api = ozon_runner.seller_api(seller)
+        res = {"seller": None, "performance": None}
+        try:
+            await api.check()
+            res["seller"] = True
+        except ozon_client.OzonNetworkError:
+            pass
+        except ozon_client.OzonError:
+            res["seller"] = False
+        perf = ozon_runner.perf_api(seller)
+        if perf is not None:
+            try:
+                await perf.check()
+                res["performance"] = True
+            except ozon_client.OzonNetworkError:
+                pass
+            except ozon_client.OzonError:
+                res["performance"] = False
+        else:
+            res["performance"] = "none"
+        if res["seller"]:
+            info = await api.info()
+            if info:
+                seller.legal_name = info["name"]
+    else:
+        tok = token or decrypt(seller.token_enc)
+        res = scopes if scopes is not None else await wb_client.check_scopes(tok)
+        info = await wb_client.seller_info(tok)
+        if info and (info.get("name") or info.get("trade_mark")):
+            seller.legal_name = " · ".join(x for x in (info.get("trade_mark"), info.get("name")) if x)
+        seller.token_exp = wb_client.token_expires(tok)
+    seller.scopes = _json.dumps(res)
+    seller.checked_at = datetime.now(timezone.utc)
+
+
+def connection_status(seller: Seller) -> dict:
+    """Состояние подключения для панели: level ok / warn / error / loading, короткий текст и подробности."""
+    import json as _json
+    t = datetime.now(timezone.utc)
+    sc = _json.loads(seller.scopes) if seller.scopes else {}
+    exp = seller.token_exp if seller.token_exp is None or seller.token_exp.tzinfo else seller.token_exp.replace(tzinfo=timezone.utc)
+    issues, level = [], "ok"
+
+    def bump(lv):
+        nonlocal level
+        order = {"ok": 0, "loading": 1, "warn": 2, "error": 3}
+        level = lv if order[lv] > order[level] else level
+    if seller.platform == "ozon":
+        if sc.get("seller") is False:
+            bump("error"); issues.append("Ozon не принимает ключ Seller API — замените ключ")
+        if sc.get("performance") == "none":
+            issues.append("Реклама Ozon не подключена: добавьте ключ Performance API")
+        elif sc.get("performance") is False:
+            bump("warn"); issues.append("Ozon не принимает ключ Performance API (реклама)")
+    else:
+        if sc and all(v is False for v in sc.values()):
+            bump("error"); issues.append("WB не принимает токен — замените его")
+        else:
+            miss_req = [wb_client.SCOPES[k][0] for k, v in sc.items() if k in wb_client.SCOPES and v is False and wb_client.SCOPES[k][3]]
+            miss_opt = [wb_client.SCOPES[k][0] for k, v in sc.items() if k in wb_client.SCOPES and v is False and not wb_client.SCOPES[k][3]]
+            if miss_req:
+                bump("error"); issues.append("Нет доступа к обязательным разделам: " + ", ".join(miss_req))
+            if miss_opt:
+                issues.append("Не подключено: " + ", ".join(miss_opt))
+        if exp is not None:
+            left = (exp - t).days
+            if exp < t:
+                bump("error"); issues.append("Срок токена истёк — выпустите новый в ЛК WB и замените")
+            elif left < 14:
+                bump("warn"); issues.append(f"Токен истекает через {left} дн. — заранее выпустите новый")
+    if seller.halted:
+        bump("warn"); issues.append("Включён стоп-кран: сервис ничего не отправляет на площадку")
+    err = seller.last_error or ""
+    if err:
+        if "ограничил" in err or "лимит" in err.lower():
+            bump("warn"); issues.append("Площадка временно ограничила запросы — данные обновятся сами")
+        else:
+            bump("error"); issues.append("Ошибка обновления: " + err[:200])
+    if seller.last_sync is None and level == "ok":
+        level = "loading"
+    text = {"ok": "Подключён, работает", "loading": "Подключён, данные загружаются", "warn": "Подключён, есть замечания",
+            "error": "Требует внимания"}[level]
+    return {"level": level, "text": text, "issues": issues}
+
+
+def _connection_out(x: Seller) -> dict:
+    import json as _json
+    return {"id": x.id, "name": x.name, "platform": x.platform, "legal_name": x.legal_name, "currency": x.currency,
+            "token_exp": x.token_exp, "checked_at": x.checked_at, "last_sync": x.last_sync, "created_at": x.created_at,
+            "autopilot": x.autopilot, "halted": x.halted, "scopes": _json.loads(x.scopes) if x.scopes else None,
+            "status": connection_status(x)}
+
+
+@app.get("/api/connections")
+async def connections(user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Какие кабинеты подключены и в каком они состоянии. Давно не проверенные — проверяем заново."""
+    rows = (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all()
+    t = datetime.now(timezone.utc)
+    stale = [x for x in rows if x.checked_at is None
+             or t - (x.checked_at if x.checked_at.tzinfo else x.checked_at.replace(tzinfo=timezone.utc)) > timedelta(hours=12)]
+    if stale:
+        await asyncio.gather(*(refresh_connection(x) for x in stale), return_exceptions=True)
+        await session.commit()
+    return [_connection_out(x) for x in rows]
+
+
+@app.post("/api/sellers/{seller_id}/check")
+async def check_connection(seller_id: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
+    seller = await seller_or_404(seller_id, session)
+    await refresh_connection(seller)
+    await session.commit()
+    return _connection_out(seller)
+
+
 @app.get("/api/sellers/{seller_id}/token", dependencies=[Depends(owner)])
 async def token_scopes(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Какие категории доступа есть у сохранённого токена. Сам токен не отдаётся."""
@@ -857,6 +1167,8 @@ async def replace_token(seller_id: int, body: TokenIn, user: Principal = Depends
     if missing:
         raise HTTPException(422, "В новом токене нет обязательных категорий: " + ", ".join(missing) + ". Токен не сохранён.")
     seller.token_enc = encrypt(tok)
+    await refresh_connection(seller, tok, res)
+    seller.last_error = None
     await audit(session, user, "Токен WB заменён", "", seller_id)
     await session.commit()
     return {"ok": True, "scopes": _scopes_out(res)}
@@ -1192,6 +1504,75 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
     out["worst_profit"] = [{k: p[k] for k in ("nm_id", "article", "profit", "revenue", "margin_pct", "ads")}
                            for p in sorted(ranked, key=lambda p: p["profit"])[:5] if p["profit"] < 0]
     return out
+
+
+# ---------- общий дашборд по всем магазинам аккаунта ----------
+
+SUM_KEYS = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "returns_qty", "ad_spend", "profit",
+            "ad_views", "ad_clicks", "ad_orders", "cancels")
+
+
+@app.get("/api/summary")
+async def summary(days: int = 7, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Все магазины аккаунта: итоги каждого (из той же сводки, что экран магазина) и общий итог в рублях.
+    Ошибка одного магазина не ломает остальные — у него будет пометка."""
+    days = days if days in (7, 14, 30) else 7
+    shops, by_day = [], {}
+    tot = {k: 0.0 for k in SUM_KEYS}
+    prev = {k: 0.0 for k in SUM_KEYS}
+    prev_ok, profit_known = True, user.is_owner
+    for x in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
+        row = {"id": x.id, "name": x.name, "platform": x.platform, "currency": x.currency, "halted": x.halted,
+               "autopilot": x.autopilot, "last_sync": x.last_sync, "last_error": x.last_error}
+        try:
+            d = await dashboard_view(x.id, days, user, session)
+        except Exception as e:
+            log.exception("общий дашборд, кабинет %s", x.id)
+            row["error"] = str(e)[:200]
+            shops.append(row)
+            continue
+        t, tp = d["totals"], d["prev_totals"]
+        fin = d.get("finance") or {}
+        row.update({"totals": {k: t.get(k) for k in (*SUM_KEYS, "drr", "avg_check", "buyout_pct")},
+                    "delta": {k: d["delta"].get(k) for k in ("orders_sum", "orders_qty", "ad_spend", "profit", "drr")},
+                    "for_pay": fin.get("for_pay"), "margin_pct": fin.get("margin_pct"),
+                    "stock_total": d.get("stock_total"), "out_of_stock": d.get("out_of_stock"),
+                    "low_stock": len(d.get("low_stock") or []), "alerts": len(d.get("alerts") or []),
+                    "profit_coverage_pct": d.get("profit_coverage_pct")})
+        for k in SUM_KEYS:
+            tot[k] += t.get(k) or 0
+            if tp.get(k) is None:
+                prev_ok = prev_ok and k in ("profit",)
+            prev[k] += tp.get(k) or 0
+        if t.get("profit") is None:
+            profit_known = False
+        for r in d["current"]:
+            day = by_day.setdefault(r["day"], {"day": r["day"], "orders_sum": 0.0, "orders_qty": 0, "ad_spend": 0.0,
+                                               "profit": 0.0, "by_shop": {}})
+            day["orders_sum"] += r.get("orders_sum") or 0
+            day["orders_qty"] += r.get("orders_qty") or 0
+            day["ad_spend"] += r.get("ad_spend") or 0
+            day["profit"] += r.get("profit") or 0
+            day["by_shop"][x.id] = r.get("orders_sum") or 0
+        shops.append(row)
+
+    def pct(a, b):
+        return round((a - b) / b * 100, 1) if b else None
+    tot = {k: round(v, 2) for k, v in tot.items()}
+    tot["drr"] = round(tot["ad_spend"] / tot["orders_sum"] * 100, 1) if tot["orders_sum"] else None
+    tot["avg_check"] = round(tot["orders_sum"] / tot["orders_qty"]) if tot["orders_qty"] else None
+    if not profit_known:
+        tot["profit"] = None
+    delta = {k: pct(tot[k], prev[k]) for k in ("orders_sum", "orders_qty", "ad_spend")} if prev_ok else {}
+    if prev_ok and tot["drr"] is not None and prev["orders_sum"]:
+        delta["drr"] = round(tot["drr"] - prev["ad_spend"] / prev["orders_sum"] * 100, 1)
+    if profit_known and prev_ok:
+        delta["profit"] = pct(tot["profit"], prev["profit"])
+    for r in shops:
+        t = r.get("totals") or {}
+        r["share_pct"] = round((t.get("orders_sum") or 0) / tot["orders_sum"] * 100, 1) if tot["orders_sum"] else None
+    return {"days": days, "totals": tot, "delta": delta, "shops": shops,
+            "daily": sorted(by_day.values(), key=lambda r: r["day"])}
 
 
 # ---------- себестоимость и юнит-экономика (только руководитель) ----------
@@ -1613,7 +1994,7 @@ async def _daily_briefs():
         return
     start = datetime(now.year, now.month, now.day, tzinfo=runner.MSK).astimezone(timezone.utc)
     async with SessionMaker() as s:
-        seller_ids = (await s.scalars(select(Seller.id))).all()
+        seller_ids = (await s.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
         done = set((await s.scalars(select(AiLog.seller_id).where(AiLog.kind == "brief", AiLog.created_at >= start))).all())
     for sid in seller_ids:
         if sid not in done:

@@ -352,7 +352,7 @@ async def pace_seller(session, seller: Seller) -> int:
 
 
 async def run_all():
-    """Плановый проход по всем кабинетам. Ошибка одного кабинета не роняет остальные."""
+    """Плановый проход по всем кабинетам (WB и Ozon). Ошибка одного кабинета не роняет остальные."""
     async with Session() as session:
         seller_ids = (await session.scalars(select(Seller.id))).all()
     for sid in seller_ids:
@@ -364,6 +364,10 @@ async def run_seller(sid: int):
     async with LOCK, Session() as session:
         seller = await session.get(Seller, sid)
         if seller is None:
+            return
+        if seller.platform == "ozon":
+            from . import ozon_runner
+            await ozon_runner.run_seller(session, seller)
             return
         try:
             ads_error = None
@@ -484,7 +488,7 @@ async def enforce_cap(session, seller: Seller) -> str:
 async def pace_all():
     """Быстрый цикл ставок по всем кабинетам. Ошибка одного кабинета не роняет остальные."""
     async with Session() as session:
-        seller_ids = (await session.scalars(select(Seller.id))).all()
+        seller_ids = (await session.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
     for sid in seller_ids:
         async with LOCK, Session() as session:
             seller = await session.get(Seller, sid)

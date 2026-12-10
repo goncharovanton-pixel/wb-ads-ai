@@ -19,6 +19,8 @@ SCRIPT = textwrap.dedent(r'''
     async def no_sync(sid):
         return None
     wb_client.check_scopes = scopes
+    async def _no_info(tok): return {"name": "ИП Тест", "trade_mark": "Тест", "sid": "x"}
+    wb_client.seller_info = _no_info
     runner.run_seller = no_sync
 
     async def init():

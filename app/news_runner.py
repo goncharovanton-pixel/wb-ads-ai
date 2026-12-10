@@ -318,7 +318,7 @@ async def sync_seller(session, seller: Seller, force: bool = False) -> dict:
 
 async def run_all():
     async with Session() as session:
-        seller_ids = (await session.scalars(select(Seller.id))).all()
+        seller_ids = (await session.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
     for sid in seller_ids:
         async with Session() as session:
             seller = await session.get(Seller, sid)
