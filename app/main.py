@@ -27,7 +27,8 @@ from .db import Session as SessionMaker, engine, get_session
 from .models import (Account, Invite, ActionLog, AppSetting, CapPause, TgChat, Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
                      Product, SaleDay, Seller, Stock, User, now)
 
-logging.basicConfig(level=logging.INFO)
+from . import logs as _logs
+_logs.setup()
 log = logging.getLogger("app")
 INDEX = Path(__file__).parent / "static" / "index.html"
 
@@ -806,7 +807,6 @@ def _resync_soon(sid: int, delay: float = 70.0):
     берём его не сразу, а через минуту, одним запросом."""
     async def go():
         await asyncio.sleep(delay)
-        runner._adverts_at.pop(sid, None)
         try:
             await runner.run_seller(sid)
         except Exception:
@@ -1125,6 +1125,37 @@ def _connection_out(x: Seller) -> dict:
             "token_exp": x.token_exp, "checked_at": x.checked_at, "last_sync": x.last_sync, "created_at": x.created_at,
             "autopilot": x.autopilot, "halted": x.halted, "scopes": _json.loads(x.scopes) if x.scopes else None,
             "status": connection_status(x)}
+
+
+@app.get("/api/notifications")
+async def notifications(user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Уведомления по кабинетам аккаунта: ограничения WB, сбои обновления, замечания подключения."""
+    from . import notices
+    out = []
+    for x in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
+        items = []
+        if x.platform == "wb":
+            try:
+                items += notices.limits(decrypt(x.token_enc))
+            except Exception:
+                pass
+        covered = {i["section"] for i in items}
+        if x.last_error:
+            n = notices.from_error(x.last_error)
+            if not (n["section"] in covered or (n["level"] != "error" and "ограничил" in x.last_error and items)):
+                items.append(n)
+        st = connection_status(x)
+        for issue in st.get("issues") or []:
+            if "ограничила запросы" in issue and items:
+                continue
+            items.append({"level": "error" if st["level"] == "error" else "info", "section": "Подключение", "text": issue})
+        if x.halted:
+            items.append({"level": "warn", "section": "Стоп-кран", "text": "Включён стоп-кран: сервис ничего не отправляет в WB по этому кабинету."})
+        for i in items:
+            out.append({"shop_id": x.id, "shop": x.name, **{k: v for k, v in i.items() if k != "until"}})
+    order = {"error": 0, "warn": 1, "info": 2}
+    out.sort(key=lambda i: order.get(i["level"], 3))
+    return {"items": out, "count": sum(1 for i in out if i["level"] != "info")}
 
 
 @app.get("/api/connections")

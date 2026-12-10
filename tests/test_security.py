@@ -69,3 +69,11 @@ def test_roles_sessions_and_login_throttle(tmp_path):
     r = subprocess.run([sys.executable, "-c", SCRIPT], env=env, capture_output=True, text=True, timeout=120,
                        cwd=os.path.dirname(os.path.dirname(__file__)))
     assert r.returncode == 0 and "OK" in r.stdout, r.stderr[-3000:]
+
+
+def test_log_redacts_bot_token():
+    import logging
+    from app.logs import Redact
+    r = logging.LogRecord("httpx", logging.INFO, "", 0, 'HTTP Request: POST %s "200"', ("https://api.telegram.org/bot123456:AA-x_Y/getUpdates",), None)
+    Redact().filter(r)
+    assert "AA-x_Y" not in r.getMessage() and "/bot***/getUpdates" in r.getMessage()

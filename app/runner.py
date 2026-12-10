@@ -13,7 +13,7 @@ from .config import settings
 from .crypto import decrypt
 from .db import Session
 from .models import AdDay, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now
-from .wb_client import WBClient, WBError
+from .wb_client import WBClient, WBError, WBWait
 
 log = logging.getLogger("runner")
 RULE_FIELDS = [f.name for f in dataclasses.fields(eng.Rule)]
@@ -28,10 +28,27 @@ EXTERNAL = "Ставку поменяли вне сервиса: в кабине
 MIN_GAP_MIN = 60
 # Ставку поменяли руками (в кабинете WB или другим сервисом) — не трогаем позицию столько часов.
 EXTERNAL_FREEZE_H = 6
-# Список кампаний у WB под жёстким лимитом (12.2026: второй запрос подряд — запрет до часа). Быстрый цикл
-# ставок берёт его не чаще раза в ADVERTS_EVERY_MIN, в остальное время работает по сохранённым ставкам.
-ADVERTS_EVERY_MIN = 30
-_adverts_at: dict[int, float] = {}
+# Список кампаний у WB под жёстким лимитом (12.2026: X-Ratelimit-Limit 1, второй запрос в течение часа —
+# запрет почти на час). Окно ведёт wb_client (MIN_GAP, переживает перезапуск): за раз — одна порция до 50
+# кампаний, остальное время все циклы работают по сохранённым ставкам. Порции: новые, активные, затем
+# приостановленные по кругу.
+_paused_turn: dict[int, int] = {}
+
+
+def advert_batch(statuses: dict[int, int], known: set[int], size: int = 50, turn: int = 0) -> list[int]:
+    """Какие кампании спросить у WB в этот раз: сначала новые (их ещё нет в базе), потом активные,
+    остаток — приостановленные по кругу (turn сдвигает круг)."""
+    new = sorted(a for a in statuses if a not in known)
+    active = sorted(a for a, st in statuses.items() if st == 9 and a in known)
+    paused = sorted(a for a, st in statuses.items() if st != 9 and a in known)
+    if paused:
+        k = turn % len(paused)
+        paused = paused[k:] + paused[:k]
+    return (new + active + paused)[:size]
+
+
+def _item_row(i) -> dict:
+    return {k: getattr(i, k) for k in ("advert_id", "name", "status", "bid_type", "payment_type", "nm_id", "placement", "bid")}
 
 
 def msk_now() -> datetime:
@@ -65,10 +82,23 @@ async def sync_seller(session, seller: Seller) -> int:
     client = WBClient(decrypt(seller.token_enc), seller.id)
     rule = await get_rule(session, seller.id)
 
-    ids = parsing.campaign_ids(await client.campaigns_count())
-    rows = parsing.adverts(await client.adverts(ids)) if ids else []
-    import time as _t
-    _adverts_at[seller.id] = _t.time()
+    statuses = parsing.campaign_statuses(await client.campaigns_count())
+    stored = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
+    known = {i.advert_id for i in stored}
+    batch = advert_batch(statuses, known, turn=_paused_turn.get(seller.id, 0))
+    fresh = []
+    if batch:
+        try:
+            fresh = parsing.adverts(await client.adverts(batch))
+            _paused_turn[seller.id] = _paused_turn.get(seller.id, 0) + max(0, len(batch) - len([a for a in batch if statuses.get(a) == 9]))
+        except WBWait:  # окно WB не открылось: ставки — по сохранённым, статус — из счётчика кампаний
+            batch = []
+        except WBError as e:  # WB ограничил список кампаний — тоже работаем по сохранённым (уведомление — из запрета)
+            log.warning("adverts, seller %s: %s", seller.id, e)
+            batch = []
+    got = {r["advert_id"] for r in fresh}
+    rows = fresh + [dict(_item_row(i), status=statuses[i.advert_id]) for i in stored
+                    if i.advert_id in statuses and i.advert_id not in got]
 
     # все запросы к WB — до первой записи в базу: SQLite не держит блокировку записи во время сети
     floors: dict[tuple[int, int, str], float] = {}
@@ -332,11 +362,11 @@ async def pace_seller(session, seller: Seller) -> int:
     if not ids:
         return 0
     client = WBClient(decrypt(seller.token_enc), seller.id)
-    import time as _t
     rows = []
-    if _t.time() - _adverts_at.get(seller.id, 0) >= ADVERTS_EVERY_MIN * 60:
+    try:  # свежие ставки — когда окно WB открыто, иначе работаем по сохранённым
         rows = parsing.adverts(await client.adverts(ids))
-        _adverts_at[seller.id] = _t.time()
+    except WBWait:
+        pass
     by_key = {(i.advert_id, i.nm_id, i.placement): i for i in items}
     _note_external(session, seller.id, {k: i.bid for k, i in by_key.items()}, rows)
     for r in rows:

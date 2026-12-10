@@ -5,6 +5,17 @@
 from typing import Any
 
 
+def campaign_statuses(payload: dict, statuses=(9, 11)) -> dict[int, int]:
+    """Ответ /adv/v1/promotion/count -> {ID кампании: статус} для нужных статусов (9 активна, 11 пауза)."""
+    out = {}
+    for group in (payload or {}).get("adverts") or []:
+        if group.get("status") in statuses:
+            for a in group.get("advert_list") or []:
+                if "advertId" in a:
+                    out[a["advertId"]] = group["status"]
+    return out
+
+
 def campaign_ids(payload: dict, statuses=(9, 11)) -> list[int]:
     """Ответ /adv/v1/promotion/count -> ID кампаний в нужных статусах (9 активна, 11 пауза)."""
     ids = []

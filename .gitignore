@@ -10,3 +10,5 @@ backups/
 data/
 deploy/tunnel/key
 wb_limits.json
+*.db-shm
+*.db-wal

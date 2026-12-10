@@ -146,6 +146,9 @@
   details.tbl summary { cursor:pointer; color:var(--mute); font-size:12.5px; margin-top:6px; }
   .login { max-width:420px; margin:10vh auto 0; }
   /* «Агенты за работой»: декоративная полоса внизу, не перехватывает клики */
+  .bell-n { display:inline-block; min-width:18px; padding:0 5px; margin-left:6px; border-radius:9px; background:#f2a600; color:#fff; font-size:11.5px; font-weight:700; line-height:18px; text-align:center; }
+  .note-list { display:grid; gap:10px; } .note-item { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#fff; }
+  .note-item.warn { border-left:4px solid #f2a600; } .note-item.error { border-left:4px solid #e07b39; } .note-item.info { border-left:4px solid #9aa3b1; }
   #crew { position:fixed; left:232px; bottom:0; width:calc(100% - 232px); height:92px; pointer-events:none; z-index:5; display:none; }
   /* фон «склад за стеклом»: рисуется в низком разрешении и растягивается — мягкий, не в фокусе */
   #scene { position:fixed; left:232px; top:0; width:calc(100% - 232px); height:100%; pointer-events:none; z-index:0; display:none; opacity:.42; }
@@ -166,6 +169,9 @@
   <a class="logo" href="#/shops">WB Ads AI</a>
   <span id="mode" class="chip hidden"></span>
   <span id="who" class="mute hidden" style="font-size:13px"></span>
+  <button id="bell" class="small plain hidden" data-action="notices" title="Уведомления" style="position:relative">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+    Уведомления<span id="bellN" class="bell-n hidden"></span></button>
   <button id="crewBtn" class="small plain hidden" data-action="crew-toggle" title="Анимация агентов внизу экрана">Агенты</button>
   <button id="logout" class="small plain hidden" data-action="logout">Выйти</button>
 </header>
@@ -585,7 +591,7 @@ function shopHead(o, active, extra = "") {
     Загрузка продаж, остатков и прибыли Ozon — следующий этап; до него экраны кабинета пустые. Реклама Ozon — после.</div>` : "";
   return halt + oz + `<div class="between"><div><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px">${marketBadge(o.seller.platform)}<b>${esc(o.seller.name)}</b>${o.seller.legal_name ? `<span class="mute">· ${esc(o.seller.legal_name)}</span>` : ""}</div><h1>${TITLE[active] || ""}</h1>
       ${o.seller.currency && o.seller.currency !== "RUB" ? `<p class="sub" style="margin:-2px 0 4px"><span class="chip">расчёты WB в ${esc(o.seller.currency)}</span> деньги из финотчёта показаны в рублях по курсу ЦБ на день операции</p>` : ""}
-      <p class="sub">${o.seller.last_error ? '<span class="down">Ошибка обновления: ' + esc(o.seller.last_error) + "</span>" : "Данные WB обновлены " + when(o.seller.last_sync)}</p></div>
+      <p class="sub">${"Данные WB обновлены " + when(o.seller.last_sync)}${o.seller.last_error ? ' · <a href="javascript:void 0" data-action="notices" class="mute">часть данных ждёт обновления — подробнее в уведомлениях</a>' : ""}</p></div>
     <div class="row" style="align-items:center">${extra}<button class="plain" data-action="refresh" data-id="${o.seller.id}">Обновить данные</button></div></div>`;
 }
 // Плитка с изменением к прошлому периоду. good: "up" — рост хорош, "down" — рост плох, null — нейтрально.
@@ -1357,7 +1363,7 @@ function connCard(c) {
 function connSection(conns) {
   const bad = conns.filter((c) => c.status.level === "error").length, warn = conns.filter((c) => c.status.level === "warn").length;
   return `<section><div class="between"><h2 style="margin:0">Подключения: ${conns.length}</h2>
-      <span class="mute" style="font-size:13px">${bad ? `<span class="down">${bad} требуют внимания</span>` : warn ? `${warn} с замечаниями` : conns.length ? "все кабинеты работают" : ""}</span></div>
+      <span class="mute" style="font-size:13px">${bad ? `${bad} требуют внимания — <a href="javascript:void 0" data-action="notices">уведомления</a>` : warn ? `${warn} с замечаниями` : conns.length ? "все кабинеты работают" : ""}</span></div>
     <div class="grid" style="margin-top:12px">${conns.map(connCard).join("")}
       ${isOwner() ? `<div class="conn add"><b>Подключить ещё кабинет</b><span class="mute" style="font-size:13px">Wildberries или Ozon: каждый кабинет — со своим токеном. Можно несколько кабинетов одной площадки.</span>
         <button class="small" data-action="add-open">+ Добавить магазин</button></div>` : ""}</div></section>`;
@@ -1393,7 +1399,7 @@ function renderShops() {
   const rows = sm.shops.map((x) => {
     const tt = x.totals || {}, d = x.delta || {};
     const dlt = (v, good = "up") => v == null ? "" : ` <span class="${(v > 0) === (good === "up") ? "up" : "down"}" style="font-size:12px">${v > 0 ? "+" : ""}${num(v, 1)}%</span>`;
-    const state = x.error ? `<span class="down">ошибка сводки</span>` : x.halted ? '<span class="chip warn">стоп-кран</span>' : x.last_error ? `<span class="down" title="${esc(x.last_error)}">ошибка обновления</span>`
+    const state = x.error ? `<a href="javascript:void 0" data-action="notices" class="mute">сводка не собрана — см. уведомления</a>` : x.halted ? '<span class="chip warn">стоп-кран</span>' : x.last_error ? `<a href="javascript:void 0" data-action="notices" class="mute">обновлён ${when(x.last_sync)} · см. уведомления</a>`
       : x.last_sync ? `<span class="mute">обновлён ${when(x.last_sync)}</span>` : '<span class="mute">загружается</span>';
     return `<tr><td><i class="dot" style="background:${color(x.id)}"></i><a href="#/shop/${x.id}"><b>${esc(x.name)}</b></a> ${platChip(x)}
         ${owner ? `<div style="font-size:12px;margin:2px 0 0 16px"><a href="javascript:void 0" class="mute" data-action="rename-shop" data-id="${x.id}" data-name="${esc(x.name)}">переименовать</a> ·
@@ -1657,7 +1663,7 @@ async function viewBudgets(id) {
     <td><span class="chip ${(TOPUP_STATUS[l.status] || ["", "gray"])[1]}">${(TOPUP_STATUS[l.status] || [l.status])[0]}</span></td><td class="mute" style="font-size:12.5px">${esc(l.error || l.reason || "")}</td></tr>`);
   view.innerHTML = shopHead(o, "budgets") + `<div class="kpis">${kpi("Счёт", bal.balance == null ? "—" : money(bal.balance), null, null, "пополняете вы")}
       ${kpi("Баланс", bal.net == null ? "—" : money(bal.net), null, null, "взаиморасчёт из будущих продаж")}${kpi("Бонусы", bal.bonus == null ? "—" : money(bal.bonus))}</div>
-    ${b.error ? `<p class="down">${esc(b.error)}</p>` : ""}
+    ${b.error ? `<p class="mute">Остатки бюджетов сейчас не обновились — подробнее в <a href="javascript:void 0" data-action="notices">уведомлениях</a>.</p>` : ""}
     <section><h2>Автопополнение</h2>
       <p class="sub" style="margin:-8px 0 10px">Раз в цикл ставок (около 10 минут) сервис смотрит остаток бюджета кампании. Если он ниже порога — пополняет на порцию, но не больше лимита за сутки (по Москве).
         Минимальное пополнение WB — ${num(b.min_deposit)} ₽. Оплата с «Баланса» потом приходит в финотчёт как удержание за продвижение — в прибыли она не задваивается.
@@ -2139,6 +2145,26 @@ async function drawCostHistory(id, nm) {
       `<tr><td>${ruDate(r.valid_from)}</td><td class="num">${money(r.cost)}</td><td class="num"><button class="small ghost" data-action="del-cost" data-id="${id}" data-nm="${nm}" data-entry="${r.id}">Удалить</button></td></tr>`).join("")}</table>`
     : '<p class="sub" style="margin:4px 0 0">Истории себестоимости пока нет.</p>';
 }
+let noticeData = { items: [], count: 0 };
+async function loadNotices() {
+  if (!token) return;
+  try { noticeData = await api("/notifications"); } catch (e) { return; }
+  const n = $("#bellN"), c = noticeData.count;
+  n.textContent = c; n.classList.toggle("hidden", !c);
+}
+const NOTE_LEVEL = { error: "Нужно ваше действие", warn: "Временное ограничение", info: "К сведению" };
+function showNotices() {
+  const items = noticeData.items;
+  const shops = [...new Set(items.map((i) => i.shop_id))];
+  $("#modal").innerHTML = `<div class="card"><div class="between"><h2 style="margin:0">Уведомления</h2><button class="small plain" data-action="close-modal">Закрыть</button></div>
+    ${items.length ? shops.map((sid) => { const its = items.filter((i) => i.shop_id === sid);
+      return `<div><h3 style="margin:4px 0 8px;font-size:14px">${esc(its[0].shop)}</h3><div class="note-list">${its.map((i) => `<div class="note-item ${i.level}">
+        <div class="mute" style="font-size:12px">${NOTE_LEVEL[i.level] || ""} · ${esc(i.section)}</div><div>${esc(i.text)}</div>
+        ${i.detail ? `<details style="margin-top:4px"><summary class="mute" style="font-size:12px;cursor:pointer">Подробности для поддержки</summary><code style="font-size:11.5px;word-break:break-all">${esc(i.detail)}</code></details>` : ""}</div>`).join("")}</div></div>`; }).join("")
+      : '<p class="mute">Всё работает, уведомлений нет.</p>'}
+    <p class="mute" style="font-size:12.5px;margin:0">Ограничения WB снимаются сами: сервис ждёт и продолжает без вашего участия. Данные на экранах — по последнему обновлению.</p></div>`;
+  $("#modal").style.display = "flex";
+}
 const closeModal = () => { $("#modal").style.display = "none"; $("#modal").innerHTML = ""; };
 // отправляем только изменённые поля: сервер не трогает остальные (неполный запрос не выключит ИИ)
 async function saveProduct(id, nm, patch) {
@@ -2401,6 +2427,7 @@ const actions = {
   },
   "product-settings"(btn) { productModal(Number(btn.dataset.id), Number(btn.dataset.nm)); },
   "close-modal": closeModal,
+  async notices() { await loadNotices(); showNotices(); },
   async "comm-tab"(btn) { commTab = btn.dataset.t; await viewComms(Number(btn.dataset.id)); },
   async "comm-status"(btn) { commStatus = btn.dataset.s; await viewComms(Number(btn.dataset.id)); },
   async "comm-sync"(btn) { await busy(btn, async () => {
@@ -2600,7 +2627,7 @@ document.addEventListener("change", (e) => {
 function logout() {
   token = ""; me = null; cache = {};
   try { localStorage.removeItem("wbads_token"); } catch (e) {}
-  ["#mode", "#who", "#logout", "#crewBtn"].forEach((x) => $(x).classList.add("hidden"));
+  ["#mode", "#who", "#logout", "#crewBtn", "#bell"].forEach((x) => $(x).classList.add("hidden"));
   crew.enable(false, false);
   viewLogin();
 }
@@ -2635,6 +2662,7 @@ async function render() {
     m.textContent = dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим";
     $("#who").textContent = `${me.login} · ${me.role_name}`; $("#who").classList.remove("hidden"); $("#logout").classList.remove("hidden");
     $("#crewBtn").classList.remove("hidden"); crew.enable(crew.wanted(), false);
+    $("#bell").classList.remove("hidden"); loadNotices(); setInterval(loadNotices, 120000);
   }
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   try {

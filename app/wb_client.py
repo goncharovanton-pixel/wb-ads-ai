@@ -20,6 +20,16 @@ log = logging.getLogger("wbads.wb")
 BASE = "https://advert-api.wildberries.ru"
 MAX_429_WAIT = 60  # с: дольше ждать в запросе не будем
 _penalty: dict[tuple, float] = {}  # (хвост токена, группа) -> до какого времени WB запретил запросы
+# (хвост токена, группа) -> раньше этого времени не спрашиваем сами: WB сказал «осталось 0» или метод редкий.
+# Это не запрет WB, а наше расписание — поэтому WBWait, а не ошибка
+_planned: dict[tuple, float] = {}
+# (хвост токена, группа) -> сколько WB просил ждать в последнем 429, с: так узнаём настоящий лимит метода
+_learned: dict[tuple, float] = {}
+# методы, которые WB разрешает редко: после удачного запроса — не раньше чем через столько секунд.
+# Список кампаний: X-Ratelimit-Limit 1, второй запрос в течение часа — запрет почти на час (12.2026)
+MIN_GAP = {"adverts": 3600}
+ADVERTS_BATCH = 50
+limits_log = logging.getLogger("wbads.limits")  # журнал лимитов: пишется в logs/wb_limits.log (main)
 
 
 def _store_path() -> str:
@@ -39,18 +49,22 @@ def _load_blocks():
     except (OSError, ValueError):
         return
     t = time.time()
-    for name, target in (("adv", _penalty), ("comm", None)):
+    for name, target in (("adv", _penalty), ("comm", None), ("plan", _planned)):
         for k, until in (data.get(name) or {}).items():
             if until > t:
                 key = tuple(k.split("|", 1))
                 (target if target is not None else _blocked_early)[key] = until
+    for k, v in (data.get("learn") or {}).items():
+        _learned[tuple(k.split("|", 1))] = v
 
 
 def _save_blocks():
     import json
     t = time.time()
     data = {"adv": {"|".join(k): v for k, v in _penalty.items() if v > t},
-            "comm": {"|".join(k): v for k, v in _blocked.items() if v > t}}
+            "comm": {"|".join(k): v for k, v in _blocked.items() if v > t},
+            "plan": {"|".join(k): v for k, v in _planned.items() if v > t},
+            "learn": {"|".join(k): v for k, v in _learned.items()}}
     try:
         tmp = _store_path() + ".tmp"
         with open(tmp, "w") as f:
@@ -62,6 +76,12 @@ def _save_blocks():
 
 
 _blocked_early: dict[tuple, float] = {}  # заполняется при загрузке до объявления _blocked ниже
+
+
+def wait_left(token: str, group: str) -> float:
+    """Сколько секунд до следующего разрешённого запроса группы: запрет WB или наше окно (0 — можно)."""
+    k = (token[-16:], group)
+    return max(0.0, _penalty.get(k, 0) - time.time(), _planned.get(k, 0) - time.time())
 
 
 def block_left(token: str, group: str) -> float:
@@ -127,7 +147,7 @@ ENDPOINTS = {
 
 
 # методы с общим лимитом: ждём по группе, а не по методу
-LIMIT_GROUP = {"drafts": "drafts", "draft_create": "drafts", "draft_items": "drafts", "draft_add": "drafts",
+LIMIT_GROUP = {"st_orders": "statistics", "st_sales": "statistics","drafts": "drafts", "draft_create": "drafts", "draft_items": "drafts", "draft_add": "drafts",
                "draft_delete": "drafts",
                "st_stocks": "analytics", "funnel": "analytics", "funnel_hist": "analytics",
                "item_rating": "analytics", "search_items": "analytics"}
@@ -140,6 +160,11 @@ def _proxy():
 
 class WBError(Exception):
     pass
+
+
+class WBWait(WBError):
+    """Окно WB для метода ещё не открылось — запрос не отправлялся. Это не сбой кабинета: работаем по
+    сохранённым данным и спросим, когда окно откроется."""
 
 
 class WBNetworkError(WBError):
@@ -185,6 +210,7 @@ class WBClient:
     def __init__(self, token: str, seller_id: int):
         self._headers = {"Authorization": token}
         self._limiter = _limiters.setdefault(seller_id, _Limiter())
+        self.seller_id = seller_id
 
     async def _call(self, name: str, *, params=None, json=None, path_args: Optional[dict] = None):
         method, path, interval = ENDPOINTS[name]
@@ -192,9 +218,13 @@ class WBClient:
             path = path.format(**path_args)
         group = LIMIT_GROUP.get(name, name)
         key = (self._headers.get("Authorization", "")[-16:], group)
-        left = _penalty.get(key, 0) - time.time()
-        if left > 0:  # WB уже сказал ждать — не стучимся и не держим цикл
+        # запрет мог быть записан под именем метода до объединения в группу (st_orders -> statistics)
+        left = max(_penalty.get(key, 0), _penalty.get((key[0], name), 0)) - time.time()
+        if left > 0:  # WB уже сказал ждать — не стучимся и не держим цикл (запрос раньше срока продлил бы запрет)
             raise WBError(f"{method} {path}: WB ограничил запросы ещё на {int(left)} с")
+        planned = _planned.get(key, 0) - time.time()
+        if planned > 0:
+            raise WBWait(f"{method} {path}: следующий запрос по лимиту WB — через {int(planned // 60) + 1} мин")
         async with httpx.AsyncClient(base_url=BASE, headers=self._headers, timeout=30, proxy=_proxy()) as http:
             for attempt in range(4):
                 await self._limiter.wait(group, interval)
@@ -203,14 +233,22 @@ class WBClient:
                 except httpx.HTTPError as e:  # сеть: исход неизвестен — отдаём как ошибку WB, вызывающий решает
                     raise WBNetworkError(f"{method} {path}: сбой сети ({type(e).__name__}): {e}") from e
                 if resp.status_code == 429 and attempt < 3:
-                    log.warning("WB 429 %s: %s; %s", name,
-                                {k: v for k, v in resp.headers.items() if k.lower().startswith("x-ratelimit") or k.lower() == "retry-after"},
-                                resp.text[:300])
+                    hdr = {k: v for k, v in resp.headers.items() if k.lower().startswith("x-ratelimit") or k.lower() == "retry-after"}
+                    log.warning("WB 429 %s: %s; %s", name, hdr, resp.text[:300])
+                    limits_log.warning("429 кабинет=%s метод=%s группа=%s %s заголовки=%s",
+                                       self.seller_id, name, group, method + " " + path.split("?")[0], hdr)
                     retry = resp.headers.get("X-Ratelimit-Retry")
                     try:
                         wait = float(retry) if retry else interval * 2 ** (attempt + 1)
                     except ValueError:
                         wait = interval * 2 ** (attempt + 1)
+                    try:  # окно восстановления лимита — запоминаем, чтобы дальше не упираться
+                        full = max(wait, float(resp.headers.get("X-Ratelimit-Reset") or 0))
+                    except ValueError:
+                        full = wait
+                    if full > MAX_429_WAIT:
+                        _learned[key] = full
+                        _save_blocks()
                     if wait > MAX_429_WAIT:  # долгий запрет: запоминаем и выходим, а не спим под замком цикла
                         _penalty[key] = time.time() + wait
                         _save_blocks()
@@ -223,6 +261,7 @@ class WBClient:
                 if resp.status_code >= 400:
                     raise WBError(f"{method} {path} -> {resp.status_code}: {resp.text[:300]}")
                 lim = {h: resp.headers.get(h) for h in ("X-Ratelimit-Limit", "X-Ratelimit-Remaining", "X-Ratelimit-Reset")}
+                gap = MIN_GAP.get(group, 0)
                 if lim["X-Ratelimit-Remaining"] is not None:
                     if lim["X-Ratelimit-Remaining"] in ("0", "1"):
                         log.info("лимит WB %s: %s", name, lim)
@@ -231,11 +270,17 @@ class WBClient:
                             reset = float(lim["X-Ratelimit-Reset"] or 0)
                         except ValueError:
                             reset = 0
+                        # WB не сказал, когда восстановится, — ждём столько, сколько он просил в прошлый 429
+                        reset = reset or _learned.get(key, 0)
+                        limits_log.info("осталось 0 кабинет=%s метод=%s группа=%s ждём=%d с заголовки=%s",
+                                        self.seller_id, name, group, reset, lim)
                         if reset > MAX_429_WAIT:
-                            _penalty[key] = time.time() + reset
-                            _save_blocks()
+                            gap = max(gap, reset)
                         elif reset > 0:
                             self._limiter._next[group] = max(self._limiter._next.get(group, 0), time.monotonic() + reset)
+                if gap:  # редкий метод или лимит исчерпан — следующий запрос не раньше окна, и после перезапуска тоже
+                    _planned[key] = max(_planned.get(key, 0), time.time() + max(gap, _learned.get(key, 0) if group in MIN_GAP else 0))
+                    _save_blocks()
                 return resp.json() if resp.content else None
         raise WBError(f"{method} {path}: превышен лимит запросов")
 
@@ -243,11 +288,10 @@ class WBClient:
         return await self._call("count") or {}
 
     async def adverts(self, ids: list[int]) -> list[dict]:
-        out = []
-        for part in _chunks(ids, 50):
-            data = await self._call("adverts", params={"ids": ",".join(map(str, part))}) or {}
-            out += data.get("adverts") or []
-        return out
+        """Кампании по ID — одним запросом, до 50. Метод WB разрешает примерно раз в час: вторая порция
+        подряд получила бы запрет на час, поэтому порции выбирает вызывающий (runner.advert_batch)."""
+        data = await self._call("adverts", params={"ids": ",".join(map(str, ids[:ADVERTS_BATCH]))}) or {}
+        return data.get("adverts") or []
 
     async def fullstats(self, ids: list[int], begin: str, end: str) -> list[dict]:
         """Статистика за период (даты YYYY-MM-DD, не больше 31 дня)."""

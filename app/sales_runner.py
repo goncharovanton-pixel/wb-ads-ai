@@ -6,10 +6,12 @@ from sqlalchemy import delete, select
 
 from . import parsing, sales
 from .crypto import decrypt
-from .models import FunnelDay, Item, Product, RegionDay, SaleDay, Seller, Stock
+from .models import AppSetting, FunnelDay, Item, Product, RegionDay, SaleDay, Seller, Stock
 from .wb_client import WBClient, WBError
 
 HISTORY_DAYS = 62  # 30 дней + прошлые 30 для сравнения в сводке
+FULL_EVERY_H = 6   # полная загрузка истории не чаще, остальное — последние дни (лимиты «Статистики» WB)
+LIGHT_DAYS = 3
 BUYOUT_MIN_ORDERS = 10
 FUNNEL_DAYS = 7  # WB отдаёт воронку по дням не дальше 7 дней назад
 log = logging.getLogger("sales")
@@ -19,7 +21,14 @@ _funnel_sync: dict[int, datetime] = {}
 async def sync_sales(session, seller: Seller) -> int:
     """Тянет заказы, выкупы и остатки. Возвращает число строк «товар × день»."""
     client = WBClient(decrypt(seller.token_enc), seller.id)
-    date_from = (date.today() - timedelta(days=HISTORY_DAYS)).isoformat()
+    # Полная история (62 дня) — раз в FULL_EVERY_H часов, в остальные циклы — последние LIGHT_DAYS дней.
+    # WB отдаёт строки, изменённые с dateFrom: все заказы и выкупы, созданные с этой даты, в ответе есть,
+    # поэтому дни с dateFrom пересобираются целиком. Отмена старого заказа догонит при полной загрузке.
+    mark_key = f"sales_full:{seller.id}"
+    mark = await session.get(AppSetting, mark_key)
+    full = mark is None or not mark.value or (
+        datetime.now(timezone.utc) - datetime.fromisoformat(mark.value) >= timedelta(hours=FULL_EVERY_H))
+    date_from = (date.today() - timedelta(days=HISTORY_DAYS if full else LIGHT_DAYS)).isoformat()
     orders = await client.stat_orders(date_from)
     rows = parsing.sales_days(orders, await client.stat_sales(date_from))
     rows = [r for r in rows if r["day"] >= date_from]
@@ -67,6 +76,11 @@ async def sync_sales(session, seller: Seller) -> int:
         # выкуп в движок ставок: только когда заказов достаточно, иначе процент случаен
         if p.get("buyout_pct_30") is not None and (p.get("orders_qty_30") or 0) >= BUYOUT_MIN_ORDERS:
             product.buyout_pct = max(5.0, min(100.0, p["buyout_pct_30"]))
+    if full:
+        if mark is None:
+            mark = AppSetting(key=mark_key)
+            session.add(mark)
+        mark.value = datetime.now(timezone.utc).isoformat()
     await session.commit()
     return len(rows)
 
