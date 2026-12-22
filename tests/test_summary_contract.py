@@ -45,6 +45,56 @@ SCRIPT = textwrap.dedent(r'''
     assert shop["last_sync"] is None
     # без входа — отказ
     assert c.get("/api/summary").status_code == 401
+    assert data["account_id"] == "1" and isinstance(data["account_id"], str)
+    assert empty["account_id"] == "1"  # и при пустых данных
+
+    # --- два аккаунта: у каждого свой account_id и свои id магазинов (id магазина != id аккаунта) ---
+    from datetime import datetime, timedelta, timezone
+    from app.models import Seller
+    inv = c.post("/api/invites", headers=A, json={"note": "Второй", "days": 7}).json()
+    j = c.post("/api/join", json={"code": inv["code"], "company": "Вторая", "login": "second", "password": "second-pass-1"})
+    assert j.status_code == 200, j.text
+    T = {"Authorization": "Bearer " + j.json()["token"]}
+    # у второго аккаунта пока нет магазинов: пусто, но account_id есть и он не равен первому
+    e2 = c.get("/api/summary", headers=T).json()
+    assert e2["shops"] == [] and e2["account_id"] not in ("", "1") and e2["account_id"].isdigit()
+    s2 = c.post("/api/sellers", headers=T, json={"name": "Свежий", "token": "b" * 40}).json()["id"]
+    s3 = c.post("/api/sellers", headers=T, json={"name": "Устаревший", "token": "c" * 40}).json()["id"]
+    s4 = c.post("/api/sellers", headers=T, json={"name": "Недоступный", "token": "d" * 40}).json()["id"]
+    assert len({sid, s2, s3, s4}) == 4
+    now = datetime.now(timezone.utc)
+
+    async def mark():
+        async with db.Session() as s:
+            for i, (ts, err) in {sid: (now - timedelta(minutes=2), None), s2: (now - timedelta(minutes=2), None),
+                                 s3: (now - timedelta(days=3), "WB 401"), s4: (now - timedelta(hours=1), "WB 429")}.items():
+                x = await s.get(Seller, i); x.last_sync, x.last_error = ts, err
+            await s.commit()
+    asyncio.run(mark())
+
+    def fake_view(spend, cov):
+        return {"totals": {"orders_sum": 1000.0, "orders_qty": 10, "ad_spend": spend, "profit": 50.0, "drr": 12.3},
+                "prev_totals": {"orders_sum": 900.0, "orders_qty": 9, "ad_spend": spend, "profit": 40.0},
+                "delta": {}, "finance": {}, "current": [], "profit_coverage_pct": cov}
+    async def view(seller_id, days, user, session):
+        if seller_id == s4:
+            raise RuntimeError("WB недоступен")
+        return fake_view(123.45, 80) if seller_id in (sid, s2) else fake_view(0.0, 0)
+    m.dashboard_view = view
+
+    d1 = c.get("/api/summary", headers=A).json()
+    d2 = c.get("/api/summary", headers=T).json()
+    assert d1["account_id"] == "1" and d2["account_id"] == e2["account_id"] != d1["account_id"]
+    assert [x["id"] for x in d1["shops"]] == [sid] and [x["id"] for x in d2["shops"]] == [s2, s3, s4]
+    fresh, stale, down = d2["shops"]
+    # свежий: расход в рублях, покрытие себестоимости в процентах 0..100
+    assert fresh["totals"]["ad_spend"] == 123.45 and fresh["profit_coverage_pct"] == 80
+    assert fresh["last_sync"] is not None and fresh["last_error"] is None and "error" not in fresh
+    # устаревший: last_sync и last_error сохранены как есть, вычислять «свежесть» — задача потребителя
+    assert stale["last_sync"] < fresh["last_sync"] and stale["last_error"] == "WB 401"
+    # частично недоступный: остальные магазины на месте, у этого — error, а last_sync/last_error не потеряны
+    assert down["error"] and down["last_sync"] is not None and down["last_error"] == "WB 429" and "totals" not in down
+    assert d2["totals"]["ad_spend"] == 123.45
     print("OK")
 ''')
 
