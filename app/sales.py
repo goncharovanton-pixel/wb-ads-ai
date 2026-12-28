@@ -17,11 +17,13 @@ def _change(cur: float, prev: float) -> Optional[float]:
 KEYS = ("orders_qty", "orders_sum", "cancels", "sales_qty", "sales_sum", "returns_qty")
 
 
-def build_digest(days: list[dict], stocks: dict[int, dict], ads: dict[int, dict], today: date) -> dict:
+def build_digest(days: list[dict], stocks: dict[int, dict], ads: dict[int, dict], today: date,
+                 complete: bool = True) -> dict:
     """days: строки {nm_id, day 'YYYY-MM-DD', orders_qty, orders_sum, cancels, sales_qty, sales_sum, returns_qty}.
     stocks: {nm_id: {quantity, in_way, article, subject}}.  ads: {nm_id: {spend, orders, revenue}}.
 
     Недели считаются по полным дням: последние 7 дней до вчера против 7 дней перед ними.
+    complete=False — за эти две недели есть незагруженные дни: падение заказов не утверждаем.
     """
     d = lambda n: (today - timedelta(days=n)).isoformat()  # noqa: E731
     cur_from, cur_to, prev_from, prev_to = d(7), d(1), d(14), d(8)
@@ -65,17 +67,17 @@ def build_digest(days: list[dict], stocks: dict[int, dict], ads: dict[int, dict]
             alerts.append(f"{name}: товара нет на складах, а реклама потратила {p['ad_spend']} ₽")
         elif p["days_left"] is not None and p["days_left"] < 10:
             alerts.append(f"{name}: остатка хватит на {p['days_left']:g} дн. (осталось {p['stock']} шт.)")
-        if p["orders_qty_prev_7"] >= 10 and (p["orders_change_pct"] or 0) <= -30:
+        if complete and p["orders_qty_prev_7"] >= 10 and (p["orders_change_pct"] or 0) <= -30:
             alerts.append(f"{name}: заказы упали на {abs(p['orders_change_pct']):g}% к прошлой неделе")
         if p["ad_spend"] >= 500 and p["ad_orders"] == 0:
             alerts.append(f"{name}: реклама потратила {p['ad_spend']} ₽ без заказов")
     return {
         "date": today.isoformat(),
         "week": {"from": cur_from, "to": cur_to, **{k: round(v) for k, v in cur.items()},
-                 "orders_change_pct": _change(cur["orders_sum"], prev["orders_sum"])},
+                 "orders_change_pct": _change(cur["orders_sum"], prev["orders_sum"]) if complete else None},
         "prev_week": {"from": prev_from, "to": prev_to, **{k: round(v) for k, v in prev.items()}},
         "today": {k: round(v) for k, v in period(days, today.isoformat(), today.isoformat()).items()},
         "stock_total": sum(p["stock"] or 0 for p in products),
         "ad_spend_total": sum(p["ad_spend"] for p in products),
-        "alerts": alerts, "products": products,
+        "complete": complete, "alerts": alerts, "products": products,
     }

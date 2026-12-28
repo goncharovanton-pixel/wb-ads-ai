@@ -146,4 +146,7 @@ async def get_digest(session, seller_id: int) -> dict:
         a["spend"] += it.spend
         a["orders"] += it.orders
         a["revenue"] += it.revenue
-    return sales.build_digest(days, stock, ads, msk_now().date())
+    today = msk_now().date()
+    _, gaps = await coverage.known_days(session, seller_id, "sales", (today - timedelta(days=14)).isoformat(),
+                                        (today - timedelta(days=1)).isoformat())
+    return sales.build_digest(days, stock, ads, today, complete=not gaps)

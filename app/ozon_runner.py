@@ -28,13 +28,14 @@ def perf_api(seller: Seller):
 
 
 async def run_seller(session, seller: Seller):
-    """Плановый проход по кабинету Ozon: пока — проверка доступа."""
+    """Плановый проход по кабинету Ozon: пока — проверка доступа. last_sync не трогаем: ключ работает, но
+    данные не загружались, и «обновлено только что» рядом с пустыми заказами читалось бы как ноль продаж."""
     try:
         await seller_api(seller).check()
         perf = perf_api(seller)
         if perf:
             await perf.check()
-        seller.last_sync, seller.last_error = datetime.now(timezone.utc), None
+        seller.checked_at, seller.last_error = datetime.now(timezone.utc), None
     except OzonError as e:
         seller.last_error = str(e)[:500]
     await session.commit()

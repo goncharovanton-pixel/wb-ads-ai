@@ -17,9 +17,9 @@ from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import notify, reports
-from .cap_migration import migrate_cap_pauses
 from .ad_history import snapshot_legacy_ad_days
-from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
+from .cap_migration import migrate_cap_pauses
+from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, coverage, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
 from .auth import ROLES, Principal, check_password, hash_password, login_blocked, login_failed, login_ok, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
@@ -244,7 +244,7 @@ async def owner(user: Principal = Depends(auth)) -> Principal:
     return user
 
 
-OWNER_ONLY_PRODUCT_FIELDS = ("margin", "cost_price", "breakeven_drr", "recommended_drr")
+OWNER_ONLY_PRODUCT_FIELDS = ("margin", "margin_gross", "min_margin_pct", "cost_price", "breakeven_drr", "recommended_drr")
 
 
 SECRET_COLUMNS = ("token_enc", "perf_enc")  # зашифрованные ключи никогда не уходят в ответ API
@@ -253,6 +253,24 @@ SECRET_COLUMNS = ("token_enc", "perf_enc")  # зашифрованные клю�
 def as_dict(obj, skip=()) -> dict:
     skip = set(skip) | set(SECRET_COLUMNS)
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns if c.name not in skip}
+
+
+# поля кабинета, которые видит панель: явный список, новые колонки сами в ответ не попадают
+SELLER_FIELDS = ("id", "name", "platform", "legal_name", "currency", "autopilot", "halted", "reviews_mode", "reviews_auto_min",
+                 "reviews_days", "reply_style", "chat_mode", "last_sync", "last_error", "created_at", "checked_at")
+SELLER_OWNER_FIELDS = ("account_id", "daily_cap", "token_exp", "ext_id")
+
+
+def seller_out(seller: Seller, user) -> dict:
+    keys = SELLER_FIELDS + (SELLER_OWNER_FIELDS if user.is_owner else ())
+    return {k: getattr(seller, k) for k in keys}
+
+
+def wb_only(seller: Seller) -> Seller:
+    """Команда работает только с WB: ключ Ozon не должен уйти на серверы WB (и наоборот)."""
+    if seller.platform != "wb":
+        raise HTTPException(409, "Эта команда — для кабинетов Wildberries. Для Ozon она пока не поддерживается.")
+    return seller
 
 
 async def seller_or_404(seller_id: int, session: AsyncSession) -> Seller:
@@ -576,7 +594,7 @@ def _totals(camps) -> dict:
 async def sellers(user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     out = []
     for s in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
-        d = as_dict(s)
+        d = seller_out(s, user)
         by_nm = _campaigns((await session.scalars(select(Item).where(Item.seller_id == s.id))).all())
         camps = [c for cs in by_nm.values() for c in cs.values()]
         unique = {c["advert_id"]: c for c in camps}.values()
@@ -639,7 +657,7 @@ async def overview(seller_id: int, user: Principal = Depends(auth), session: Asy
                 products_out[-1]["settings"].pop(f, None)
     products_out.sort(key=lambda x: -x["totals"]["spend"])
     all_camps = [c for cs in by_nm.values() for c in cs.values()]
-    return {"seller": as_dict(seller), "products": products_out, "totals": _totals(all_camps),
+    return {"seller": seller_out(seller, user), "products": products_out, "totals": _totals(all_camps),
             "strategies": {k: {"name": v[0], "about": v[1]} for k, v in eng.STRATEGIES.items()}}
 
 
@@ -717,7 +735,7 @@ async def add_seller(body: SellerIn, user: Principal = Depends(owner), session: 
         except Exception:
             log.exception("первая загрузка кабинета %s", sid)
     _bulk_tasks[-sid] = asyncio.create_task(first_sync())
-    return {**as_dict(seller), "scopes": _scopes_out(res), "connection": _connection_out(seller)}
+    return {**seller_out(seller, user), "scopes": _scopes_out(res), "connection": _connection_out(seller)}
 
 
 class OzonIn(BaseModel):
@@ -761,7 +779,7 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
     await session.flush()
     await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
     await session.commit()
-    return {**as_dict(seller), "check": {"seller": info, "performance": perf}, "connection": _connection_out(seller)}
+    return {**seller_out(seller, user), "check": {"seller": info, "performance": perf}, "connection": _connection_out(seller)}
 
 
 @app.patch("/api/sellers/{seller_id}")
@@ -778,7 +796,7 @@ async def patch_seller(seller_id: int, body: SellerPatch, user: Principal = Depe
     if changed:
         await audit(session, user, "Настройки кабинета", "; ".join(changed), seller_id)
     await session.commit()
-    return as_dict(seller)
+    return seller_out(seller, user)
 
 
 class HaltIn(BaseModel):
@@ -799,7 +817,7 @@ class CampaignIn(BaseModel):
 
 
 async def _ads_writable(session, seller_id: int) -> Seller:
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     if settings.dry_run:
         raise HTTPException(409, "Режим советов: сервис ничего не меняет в WB. Создайте кампанию в кабинете WB или снимите режим советов.")
     if seller.halted:
@@ -933,7 +951,7 @@ async def halt(seller_id: int, body: HaltIn, user: Principal = Depends(owner), s
                       seller=seller, dedup=False)
     if not body.on and not settings.dry_run:
         _start_queue(seller_id)
-    return as_dict(seller)
+    return seller_out(seller, user)
 
 
 @app.get("/api/sellers/{seller_id}/rollback")
@@ -1093,6 +1111,8 @@ def connection_status(seller: Seller) -> dict:
             issues.append("Реклама Ozon не подключена: добавьте ключ Performance API")
         elif sc.get("performance") is False:
             bump("warn"); issues.append("Ozon не принимает ключ Performance API (реклама)")
+        if sc.get("seller") and seller.last_sync is None:
+            issues.append("Ключ принят. Загрузка заказов Ozon ещё не подключена — цифр по этому магазину пока нет")
     else:
         if sc and all(v is False for v in sc.values()):
             bump("error"); issues.append("WB не принимает токен — замените его")
@@ -1119,6 +1139,8 @@ def connection_status(seller: Seller) -> dict:
             bump("error"); issues.append("Ошибка обновления: " + err[:200])
     if seller.last_sync is None and level == "ok":
         level = "loading"
+    if seller.platform == "ozon" and level == "loading":
+        return {"level": level, "text": "Ключ принят, данных пока нет", "issues": issues}
     text = {"ok": "Подключён, работает", "loading": "Подключён, данные загружаются", "warn": "Подключён, есть замечания",
             "error": "Требует внимания"}[level]
     return {"level": level, "text": text, "issues": issues}
@@ -1187,14 +1209,14 @@ async def check_connection(seller_id: int, user: Principal = Depends(owner), ses
 @app.get("/api/sellers/{seller_id}/token", dependencies=[Depends(owner)])
 async def token_scopes(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Какие категории доступа есть у сохранённого токена. Сам токен не отдаётся."""
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     return {"scopes": _scopes_out(await wb_client.check_scopes(decrypt(seller.token_enc)))}
 
 
 @app.put("/api/sellers/{seller_id}/token")
 async def replace_token(seller_id: int, body: TokenIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """Заменить токен WB. Сначала проверяем доступы нового: без обязательных категорий не сохраняем."""
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     tok = body.token.strip()
     res = await wb_client.check_scopes(tok)
     missing = [wb_client.SCOPES[k][0] for k, v in res.items() if wb_client.SCOPES[k][3] and v is False]
@@ -1217,6 +1239,8 @@ async def delete_seller(seller_id: int, user: Principal = Depends(owner), sessio
     for table in reversed(Base.metadata.sorted_tables):
         if "seller_id" in table.c and table.name != "sellers":
             await session.execute(table.delete().where(table.c.seller_id == seller_id))
+    # SQLite отдаёт освободившийся номер следующему кабинету: отметки загрузки не должны достаться ему
+    await session.execute(delete(AppSetting).where(AppSetting.key.in_((f"sales_full:{seller_id}", f"ads_history:{seller_id}"))))
     await audit(session, user, "Кабинет удалён", seller.name)
     await session.delete(seller)
     await session.commit()
@@ -1234,11 +1258,20 @@ async def _reset(session, seller):
 async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Собрать данные из кабинета и пересчитать ставки прямо сейчас."""
     seller = await seller_or_404(seller_id, session)
+    if seller.platform == "ozon":  # свой путь: ключ Ozon в WB не уходит
+        await refresh_connection(seller)
+        await session.commit()
+        st = connection_status(seller)
+        return {"rows": 0, "decisions": 0, "clusters": 0, "cluster_actions": 0, "cluster_error": None, "sales_rows": 0,
+                "sales_error": None, "finance_rows": 0, "finance_error": None, "platform": "ozon",
+                "message": "; ".join(st["issues"]) or st["text"]}
     async with runner.LOCK:  # не пересекаться с плановыми циклами
         try:
             rows = await runner.sync_seller(session, seller)
         except Exception as e:
-            await session.rollback()
+            await _reset(session, seller)
+            await coverage.mark_error(session, seller_id, "ads", str(e))
+            await session.commit()
             raise HTTPException(502, f"Не удалось получить данные WB: {e}")
         result = {"rows": rows, "decisions": 0, "clusters": 0, "cluster_actions": 0,
                   "cluster_error": None, "sales_rows": 0, "sales_error": None}
@@ -1262,6 +1295,8 @@ async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
         except Exception as e:
             await _reset(session, seller)
             result["sales_error"] = str(e)[:300]
+            await coverage.mark_error(session, seller_id, "sales", str(e))
+            await session.commit()
         try:  # воронка: не чаще раза в 2 часа — у WB 3 запроса в минуту на всю «Аналитику»
             result["funnel_rows"] = await sales_runner.sync_funnel(session, seller, min_interval_hours=2)
         except Exception as e:
@@ -1273,6 +1308,8 @@ async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
         except Exception as e:
             await _reset(session, seller)
             result["finance_error"] = str(e)[:300]
+            await coverage.mark_error(session, seller_id, "finance", str(e))
+            await session.commit()
     return result
 
 
@@ -1303,7 +1340,7 @@ async def items(seller_id: int, session: AsyncSession = Depends(get_session)):
 @app.get("/api/sellers/{seller_id}/budgets", dependencies=[Depends(owner)])
 async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Кампании с остатком бюджета (живой запрос к WB), правила пополнения, деньги на счёте и журнал."""
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     camps: dict[int, dict] = {}
     for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
         c = camps.setdefault(int(it.advert_id), {"advert_id": int(it.advert_id), "name": it.name, "status": it.status,
@@ -1430,12 +1467,21 @@ async def put_product(seller_id: int, body: ProductIO, user: Principal = Depends
 
 # ---------- сводка ----------
 
+def _compare_day(text_: Optional[str]) -> Optional[date]:
+    if not text_:
+        return None
+    try:
+        return date.fromisoformat(text_)
+    except ValueError:
+        raise HTTPException(422, "Дата сравнения — в виде ГГГГ-ММ-ДД")
+
+
 @app.get("/api/sellers/{seller_id}/dashboard")
 async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depends(auth),
-                         session: AsyncSession = Depends(get_session)):
+                         session: AsyncSession = Depends(get_session), compare_from: Optional[str] = None):
     """Главный экран: показатели по дням, сравнение с прошлым периодом, куда уходит выручка, проблемы."""
     await seller_or_404(seller_id, session)
-    days = days if days in (7, 14, 30) else 7
+    days = days if days in dashboard.PERIODS else 7
     sale_rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()
     sales = [{"nm_id": r.nm_id, "day": r.day, "orders_qty": r.orders_qty, "orders_sum": r.orders_sum,
               "sales_qty": r.sales_qty, "sales_sum": r.sales_sum, "returns_qty": r.returns_qty,
@@ -1458,9 +1504,15 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
                 p.margin + p.cost_price if p.margin is not None and p.cost_price is not None else None)
             if gross is not None:
                 margins[p.nm_id] = (lambda base, nm: lambda day: base - (book.at(nm, day) or 0))(gross, p.nm_id)
-    out = dashboard.build(sales, ads, margins, days, runner.msk_now().date(),
-                          min((a["day"] for a in ads), default=None), min((r["day"] for r in sales), default=None),
-                          funnel, min((f["day"] for f in funnel), default=None))
+    end = runner.msk_now().date() - timedelta(days=1)  # период — закрытые сутки МСК, сегодняшние ещё идут
+    prev_from = _compare_day(compare_from) or end - timedelta(days=2 * days - 1)
+    lo = min(prev_from, end - timedelta(days=days - 1)).isoformat()
+    sales_known, sales_gaps = await coverage.known_days(session, seller_id, "sales", lo, end.isoformat())
+    ads_known, ads_gaps = await coverage.known_days(session, seller_id, "ads", lo, end.isoformat())
+    out = dashboard.build(sales, ads, margins, days, end, funnel=funnel, funnel_from=min((f["day"] for f in funnel), default=None),
+                          sales_known=sales_known, ads_known=ads_known, prev_from=prev_from)
+    out["gaps"] = {k: coverage.gap_text({d: w for d, w in g.items() if out["from"] <= d <= out["to"]})
+                   for k, g in (("sales", sales_gaps), ("ads", ads_gaps))}
     stock_rows = (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all()
     stocks = {s.nm_id: {"quantity": s.quantity, "wb_quantity": s.wb_quantity, "mp_quantity": s.mp_quantity,
                         "in_way": s.in_way, "balance_sum": s.balance_sum} for s in stock_rows}
@@ -1472,8 +1524,8 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
             info[p["nm_id"]]["buyout_pct"] = p.get("buyout_pct_30")
     out["products"] = dashboard.products_table(sales, ads, funnel, margins, stocks, info, cur, prev)
     out["spp_subjects"] = dashboard.spp_by_subject(sales, [r["day"] for r in out["current"]], [r["day"] for r in out["previous"]])
-    week = [(runner.msk_now().date() - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
-    prev_week = [(runner.msk_now().date() - timedelta(days=i)).isoformat() for i in range(13, 6, -1)]
+    week = [(end - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+    prev_week = [(end - timedelta(days=i)).isoformat() for i in range(13, 6, -1)]
     spp_week = dashboard.spp_by_subject(sales, week, prev_week)
     out["heatmap"] = dashboard.heatmap(sales, [r["day"] for r in out["current"]], 20, info)
     out["regions"] = dashboard.regions([{"day": r.day, "okrug": r.okrug, "region": r.region, "orders_qty": r.orders_qty,
@@ -1556,14 +1608,15 @@ SUM_KEYS = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "returns_qty",
 async def summary_dashboard(days: int = 7, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     """Общая «Сводка» по всем магазинам аккаунта — та же форма, что у магазина, суммы в рублях."""
     from . import dashboard_all
-    days = days if days in (7, 14, 30) else 7
+    days = days if days in dashboard.PERIODS else 7
     parts, failed = [], []
     for x in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
         try:
-            parts.append(({"id": x.id, "name": x.name}, await dashboard_view(x.id, days, user, session)))
+            parts.append(({"id": x.id, "name": x.name, "currency": x.currency}, await dashboard_view(x.id, days, user, session)))
         except Exception:
             log.exception("общая сводка, кабинет %s", x.id)
             failed.append(x.name)
+            parts.append(({"id": x.id, "name": x.name, "currency": x.currency}, None))
     out = dashboard_all.merge(parts)
     out["shops_count"], out["failed"] = len(parts), failed
     return out
@@ -1573,11 +1626,13 @@ async def summary_dashboard(days: int = 7, user: Principal = Depends(auth), sess
 async def summary(days: int = 7, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     """Все магазины аккаунта: итоги каждого (из той же сводки, что экран магазина) и общий итог в рублях.
     Ошибка одного магазина не ломает остальные — у него будет пометка."""
-    days = days if days in (7, 14, 30) else 7
+    days = days if days in dashboard.PERIODS else 7
     shops, by_day = [], {}
     tot = {k: 0.0 for k in SUM_KEYS}
     prev = {k: 0.0 for k in SUM_KEYS}
     prev_ok, profit_known = True, user.is_owner
+    full = ads_full = True  # все магазины вошли в итог целиком; иначе динамику и доли не показываем
+    from . import dashboard_all
     for x in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
         row = {"id": x.id, "name": x.name, "platform": x.platform, "currency": x.currency, "halted": x.halted,
                "autopilot": x.autopilot, "last_sync": x.last_sync, "last_error": x.last_error}
@@ -1586,6 +1641,7 @@ async def summary(days: int = 7, user: Principal = Depends(auth), session: Async
         except Exception as e:
             log.exception("общий дашборд, кабинет %s", x.id)
             row["error"] = str(e)[:200]
+            full = False
             shops.append(row)
             continue
         t, tp = d["totals"], d["prev_totals"]
@@ -1596,6 +1652,12 @@ async def summary(days: int = 7, user: Principal = Depends(auth), session: Async
                     "stock_total": d.get("stock_total"), "out_of_stock": d.get("out_of_stock"),
                     "low_stock": len(d.get("low_stock") or []), "alerts": len(d.get("alerts") or []),
                     "profit_coverage_pct": d.get("profit_coverage_pct"), "missing_cost": d.get("missing_cost")})
+        why = dashboard_all.usable({"currency": x.currency}, d)
+        row["data"] = {"known": t.get("known"), "ads_known": t.get("ads_known"), "excluded": why, "gaps": d.get("gaps")}
+        full, ads_full = full and why is None and bool(t.get("known")), ads_full and bool(t.get("ads_known"))
+        if why:
+            shops.append(row)
+            continue
         for k in SUM_KEYS:
             tot[k] += t.get(k) or 0
             if tp.get(k) is None:
@@ -1610,24 +1672,29 @@ async def summary(days: int = 7, user: Principal = Depends(auth), session: Async
             day["orders_qty"] += r.get("orders_qty") or 0
             day["ad_spend"] += r.get("ad_spend") or 0
             day["profit"] += r.get("profit") or 0
-            day["by_shop"][x.id] = r.get("orders_sum") or 0
+            day["by_shop"][x.id] = r.get("orders_sum")
         shops.append(row)
 
     def pct(a, b):
         return round((a - b) / b * 100, 1) if b else None
     tot = {k: round(v, 2) for k, v in tot.items()}
-    tot["drr"] = round(tot["ad_spend"] / tot["orders_sum"] * 100, 1) if tot["orders_sum"] else None
+    prev_ok = prev_ok and full
+    if shops and not any((r.get("data") or {}).get("excluded", True) is None for r in shops):  # складывать нечего — это не ноль
+        tot = {k: None for k in tot}
+    tot["drr"] = round(tot["ad_spend"] / tot["orders_sum"] * 100, 1) if tot["orders_sum"] and full and ads_full else None
     tot["avg_check"] = round(tot["orders_sum"] / tot["orders_qty"]) if tot["orders_qty"] else None
     if not profit_known:
         tot["profit"] = None
-    delta = {k: pct(tot[k], prev[k]) for k in ("orders_sum", "orders_qty", "ad_spend")} if prev_ok else {}
+    delta = {k: pct(tot[k], prev[k]) for k in ("orders_sum", "orders_qty", "ad_spend")
+             if k != "ad_spend" or ads_full} if prev_ok else {}
     if prev_ok and tot["drr"] is not None and prev["orders_sum"]:
         delta["drr"] = round(tot["drr"] - prev["ad_spend"] / prev["orders_sum"] * 100, 1)
-    if profit_known and prev_ok:
+    if profit_known and prev_ok and ads_full:
         delta["profit"] = pct(tot["profit"], prev["profit"])
     for r in shops:
         t = r.get("totals") or {}
-        r["share_pct"] = round((t.get("orders_sum") or 0) / tot["orders_sum"] * 100, 1) if tot["orders_sum"] else None
+        r["share_pct"] = round((t.get("orders_sum") or 0) / tot["orders_sum"] * 100, 1) if tot["orders_sum"] and full else None
+    tot["complete"], tot["ads_complete"] = full, ads_full
     return {"days": days, "totals": tot, "delta": delta, "shops": shops,
             "daily": sorted(by_day.values(), key=lambda r: r["day"])}
 
@@ -2076,7 +2143,7 @@ async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depen
     reqs = await _propose_supply(session, seller_id)  # менеджер сразу готовит заявки — на подтверждение
     try:
         text = await advisor.supply_advice(await _supply_plan(session, seller_id, cover),
-                                           memory=await _memory_ctx(session, seller_id), requests=reqs)
+                                           memory=await _memory_ctx(session, seller_id, user), requests=reqs)
     except Exception as e:
         raise HTTPException(502, str(e))
     await _remember(seller_id, "supply", user.login, f"Что, сколько и куда везти (запас на {cover} дней)", text)
@@ -2760,7 +2827,7 @@ async def reject(decision_id: int, session: AsyncSession = Depends(get_session))
 
 
 @app.post("/api/sellers/{seller_id}/advice", dependencies=[Depends(auth)])
-async def advice(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def advice(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     rule = as_dict(await runner.get_rule(session, seller_id))
     its = [as_dict(i) for i in (await session.scalars(
@@ -2768,10 +2835,10 @@ async def advice(seller_id: int, session: AsyncSession = Depends(get_session)):
     decs = [as_dict(d) for d in (await session.scalars(
         select(Decision).where(Decision.seller_id == seller_id, Decision.status == "proposed"))).all()]
     try:
-        text = await advisor.advise(its, decs, rule, memory=await _memory_ctx(session, seller_id))
+        text = await advisor.advise(its, decs, rule, memory=await _memory_ctx(session, seller_id, user))
     except Exception as e:
         raise HTTPException(502, str(e))
-    await _remember(seller_id, "ads", None, "Разбор рекламы: что работает, что сливает бюджет", text)
+    await _remember(seller_id, "ads", user.login, "Разбор рекламы: что работает, что сливает бюджет", text)
     return {"text": text}
 
 
@@ -2866,10 +2933,23 @@ async def sales_digest(seller_id: int, session: AsyncSession = Depends(get_sessi
 
 # ---------- долгая память ИИ-менеджера (не зависит от модели) ----------
 
-async def _memory_ctx(session, seller_id: int) -> dict:
-    notes = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id))).all()]
-    logs = [as_dict(l) for l in (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
-                                                        .order_by(AiLog.id.desc()).limit(memory.MAX_LOG))).all()]
+async def _memory_rows(session, seller_id: int, user, limit: int) -> tuple[list, list]:
+    """Память и журнал ИИ с учётом роли. Руководитель говорит с ИИ о прибыли и себестоимости, поэтому менеджер
+    видит (и его чат получает) только свои разговоры, записи владельца и выводы, не взятые из чужих разговоров."""
+    notes = (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id)
+                                   .order_by(MemoryNote.pinned.desc(), MemoryNote.id.desc()))).all()
+    q = select(AiLog).where(AiLog.seller_id == seller_id)
+    if user is not None and not user.is_owner:
+        q = q.where(AiLog.user == user.login)
+        own = set((await session.scalars(select(AiLog.id).where(AiLog.seller_id == seller_id, AiLog.user == user.login))).all())
+        notes = [n for n in notes if n.log_id is None or n.log_id in own]
+    return notes, (await session.scalars(q.order_by(AiLog.id.desc()).limit(limit))).all()
+
+
+async def _memory_ctx(session, seller_id: int, user=None) -> dict:
+    """user=None — работает сам сервис или руководитель: память целиком."""
+    notes, logs = await _memory_rows(session, seller_id, user, memory.MAX_LOG)
+    notes, logs = [as_dict(n) for n in notes], [as_dict(x) for x in logs]
     return memory.context(notes, logs)
 
 
@@ -2907,12 +2987,9 @@ class NoteIn(BaseModel):
 
 
 @app.get("/api/sellers/{seller_id}/memory", dependencies=[Depends(auth)])
-async def memory_list(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def memory_list(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
-    notes = (await session.scalars(select(MemoryNote).where(MemoryNote.seller_id == seller_id)
-                                   .order_by(MemoryNote.pinned.desc(), MemoryNote.id.desc()))).all()
-    logs = (await session.scalars(select(AiLog).where(AiLog.seller_id == seller_id)
-                                  .order_by(AiLog.id.desc()).limit(50))).all()
+    notes, logs = await _memory_rows(session, seller_id, user, 50)
     return {"notes": [as_dict(n) for n in notes], "log": [as_dict(l) for l in logs], "kinds": memory.KINDS,
             "sources": memory.SOURCES, "log_kinds": memory.KIND_LABELS, "model": memory.model_name()}
 
@@ -3023,7 +3100,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
         digest["finance_30d"] = {"period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
                                  "missing_cost": fin["missing_cost"],
                                  "products": [{k: p[k] for k in keep} for p in fin["products"][:150]]}
-    digest["memory"] = await _memory_ctx(session, seller_id)
+    digest["memory"] = await _memory_ctx(session, seller_id, user)
     try:
         text = await manager.reply(digest, body.messages)
     except Exception as e:
