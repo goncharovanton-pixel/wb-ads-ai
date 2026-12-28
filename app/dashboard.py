@@ -51,7 +51,8 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
     cur_days = _days(today - timedelta(days=n - 1), n)
     prev_days = _days(today - timedelta(days=2 * n - 1), n)
     want = set(cur_days) | set(prev_days)
-    by_day = {d: {m: 0.0 for m in METRICS} | {"covered_sales": 0.0} for d in want}
+    by_day = {d: {m: 0.0 for m in METRICS} | {"covered_sales": 0.0, "ads_no_margin": 0.0, "uncovered_sales": 0.0}
+              for d in want}
     for r in sales:
         d = by_day.get(r["day"])
         if d is None:
@@ -64,6 +65,8 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         if m is not None:
             d["profit"] += ((r.get("sales_qty") or 0) - (r.get("returns_qty") or 0)) * m
             d["covered_sales"] += r.get("sales_sum") or 0
+        else:
+            d["uncovered_sales"] += r.get("sales_sum") or 0
     for a in ads:
         d = by_day.get(a["day"])
         if d is None:
@@ -72,8 +75,9 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         d["ad_views"] += a.get("views") or 0
         d["ad_clicks"] += a.get("clicks") or 0
         d["ad_orders"] += a.get("orders") or 0
-        if margins.get(a["nm_id"]) is not None:
-            d["profit"] -= a.get("spend") or 0
+        d["profit"] -= a.get("spend") or 0  # расход известен всегда: учитываем ровно один раз, даже без маржи товара
+        if margins.get(a["nm_id"]) is None:
+            d["ads_no_margin"] += a.get("spend") or 0  # доход этого товара неизвестен — итог неполный
     for f in funnel or []:
         d = by_day.get(f["day"])
         if d is None:
@@ -121,6 +125,7 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
     if tc["funnel_days"] < n:  # в текущем периоде воронка есть не за все дни — суммы не сравнимы
         tc["funnel_partial"] = True
     covered = sum(by_day[d]["covered_sales"] for d in cur_days)
+    ads_no_margin = round(sum(by_day[d]["ads_no_margin"] for d in cur_days), 2)
     delta = {k: _pct(tc.get(k), tp.get(k)) for k in
              ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "ad_spend", "profit", "avg_check", "cpc",
               "open_count", "cart_count", "returns_qty", "cancels")}
@@ -128,7 +133,10 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         delta[k] = round(tc[k] - tp[k], 1) if tc.get(k) is not None and tp.get(k) is not None else None
     return {"days": n, "from": cur_days[0], "to": cur_days[-1], "current": cur, "previous": prev,
             "totals": tc, "prev_totals": tp, "delta": delta,
-            "profit_coverage_pct": round(covered / tc["sales_sum"] * 100, 0) if tc["sales_sum"] else None}
+            "profit_coverage_pct": round(covered / tc["sales_sum"] * 100, 0) if tc["sales_sum"] else None,
+            # расход на товары с неизвестной маржой вычтен, но их доход неизвестен: прибыль — лишь известная часть
+            "profit_incomplete": bool(ads_no_margin) or covered < tc["sales_sum"],
+            "ad_spend_unknown_margin": ads_no_margin}
 
 
 def revenue_structure(totals: dict, shop_costs: dict) -> dict:
@@ -169,7 +177,8 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
         return rows.setdefault(nm, {"nm_id": nm, "orders_qty": 0, "orders_sum": 0.0, "prev_orders_sum": 0.0,
                                     "sales_qty": 0, "returns_qty": 0, "buyer_sum": 0.0, "price_sum": 0.0,
                                     "ad_spend": 0.0, "ad_orders": 0, "open_count": 0, "cart_count": 0,
-                                    "funnel_orders": 0, "profit": 0.0, "profit_known": False, "orders_30": 0})
+                                    "funnel_orders": 0, "profit": 0.0, "profit_known": False, "profit_partial": False,
+                                    "orders_30": 0})
     inside = lambda day, span: span[0] <= day <= span[1]
     for r in sales:
         if inside(r["day"], cur):
@@ -190,8 +199,8 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
             x = row(a["nm_id"])
             x["ad_spend"] += a.get("spend") or 0
             x["ad_orders"] += a.get("orders") or 0
-            if margins.get(a["nm_id"]) is not None:
-                x["profit"] -= a.get("spend") or 0
+            x["profit"] -= a.get("spend") or 0  # как на общем экране: расход один раз, без зависимости от маржи
+            x["profit_partial"] = x["profit_partial"] or margins.get(a["nm_id"]) is None
     for f in funnel:
         if inside(f["day"], cur):
             x = row(f["nm_id"])
@@ -218,7 +227,9 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
             "order_conv": _ratio(x["funnel_orders"], x["cart_count"]),
             "ad_spend": round(x["ad_spend"], 2), "ad_orders": x["ad_orders"],
             "drr": _ratio(x["ad_spend"], x["orders_sum"]),
-            "profit": round(x["profit"], 2) if x["profit_known"] else None,
+            "profit": round(x["profit"], 2) if (x["profit_known"] or x["ad_spend"]) else None,
+            # доход неизвестен (нет маржи), известен только расход на рекламу: число — известная часть, не итог
+            "profit_partial": bool(x["profit_partial"] or (x["ad_spend"] and not x["profit_known"])),
             "stock": qty, "stock_wb": st.get("wb_quantity"), "stock_mp": st.get("mp_quantity"),
             "days_left": round(qty / per_day, 1) if qty is not None and per_day > 0 else None,
         })

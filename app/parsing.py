@@ -296,3 +296,24 @@ def ad_days(payload: Any) -> dict[tuple[int, str], dict]:
                         for k, src in AD_DAY_FIELDS.items():
                             x[k] += nm.get(src) or 0
     return out
+
+
+def ad_campaign_days(payload: Any) -> dict[tuple[int, int, str], dict]:
+    """Ответ /adv/v3/fullstats -> {(advert_id, nm_id, день): {spend, views, clicks, orders, atbs, order_sum}}.
+    Только то, что реально пришло: кампании и дни, которых нет в ответе, в результат не попадают."""
+    out: dict[tuple[int, int, str], dict] = {}
+    for adv in payload or []:
+        aid = adv.get("advertId")
+        if aid is None:
+            continue
+        for day in adv.get("days") or []:
+            d = str(day.get("date") or "")[:10]
+            if len(d) != 10:
+                continue
+            for app in day.get("apps") or []:
+                for nm in app.get("nms") or app.get("nm") or []:
+                    if nm.get("nmId") is not None:
+                        x = out.setdefault((int(aid), nm["nmId"], d), {k: 0 for k in AD_DAY_FIELDS})
+                        for k, src in AD_DAY_FIELDS.items():
+                            x[k] += nm.get(src) or 0
+    return out

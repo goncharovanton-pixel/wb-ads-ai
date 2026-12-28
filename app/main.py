@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import notify, reports
 from .cap_migration import migrate_cap_pauses
+from .ad_history import snapshot_legacy_ad_days
 from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
 from .auth import ROLES, Principal, check_password, hash_password, login_blocked, login_failed, login_ok, make_token, read_token
 from . import clusters as cl
@@ -120,6 +121,7 @@ def _ensure_columns(conn):
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
     # cap_pauses: старые записи → ambiguous (остановку сервисом не доказать), дубли схлопываются с архивом, затем уникальность
     migrate_cap_pauses(conn)
+    snapshot_legacy_ad_days(conn)  # старые агрегаты рекламы → снимок для истории по кампаниям
 
 
 @asynccontextmanager

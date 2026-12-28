@@ -528,6 +528,40 @@ class AdDay(Base):
     order_sum: Mapped[float] = mapped_column(Float, default=0.0)
 
 
+class AdCampaignDay(Base):
+    """История рекламы по кампании, товару и дню. Не зависит от статуса кампании (9 → 7 не стирает вчерашнее):
+    обновляется только теми ключами, что пришли в ответе WB; отсутствие кампании в ответе ничего не обнуляет."""
+    __tablename__ = "ad_campaign_days"
+    __table_args__ = (UniqueConstraint("seller_id", "advert_id", "nm_id", "day", name="uq_ad_campaign_day"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    spend: Mapped[float] = mapped_column(Float, default=0.0)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    orders: Mapped[int] = mapped_column(Integer, default=0)
+    atbs: Mapped[int] = mapped_column(Integer, default=0)
+    order_sum: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class AdLegacyDay(Base):
+    """Снимок старых агрегатов ad_days на момент перехода к истории по кампаниям (для остатка и отката)."""
+    __tablename__ = "ad_days_legacy"
+    __table_args__ = (UniqueConstraint("seller_id", "nm_id", "day", name="uq_ad_legacy_day"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(Integer, index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    spend: Mapped[float] = mapped_column(Float, default=0.0)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    orders: Mapped[int] = mapped_column(Integer, default=0)
+    atbs: Mapped[int] = mapped_column(Integer, default=0)
+    order_sum: Mapped[float] = mapped_column(Float, default=0.0)
+
+
 class FunnelDay(Base):
     """Воронка карточки за день (API «Аналитика», sales-funnel): переходы, корзины, заказы, выкупы.
     WB отдаёт не больше 7 дней назад, поэтому история копится с начала сбора."""

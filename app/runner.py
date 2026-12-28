@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from . import dayspend
+from . import ad_history, dayspend
 from . import engine as eng
 from . import parsing
 from .bidcheck import check_bid
@@ -126,10 +126,8 @@ async def sync_seller(session, seller: Seller) -> int:
         history_begin = end - timedelta(days=AD_HISTORY_DAYS - 1)  # 30 дней — для прибыли за месяц
         raw = await client.fullstats(advert_ids, min(begin, history_begin).isoformat(), end.isoformat())
         stats = parsing.fullstats(raw, today=end.isoformat(), since=begin.isoformat())
-        await session.execute(delete(AdDay).where(AdDay.seller_id == seller.id,
-                                                  AdDay.day >= min(begin, history_begin).isoformat()))
-        for (nm_id, day), x in parsing.ad_days(raw).items():
-            session.add(AdDay(seller_id=seller.id, nm_id=nm_id, day=day, **x))
+        # история по кампании/товару/дню: только upsert пришедших ключей — неполный ответ и смена статуса 9 → 7 не обнуляют
+        await ad_history.import_campaign_days(session, seller.id, parsing.ad_campaign_days(raw))
 
     old_items = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
     old_bids = {(i.advert_id, i.nm_id, i.placement): i.bid for i in old_items}
