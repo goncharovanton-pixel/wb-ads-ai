@@ -250,7 +250,7 @@ def test_empty_cabinet_and_connection_wizard(browser, base):
         p.click("[data-submit]")
         p.wait_for_selector(".steps2")
         body = p.inner_text("#view")
-        assert "Доступ проверен" in body and "Данных пока не будет" in body and posts[0]["api_key"] == "synthetic-key-000000"
+        assert "Доступ проверен" in body and "Первые данные загружаются" in body and "последние две недели" in body and posts[0]["api_key"] == "synthetic-key-000000"
         assert "synthetic-key" not in p.content() and "synthetic-key" not in p.evaluate("JSON.stringify(localStorage) + location.href")
 
 
@@ -306,3 +306,35 @@ def test_tens_of_millions_and_long_names(browser, big, size):
         assert p.evaluate("(() => { const e = document.querySelector('#sumTotal'); return e.scrollWidth <= e.clientWidth; })()") and b["x"] >= card["x"]
         p.evaluate("document.querySelectorAll('#view details').forEach(d => d.open = true)")
         assert t.overflow() <= 0
+
+
+@pytest.fixture(scope="module")
+def ozon(tmp_path_factory):
+    p, url = _serve(tmp_path_factory.mktemp("ozon"), "ozon")
+    yield url
+    p.kill()
+
+
+@pytest.mark.parametrize("size", [(375, 667), (1440, 900)])
+def test_ozon_shop_after_loading(browser, ozon, size):
+    """Заказы Ozon видны, а то, чего сервис не загружает, — словами, не нулями; ссылок и подписей WB в магазине нет."""
+    shots = os.environ.get("SHOTS")
+    with Tab(browser, ozon, size) as t:
+        p = t.go("#/?days=14", "#sumTotal")
+        card = p.locator("details.shop[data-shop='2']")
+        if card.get_attribute("open") is None:
+            card.locator("summary").click()
+        text = card.inner_text()
+        assert "369" in text and "Пока не загружается" in text and "без цены" not in text and t.overflow() <= 0  # себестоимость указана
+        if shots:
+            card.screenshot(path=f"{shots}/home-{size[0]}.png")
+        for hash_, words in (("#/shop/2?days=14", ("выкупы Ozon сервис не загружает", "на Ozon", "Ozon отдаёт остатки без цены", "На Ozon")),
+                             ("#/shop/2/sales", ("SKU Ozon", "Выкупы, возвраты и рекламу Ozon")), ("#/shop/2/product/201", ("открыть на Ozon",))):
+            p = t.go(hash_)
+            p.wait_for_function("w => document.querySelector('#view').innerText.toLowerCase().includes(w.toLowerCase())", arg=words[0])
+            body = p.inner_text("#view")
+            assert all(w.lower() in body.lower() for w in words), (hash_, words)
+            assert p.locator("#view a[href*='wildberries.ru']").count() == 0 and "финотчёту WB" not in body and "Штрафы\n0" not in body and "Реклама за окно, ₽\n0" not in body
+            assert t.overflow() <= 0, hash_
+            if shots:
+                p.screenshot(path=f"{shots}/{hash_.strip('#/').replace('/', '-').split('?')[0]}-{size[0]}.png", full_page=True)

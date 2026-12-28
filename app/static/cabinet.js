@@ -274,7 +274,7 @@ function shopCard(x, open) {
       <div class="mini">${mini.map(([k, l, u]) => `<div><span>${l}</span><b>${s[k].value == null ? "—" : (s[k].state === "partial" && k !== "profit" ? "от " : "") + mval(s[k], u, ["orders", "ads"].includes(k) ? x.currency : "RUB")}</b></div>`).join("")}</div></summary>
     <div class="metrics">${METRICS.map((m) => metric(m, x)).join("")}</div>
     <div class="tasks"><a class="lk" href="${withPeriod(`#/shop/${x.id}`)}">Сводка магазина</a>${TASKS[x.platform].map(([l, p]) => `<a class="lk" href="${withPeriod(`#/shop/${x.id}${p}`)}">${l}</a>`).join("")}${isOwner() ? `<a class="lk" href="${withPeriod(`#/shop/${x.id}/finance`)}">Финансы</a>` : ""}</div>
-    ${x.platform === "ozon" ? '<p class="sub" style="padding:0 16px 14px">Реклама, цены, поставки и отзывы Ozon в сервисе пока не поддерживаются.</p>' : ""}</details>`;
+    ${x.platform === "ozon" ? '<p class="sub" style="padding:0 16px 14px">Загружаются заказы и остатки. Выкупы, выплаты, реклама, цены, поставки и отзывы Ozon в сервисе пока не поддерживаются.</p>' : ""}</details>`;
 }
 const openShops = new Set();
 function shopsCard(h) {
@@ -362,7 +362,7 @@ function viewAdd() {
       ${field("stoken", "API-токен", where(["В кабинете WB нажмите на название организации и откройте «Интеграции по API»", "Нажмите «+ Создать токен», вкладка «Для интеграции вручную»", `Выберите ${own ? "персональный" : "базовый"} тип, отметьте категории из таблицы выше и «Только чтение»`, "Нажмите «Создать», затем «Скопировать и закрыть». Второй раз WB токен не покажет"], "eyJhbGciOi…пример…не-настоящий", HELP.wb), 'type="password" autocomplete="new-password"')}
       ${field("sname", "Название в сервисе", "", 'autocomplete="off"', "Необязательно: возьмём из WB")}
       <div class="row"><button type="submit" data-submit>Проверить и добавить</button></div></form></section>`;
-  const oz = `<section><h2>Ключ Ozon Seller</h2><p style="margin:0">Нужны два значения из одного раздела кабинета. Сейчас сервис проверяет доступ и хранит ключ зашифрованным; загрузка заказов Ozon ещё не подключена, поэтому цифр по магазину пока не будет.</p></section>
+  const oz = `<section><h2>Ключ Ozon Seller</h2><p style="margin:0">Нужны два значения из одного раздела кабинета. Сервис загрузит заказы и остатки, ключ хранится зашифрованным и нужен только для чтения. Имена, адреса и телефоны покупателей сервис не сохраняет.</p></section>
     <section><form id="addForm" class="wizard" style="margin:0;max-width:none" novalidate>
       ${field("oclient", "Client ID продавца", where(["В правом верхнем углу кабинета Ozon нажмите на значок профиля → «Настройки»", "Откройте вкладку Seller API", "Скопируйте число Client ID"], "1000001", HELP.oz), 'inputmode="numeric" autocomplete="off"')}
       ${field("okey", "API-ключ", where(["«Настройки» → Seller API → раздел «API интеграции»", "Нажмите «Сгенерировать ключ», введите название и цель", "Выберите роль только для чтения (в списке ролей — read only)", "Нажмите «Сгенерировать» и скопируйте ключ: он показывается один раз"], "00000000-aaaa-bbbb-cccc-000000000000", HELP.oz), 'type="password" autocomplete="new-password"', "Ключи, созданные после 3 сентября 2026, действуют 3 месяца")}
@@ -401,7 +401,7 @@ function addResult() {
   view.innerHTML = `<div class="wizard"><section><h1 style="font-size:22px">«${esc(r.name)}» добавлен</h1><ol class="steps2" style="margin-top:16px">
       <li><span class="n ok">✓</span><div><b>Доступ проверен</b><div class="mute">${names.map(esc).join(" · ")}</div></div></li>
       ${r.perf_error ? `<li><span class="n fail">!</span><div><b>Реклама не подключена</b><div class="mute">${esc(r.perf_error)}</div></div></li>` : ""}
-      <li><span class="n">2</span><div><b>${r.platform === "wb" ? "Первые данные загружаются" : "Данных пока не будет"}</b><div class="mute">${r.platform === "wb" ? "Обычно до часа: WB ограничивает частоту запросов. Страницу можно закрыть, загрузка продолжится на сервере." : "Загрузка заказов Ozon в сервисе ещё не подключена. Это ограничение сервиса, с вашим ключом всё в порядке."}</div></div></li></ol>
+      <li><span class="n">2</span><div><b>Первые данные загружаются</b><div class="mute">${r.platform === "wb" ? "Обычно до часа: WB ограничивает частоту запросов. Страницу можно закрыть, загрузка продолжится на сервере." : "Сначала появятся заказы за последние две недели и остатки, затем история за полгода. Страницу можно закрыть, загрузка продолжится на сервере."}</div></div></li></ol>
       ${st.issues.length ? `<ul style="margin:14px 0 0;padding-left:20px">${st.issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}
       <div class="row" style="margin-top:18px"><a class="lk main" href="#/">На главную</a><button class="plain" data-action="wiz-again">Добавить ещё</button></div></section></div>`;
 }

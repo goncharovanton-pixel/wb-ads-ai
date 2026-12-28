@@ -139,6 +139,15 @@ async def edit(fn):
         return r
 
 
+async def as_loaded(s):
+    """Магазин Ozon в том виде, в каком его оставляет загрузка: заказы и остатки есть, выкупов и цен остатков нет."""
+    from sqlalchemy import update
+
+    from app.models import SaleDay, Stock
+    await s.execute(update(SaleDay).where(SaleDay.seller_id == 2).values(sales_qty=0, sales_sum=0, returns_qty=0, buyer_sum=0, subject=None))
+    await s.execute(update(Stock).where(Stock.seller_id == 2).values(balance_sum=None, subject=None))
+
+
 def serve(port: int):
     """Стенд для браузерных проверок: база во временной папке, фоновые циклы не запускаются, сеть закрыта."""
     import asyncio
@@ -146,6 +155,8 @@ def serve(port: int):
     import uvicorn
     block_network()
     asyncio.run(seed(big="big" in sys.argv))
+    if "ozon" in sys.argv:
+        asyncio.run(edit(as_loaded))
     from app import db
     asyncio.run(db.engine.dispose())
     import app.main as m

@@ -492,13 +492,18 @@ async def run_all():
 
 async def run_seller(sid: int):
     """Полный проход по одному кабинету (плановый цикл и первая загрузка нового кабинета)."""
+    async with Session() as session:  # Ozon — вне LOCK: долгая первая загрузка не должна задерживать ставки WB
+        seller = await session.get(Seller, sid)
+        if seller is not None and seller.platform == "ozon":
+            from . import ozon_runner
+            try:
+                await ozon_runner.run_seller(session, seller)
+            except Exception:  # сбой одного кабинета не роняет проход по остальным
+                log.exception("Ozon, seller %s", sid)
+            return
     async with LOCK, Session() as session:
         seller = await session.get(Seller, sid)
         if seller is None:
-            return
-        if seller.platform == "ozon":
-            from . import ozon_runner
-            await ozon_runner.run_seller(session, seller)
             return
         try:
             ads_error = None

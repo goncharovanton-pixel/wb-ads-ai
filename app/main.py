@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from . import notify, reports
 from .ad_history import snapshot_legacy_ad_days
 from .cap_migration import migrate_cap_pauses
-from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, coverage, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
+from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, coverage, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales as sales_logic, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
 from .auth import ROLES, Principal, check_password, hash_password, login_blocked, login_failed, login_ok, make_token, read_token
 from . import clusters as cl
 from . import engine as eng
@@ -737,15 +737,18 @@ async def add_seller(body: SellerIn, user: Principal = Depends(owner), session: 
     await session.flush()
     await audit(session, user, "Кабинет добавлен", seller.name, seller.id)
     await session.commit()
-    sid = seller.id
+    _first_sync(seller.id)
+    return {**seller_out(seller, user), "scopes": _scopes_out(res), "connection": _connection_out(seller)}
 
-    async def first_sync():
+
+def _first_sync(sid: int) -> None:
+    """Первая загрузка нового кабинета в фоне: ответ на подключение её не ждёт."""
+    async def run():
         try:
             await runner.run_seller(sid)
         except Exception:
             log.exception("первая загрузка кабинета %s", sid)
-    _bulk_tasks[-sid] = asyncio.create_task(first_sync())
-    return {**seller_out(seller, user), "scopes": _scopes_out(res), "connection": _connection_out(seller)}
+    _bulk_tasks[-sid] = asyncio.create_task(run())
 
 
 class OzonIn(BaseModel):
@@ -795,6 +798,7 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
     await session.flush()
     await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
     await session.commit()
+    _first_sync(seller.id)
     return {**seller_out(seller, user), "check": {"seller": info, "performance": perf, "performance_error": perf_error}, "connection": _connection_out(seller)}
 
 
@@ -1127,8 +1131,6 @@ def connection_status(seller: Seller) -> dict:
             issues.append("Реклама Ozon не подключена: добавьте ключ Performance API")
         elif sc.get("performance") is False:
             bump("warn"); issues.append("Ozon не принимает ключ Performance API (реклама)")
-        if sc.get("seller") and seller.last_sync is None:
-            issues.append("Ключ принят. Загрузка заказов Ozon ещё не подключена — цифр по этому магазину пока нет")
     else:
         if sc and all(v is False for v in sc.values()):
             bump("error"); issues.append("WB не принимает токен — замените его")
@@ -1148,15 +1150,17 @@ def connection_status(seller: Seller) -> dict:
     if seller.halted:
         bump("warn"); issues.append("Включён стоп-кран: сервис ничего не отправляет на площадку")
     err = seller.last_error or ""
-    if err:
+    if err and seller.platform == "ozon":
+        from . import notices
+        n = notices.from_error(err, "ozon")
+        bump("error" if n["level"] == "error" else "warn"); issues.append(f"{n['section']}: {n['text']}")
+    elif err:
         if "ограничил" in err or "лимит" in err.lower():
             bump("warn"); issues.append("Площадка временно ограничила запросы — данные обновятся сами")
         else:
             bump("error"); issues.append("Ошибка обновления: " + err[:200])
     if seller.last_sync is None and level == "ok":
         level = "loading"
-    if seller.platform == "ozon" and level == "loading":
-        return {"level": level, "text": "Ключ принят, данных пока нет", "issues": issues}
     text = {"ok": "Подключён, работает", "loading": "Подключён, данные загружаются", "warn": "Подключён, есть замечания",
             "error": "Требует внимания"}[level]
     return {"level": level, "text": text, "issues": issues}
@@ -1183,8 +1187,8 @@ async def notifications(user: Principal = Depends(auth), session: AsyncSession =
             except Exception:
                 pass
         covered = {i["section"] for i in items}
-        if x.last_error:
-            n = notices.from_error(x.last_error)
+        if x.last_error and x.platform == "wb":  # у Ozon тот же текст уже в замечаниях подключения
+            n = notices.from_error(x.last_error, x.platform)
             if not (n["section"] in covered or (n["level"] != "error" and "ограничил" in x.last_error and items)):
                 items.append(n)
         st = connection_status(x)
@@ -1256,7 +1260,7 @@ async def delete_seller(seller_id: int, user: Principal = Depends(owner), sessio
         if "seller_id" in table.c and table.name != "sellers":
             await session.execute(table.delete().where(table.c.seller_id == seller_id))
     # SQLite отдаёт освободившийся номер следующему кабинету: отметки загрузки не должны достаться ему
-    await session.execute(delete(AppSetting).where(AppSetting.key.in_((f"sales_full:{seller_id}", f"ads_history:{seller_id}"))))
+    await session.execute(delete(AppSetting).where(AppSetting.key.in_((f"sales_full:{seller_id}", f"ads_history:{seller_id}", f"ozon_orders:{seller_id}"))))
     await audit(session, user, "Кабинет удалён", seller.name)
     await session.delete(seller)
     await session.commit()
@@ -1275,12 +1279,13 @@ async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Собрать данные из кабинета и пересчитать ставки прямо сейчас."""
     seller = await seller_or_404(seller_id, session)
     if seller.platform == "ozon":  # свой путь: ключ Ozon в WB не уходит
-        await refresh_connection(seller)
-        await session.commit()
-        st = connection_status(seller)
-        return {"rows": 0, "decisions": 0, "clusters": 0, "cluster_actions": 0, "cluster_error": None, "sales_rows": 0,
-                "sales_error": None, "finance_rows": 0, "finance_error": None, "platform": "ozon",
-                "message": "; ".join(st["issues"]) or st["text"]}
+        from . import notices, ozon_runner
+        r = await ozon_runner.run_seller(session, seller)
+        bad = [notices.from_error(e, "ozon") for e in (r["orders_error"], r["stock_error"]) if e]
+        msg = ("Загрузка по этому магазину уже идёт — цифры появятся сами" if r["busy"] else
+               " ".join(dict.fromkeys(f"{n['section']}: {n['text']}" for n in bad)) or "Заказы и остатки Ozon обновлены")
+        return {"rows": 0, "decisions": 0, "clusters": 0, "cluster_actions": 0, "cluster_error": None, "sales_rows": r["rows"],
+                "sales_error": r["orders_error"], "finance_rows": 0, "finance_error": None, "platform": "ozon", "message": msg}
     async with runner.LOCK:  # не пересекаться с плановыми циклами
         try:
             rows = await runner.sync_seller(session, seller)
@@ -1496,7 +1501,7 @@ def _compare_day(text_: Optional[str]) -> Optional[date]:
 async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depends(auth),
                          session: AsyncSession = Depends(get_session), compare_from: Optional[str] = None):
     """Главный экран: показатели по дням, сравнение с прошлым периодом, куда уходит выручка, проблемы."""
-    await seller_or_404(seller_id, session)
+    x = await seller_or_404(seller_id, session)
     days = days if days in dashboard.PERIODS else 7
     sale_rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()
     sales = [{"nm_id": r.nm_id, "day": r.day, "orders_qty": r.orders_qty, "orders_sum": r.orders_sum,
@@ -1551,7 +1556,9 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
     out["stock"] = {"total": sum(s["quantity"] or 0 for s in stocks.values()),
                     "wb": sum(s["wb_quantity"] or 0 for s in stocks.values()),
                     "mp": sum(s["mp_quantity"] or 0 for s in stocks.values()),
-                    "retail_value": round(sum(s["balance_sum"] or 0 for s in stocks.values()), 2),
+                    # Ozon отдаёт остатки без цены: стоимость неизвестна, а не ноль
+                    "retail_value": None if x.platform == "ozon" and stocks and all(s["balance_sum"] is None for s in stocks.values())
+                    else round(sum(s["balance_sum"] or 0 for s in stocks.values()), 2),
                     "cost_value": None}
     if user.is_owner:  # капитализация по себестоимости — только где она указана
         priced = {p.nm_id: p.cost_price for p in products if p.cost_price is not None}
@@ -1573,6 +1580,8 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
           "orders_qty_7": p["orders_qty_7"]}
          for p in digest["products"] if p.get("days_left") is not None and p["days_left"] < 14 and p.get("orders_qty_7")],
         key=lambda p: p["days_left"])[:8]
+    if not sales_logic.buyouts_loaded(x.platform, sale_rows):
+        dashboard.hide_buyouts(out)
     if not user.is_owner:
         for k in ("current", "previous"):
             for r in out[k]:
