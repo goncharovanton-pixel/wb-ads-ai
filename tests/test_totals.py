@@ -50,6 +50,8 @@ def test_gap_in_current_period_gives_no_false_drop():
     r = build([sale(1, d) for d in CUR[:5] + PREV], [], {}, sales_known=known)
     assert r["totals"]["orders_sum"] == 5000 and r["totals"]["known_days"] == 5
     assert r["delta"]["orders_sum"] is None and r["current"][-1]["orders_sum"] is None
+    r = build([sale(1, d) for d in CUR[:5]], [{"nm_id": 1, "day": d, "spend": 100} for d in CUR], {}, sales_known=known)
+    assert r["totals"]["ad_spend"] == 700 and r["totals"]["drr"] is None  # 700 / 5000 завысило бы долю
 
 
 def test_missing_ads_hide_drr_but_not_orders():

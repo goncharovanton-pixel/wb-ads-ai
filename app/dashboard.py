@@ -129,10 +129,10 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         t["ads_known"] = all(r["ads_known"] for r in rows)
         t["known"] = all(r["known"] for r in rows)
         t["known_days"], t["ads_days"] = sum(r["known"] for r in rows), sum(r["ads_known"] for r in rows)
-        if not t["ads_known"]:  # часть расхода неизвестна: доля от заказов была бы заниженной
+        if not (t["ads_known"] and t["known"]):  # без части расхода доля занижена, без части заказов — завышена
             t["drr"] = None
         if not t["ads_days"]:
-            for m in (*AD_METRICS, "ctr", "cpc"):
+            for m in (*AD_METRICS, "ctr", "cpc", "profit"):  # без расхода на рекламу прибыль не посчитать
                 t[m] = None
         if not t["known_days"]:  # не загружено ни одного дня — это не нулевая выручка
             for m in METRICS:
