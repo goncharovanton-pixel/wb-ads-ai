@@ -240,3 +240,61 @@ def test_rounding_whole_units_and_cents():
     r = compare.reverse({**S259, "orders_per_day": 0.7}, 5000, 10, 500)
     c = r["max_cost"]
     assert c is None or (round(c, 2) == c and _month_profit(c, 5000, 10, {"orders_per_day": 0.7}) >= 500)
+
+
+# --- СПП и цена покупателя (agents-hq#253/#259 п.2) ---
+def _e(spp=None, **kw):
+    r = compare.evaluate({**COMMON}, {"name": "x", "price": 2000, "cost": 500, **({"spp": spp} if spp is not None else {}), **kw}, 100_000, 30, 0, {})
+    return r
+
+
+def test_spp_direct_examples():
+    assert _e(20)["buyer_price"] == 1600
+    assert _e(10)["buyer_price"] == 1800
+
+
+def test_spp_does_not_change_seller_profit():
+    assert _e(20)["profit_per_buyout"] == _e(10)["profit_per_buyout"] == _e()["profit_per_buyout"]
+
+
+def test_unknown_vs_zero():
+    u, z = _e(), _e(0)
+    assert u["spp"]["spp_known"] is False and u["buyer_price"] is None and "не обещаем" in u["spp"]["note"]
+    assert z["spp"]["spp_known"] is True and z["buyer_price"] == 2000
+
+
+def test_reverse_buyer_price():
+    r = _e(10, price_mode="buyer", buyer_price=1600)
+    assert r["seller_price"] == 1777.78 and r["buyer_price"] == 1600
+    assert r["profit_per_buyout"] != _e(10)["profit_per_buyout"]
+
+
+def test_buyer_mode_needs_spp_and_price():
+    assert _e(price_mode="buyer", buyer_price=1600)["status"] == "no_data"
+    assert _e(10, price_mode="buyer")["status"] == "no_data"
+
+
+@pytest.mark.parametrize("bad", [-1, 100, 150, "abc"])
+def test_invalid_spp(bad):
+    assert _e(bad)["status"] == "no_data"
+
+
+def test_leader_changes_on_one_showcase_price():
+    items = [{"name": "A", "cost": 300, "spp": 10}, {"name": "B", "cost": 300, "spp": 30}]
+    common = {"price_mode": "buyer", "buyer_price": 1400}
+    r = run(items, common=common)
+    prices = {x["name"]: x["seller_price"] for x in r["items"]}
+    assert prices["A"] == 1555.56 and prices["B"] == 2000.0 and r["verdict"]["leader"] == "B"
+    r2 = run([{**items[0], "spp": 30}, {**items[1], "spp": 10}], common=common)
+    assert r2["verdict"]["leader"] == "A"
+
+
+def test_item_isolation_of_spp():
+    r = run([{"name": "A", "price": 1000, "cost": 100, "spp": 20}, {"name": "B", "price": 1000, "cost": 100}])
+    a, b = {x["name"]: x for x in r["items"]}["A"], {x["name"]: x for x in r["items"]}["B"]
+    assert a["buyer_price"] == 800 and b["buyer_price"] is None
+
+
+def test_home_links_to_compare_one_click():
+    js = open("app/static/cabinet.js", encoding="utf-8").read()
+    assert js.count('href="/compare"') >= 2     # главная и боковое меню

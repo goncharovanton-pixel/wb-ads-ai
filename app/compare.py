@@ -129,16 +129,53 @@ def shipping_total(shipments: float, buyout_pct: float, fwd: float, rev: float) 
             "per_buyout": total / bought if bought else None}
 
 
+def apply_spp(s: dict) -> tuple[dict, dict]:
+    """СПП (скидка WB за счёт площадки). «Не задана» и 0 % — разные вещи.
+    Режим seller (по умолчанию): цена продавца P после его скидок задана, цена покупателя ≈ P × (1 − s/100).
+    Режим buyer: задана цена покупателя B → цена продавца P = B / (1 − s/100). Без СПП в этом режиме не считаем.
+    Выручка продавца — это P; СПП из неё второй раз не вычитается. Кошелёк WB и личные условия сюда не входят."""
+    info: dict = {"mode": s.get("price_mode") or "seller", "spp_known": False, "spp": None, "buyer_price": None,
+                  "note": "Цена покупателя ориентировочная: не включает WB Кошелёк и персональные условия, с чеком может не совпасть."}
+    raw = s.get("spp")
+    spp = num(raw) if raw not in (None, "") else None
+    if raw not in (None, "") and spp is None:
+        return s, {**info, "error": "СПП должна быть числом"}
+    if spp is not None and not (0 <= spp < 100):
+        return s, {**info, "error": "СПП должна быть от 0 до 99,99 %"}
+    info["spp_known"], info["spp"] = spp is not None, spp
+    if info["mode"] == "buyer":
+        bp = num(s.get("buyer_price"))
+        if bp is None or bp <= 0:
+            return s, {**info, "error": "Укажите цену покупателя больше нуля", "missing": "buyer_price"}
+        if spp is None:
+            return s, {**info, "error": "Для расчёта от цены покупателя нужна СПП (0 % — только если известно, что скидки нет)", "missing": "spp"}
+        seller = round(bp / (1 - spp / 100), 2)
+        info["buyer_price"] = bp
+        return {**s, "price": seller}, info
+    price = num(s.get("price"))
+    if spp is not None and price is not None and price > 0:
+        info["buyer_price"] = round(price * (1 - spp / 100), 2)
+    elif spp is None:
+        info["note"] = "СПП неизвестна: расчёт от цены продавца, цену на витрине не обещаем."
+    return s, info
+
+
 def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target: float, stress: dict) -> dict:
     """Один товар: расчёт, спрос, ограничение бюджетом, стресс, предел рекламы, безубыточная цена, обратная задача."""
     s = _settings(common, item)
     name = item.get("name") or "Без названия"
+    s, spp_info = apply_spp(s)
+    if spp_info.get("error"):
+        return {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "no_data", "warnings": [],
+                "missing": [spp_info["error"]], "missing_keys": [spp_info.get("missing", "spp")], "spp": spp_info,
+                "note": "Некорректные данные по цене или СПП — не считаем."}
     base = economics(s)
     if s.get("fx_error"):
         return {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "no_data", "warnings": [],
                 "missing": ["курс валюты (" + s["fx_error"] + ")"], "missing_keys": ["fx"],
                 "note": "Тариф и расчёт в разных валютах без курса — не считаем."}
-    out: dict = {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "ok", "warnings": []}
+    out: dict = {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "ok", "warnings": [],
+                 "seller_price": num(s.get("price")), "spp": spp_info, "buyer_price": spp_info["buyer_price"]}
     if base["blocked"]:
         out.update(status="no_data", missing=[CRITICAL[k] for k in base["missing"]], missing_keys=base["missing"],
                    note="Не хватает критичных данных — рекомендацию не даём, ноль и чужие ставки не подставляем.")
