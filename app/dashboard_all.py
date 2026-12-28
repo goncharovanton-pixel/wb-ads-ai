@@ -57,7 +57,7 @@ def usable(shop: dict, d: dict) -> Optional[str]:
     """Почему магазин нельзя сложить с остальными (None — можно)."""
     if shop.get("currency") not in (None, "RUB"):
         return f"заказы в {shop['currency']}: с рублями не складываем"
-    if not d or not d.get("current"):
+    if not d or not d.get("totals"):
         return "сводка не собрана"
     if d["totals"].get("orders_sum") is None:
         return "заказы ещё не загружены"

@@ -1624,6 +1624,15 @@ async def summary_dashboard(days: int = 7, user: Principal = Depends(auth), sess
 
 @app.get("/api/summary")
 async def summary(days: int = 7, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
+    """Все магазины аккаунта. Доли показываем, только когда в итог целиком вошли все магазины."""
+    out = await _summary(days, user, session)
+    if not out["totals"]["complete"]:
+        for r in out["shops"]:
+            r["share_pct"] = None
+    return out
+
+
+async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
     """Все магазины аккаунта: итоги каждого (из той же сводки, что экран магазина) и общий итог в рублях.
     Ошибка одного магазина не ломает остальные — у него будет пометка."""
     days = days if days in dashboard.PERIODS else 7
@@ -1654,7 +1663,7 @@ async def summary(days: int = 7, user: Principal = Depends(auth), session: Async
                     "profit_coverage_pct": d.get("profit_coverage_pct"), "missing_cost": d.get("missing_cost")})
         why = dashboard_all.usable({"currency": x.currency}, d)
         row["data"] = {"known": t.get("known"), "ads_known": t.get("ads_known"), "excluded": why, "gaps": d.get("gaps")}
-        full, ads_full = full and why is None and bool(t.get("known")), ads_full and bool(t.get("ads_known"))
+        full, ads_full = full and why is None and bool(t.get("known", True)), ads_full and bool(t.get("ads_known", True))
         if why:
             shops.append(row)
             continue
@@ -1678,9 +1687,10 @@ async def summary(days: int = 7, user: Principal = Depends(auth), session: Async
     def pct(a, b):
         return round((a - b) / b * 100, 1) if b else None
     tot = {k: round(v, 2) for k, v in tot.items()}
+    tot["complete"], tot["ads_complete"] = full, ads_full
     prev_ok = prev_ok and full
     if shops and not any((r.get("data") or {}).get("excluded", True) is None for r in shops):  # складывать нечего — это не ноль
-        tot = {k: None for k in tot}
+        tot = {**{k: None for k in tot}, "complete": full, "ads_complete": ads_full}
     tot["drr"] = round(tot["ad_spend"] / tot["orders_sum"] * 100, 1) if tot["orders_sum"] and full and ads_full else None
     tot["avg_check"] = round(tot["orders_sum"] / tot["orders_qty"]) if tot["orders_qty"] else None
     if not profit_known:
@@ -1693,8 +1703,7 @@ async def summary(days: int = 7, user: Principal = Depends(auth), session: Async
         delta["profit"] = pct(tot["profit"], prev["profit"])
     for r in shops:
         t = r.get("totals") or {}
-        r["share_pct"] = round((t.get("orders_sum") or 0) / tot["orders_sum"] * 100, 1) if tot["orders_sum"] and full else None
-    tot["complete"], tot["ads_complete"] = full, ads_full
+        r["share_pct"] = round((t.get("orders_sum") or 0) / tot["orders_sum"] * 100, 1) if tot["orders_sum"] else None
     return {"days": days, "totals": tot, "delta": delta, "shops": shops,
             "daily": sorted(by_day.values(), key=lambda r: r["day"])}
 
