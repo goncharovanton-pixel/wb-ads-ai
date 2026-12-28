@@ -187,6 +187,9 @@ def pace(payment_type: str, bid: float, min_bid: Optional[float], rule: Rule,
     """
     floor = min_bid or 0.0
     cap = rule.max_cpc if payment_type == "cpc" else rule.max_cpm
+    if floor > cap:  # конфликт минимума WB и потолка владельца: ничего не меняем, объясняем
+        return Result(None, f"Минимальная ставка WB {floor:g} ₽ выше вашего потолка {cap:g} ₽ — "
+                            f"ставку не меняем: поднимите потолок или остановите кампанию")
     by_economy = ceiling is not None and ceiling < cap
     top = max(floor, min(cap, ceiling) if ceiling is not None else cap)
     plan = budget * share

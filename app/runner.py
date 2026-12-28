@@ -265,6 +265,12 @@ async def decide_seller(session, seller: Seller) -> int:
             res = eng.Result(floor if it.bid > floor else None,
                              f"{ZONE_NAMES[it.placement]}: {st.clicks} кликов без заказов, а в другой зоне "
                              f"{other} заказов — ставка на минимум, бюджет уйдёт туда, где покупают")
+        elif budget and (econ.new_bid is not None and econ.new_bid < it.bid
+                         or (econ.new_bid is None and econ.reason.startswith("Минимальная ставка WB"))):
+            # экономика (убыточность, нет заказов при кликах, конфликт лимитов) важнее темпа бюджета:
+            # расход бюджета не отменяет снижение и не даёт поднимать ставку вслепую
+            res = econ
+            urgent = econ.new_bid is not None
         elif budget:
             ceiling = econ.target if st.orders else None  # без заказов экономика ставку не ограничит
             res = eng.pace(it.payment_type, it.bid, it.min_bid, r, budget,
