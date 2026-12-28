@@ -191,3 +191,52 @@ def test_page_served_and_linked():
     html = (root / "compare.html").read_text(encoding="utf-8")
     assert "Сравнить товары" in html and "/compare/calc" in html and "wbads_token" in html
     assert "/compare" in (root / "cabinet.js").read_text(encoding="utf-8")
+
+
+# --- допустимая закупка с бюджетом (agents-hq#259 п.1) ---
+S259 = {**COMMON, "price": 1000, "cost": 100, "pack": 5, "scheme": "fbs", "delivery_fwd": 40, "reverse": 20, "other": 0}
+
+
+def _month_profit(cost, budget=6000, horizon=30, common=None):
+    r = compare.evaluate({**S259, **(common or {})}, {"name": "x", "cost": cost}, budget, horizon, 0, {})
+    return r["month_profit"]
+
+
+def test_max_cost_is_boundary_by_direct_calc():
+    r = compare.reverse(S259, 6000, 30, 12000)
+    c = r["max_cost"]
+    assert c is not None and c < 430               # старое значение 430 было ложным
+    assert _month_profit(c) >= 12000
+    assert _month_profit(round(c + 0.01, 2)) < 12000
+
+
+def test_old_430_misleads():
+    assert _month_profit(430) < 12000              # при 430 хватает на 13 шт., прибыль ~3250
+
+
+def test_unreachable_target():
+    r = compare.reverse(S259, 6000, 30, 10_000_000)
+    assert r["max_cost"] is None and "недостижима" in r["max_cost_note"]
+
+
+def test_no_budget_limit_separate_and_not_lower():
+    r = compare.reverse(S259, 6000, 30, 12000)
+    assert r["max_cost_no_budget"] is not None and r["max_cost_no_budget"] >= r["max_cost"]
+
+
+def test_budget_does_not_bind_gives_same_limit():
+    r = compare.reverse(S259, 10_000_000, 30, 12000)
+    assert r["max_cost"] == r["max_cost_no_budget"]
+
+
+def test_fbw_and_zero_buyout():
+    r = compare.reverse({**S259, "scheme": "fbw", "acceptance": 10}, 6000, 30, 3000)
+    assert r["max_cost"] is not None
+    z = compare.reverse({**S259, "buyout": 0}, 6000, 30, 3000)
+    assert z["max_cost"] is None and z["max_cost_note"]
+
+
+def test_rounding_whole_units_and_cents():
+    r = compare.reverse({**S259, "orders_per_day": 0.7}, 5000, 10, 500)
+    c = r["max_cost"]
+    assert c is None or (round(c, 2) == c and _month_profit(c, 5000, 10, {"orders_per_day": 0.7}) >= 500)

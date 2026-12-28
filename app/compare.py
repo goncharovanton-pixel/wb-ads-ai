@@ -233,6 +233,61 @@ def ads_limit(s: dict) -> Optional[float]:
     return round(max(e["profit_before_tax"] / e["orders_per_buyout"], 0), 2)
 
 
+def _plan_profit(s: dict, cost: float, budget: Optional[float], horizon_days: int) -> Optional[tuple]:
+    """Прибыль в месяц при закупке cost: та же логика, что в evaluate. budget=None — без ограничения бюджетом.
+    Возвращает (прибыль в месяц, штук куплено, штук нужно, штук по карману) или None, если считать нечего."""
+    e = economics({**s, "cost": cost})
+    if e["blocked"] or e.get("zero_buyout") or horizon_days <= 0:
+        return None
+    q, b = num(s["orders_per_day"]), e["buyout"]
+    buyouts_h = math.ceil(q * horizon_days) * b
+    need = math.ceil(buyouts_h)
+    inv = e["invest_per_unit"]
+    afford = need if (budget is None or inv <= 0) else math.floor(budget / inv)
+    units = min(need, afford)
+    mb = min(math.ceil(q * DAYS_MONTH) * b, units * DAYS_MONTH / horizon_days)
+    return e["profit_per_buyout"] * mb, units, need, afford
+
+
+def _search_cost(ok, hi_cents: int) -> Optional[float]:
+    """Наибольшая закупка в копейках, для которой ok(cost) истинно (ok не растёт с ростом закупки)."""
+    if hi_cents < 0 or not ok(0.0):
+        return None
+    lo, hi = 0, hi_cents
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if ok(mid / 100):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo / 100
+
+
+def _max_cost_budget(s: dict, budget: float, horizon_days: int, target: float) -> tuple:
+    def ok(c):
+        r = _plan_profit(s, c, budget, horizon_days)
+        return r is not None and r[0] >= target and r[0] > 0
+    price = num(s["price"])
+    if _plan_profit(s, 0.0, budget, horizon_days) is None:
+        return None, "Нулевой выкуп или не хватает данных: допустимую закупку посчитать нельзя."
+    c = _search_cost(ok, int(math.floor(price * 100)))
+    if c is None:
+        free = _plan_profit(s, 0.0, None, horizon_days)
+        if free is not None and free[0] >= target:
+            return None, "Цель недостижима при этом бюджете даже с нулевой закупкой: денег не хватает на нужный объём."
+        return None, "При этих ценах и расходах цель недостижима даже при нулевой закупке."
+    return c, ""
+
+
+def _max_cost_no_budget(s: dict, target: float) -> Optional[float]:
+    def ok(c):
+        r = _plan_profit(s, c, None, DAYS_MONTH)
+        return r is not None and r[0] >= target and r[0] > 0
+    if _plan_profit(s, 0.0, None, DAYS_MONTH) is None:
+        return None
+    return _search_cost(ok, int(math.floor(num(s["price"]) * 100)))
+
+
 def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
     """Какая закупочная цена допустима и сколько заказов в день нужно для цели по прибыли в месяц."""
     if not target or target <= 0:
@@ -243,14 +298,11 @@ def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
     res: dict = {"enabled": True, "target": target}
     month_buyouts = math.ceil(q * DAYS_MONTH) * b
     t = (num(s["tax_rate"]) or 0) / 100 if (s.get("tax_base") == "profit") else 0.0
-    # допустимая себестоимость при заданном спросе: прибыль на выкуп должна быть ≥ target / выкупы
-    if month_buyouts > 0:
-        need = target / month_buyouts / (1 - t)
-        zero_cost = economics({**s, "cost": 0})
-        res["max_cost"] = round(zero_cost["profit_before_tax"] - need, 2) if not zero_cost["blocked"] and not zero_cost.get("zero_buyout") else None
-        if res["max_cost"] is not None and res["max_cost"] <= 0:
-            res["max_cost"] = None
-            res["max_cost_note"] = "При этих ценах и расходах цель недостижима даже при нулевой закупке."
+    # допустимая закупка: ищем прямым расчётом (тем же, что в evaluate), с бюджетом, целыми штуками, упаковкой и налогом
+    res["max_cost"], res["max_cost_note"] = _max_cost_budget(s, budget, horizon_days, target)
+    res["max_cost_basis"] = "с учётом бюджета, горизонта, целых штук, упаковки, спроса, выкупа и налога"
+    res["max_cost_no_budget"] = _max_cost_no_budget(s, target)   # теоретический предел без бюджета — отдельно
+    res["max_cost_no_budget_note"] = "Теоретический предел без ограничения бюджетом: сколько можно платить, если денег хватает на весь спрос."
     # сколько заказов в день нужно при текущей закупке
     if e.get("profit_per_buyout") and e["profit_per_buyout"] > 0 and b > 0:
         buyouts_needed = target / e["profit_per_buyout"]
