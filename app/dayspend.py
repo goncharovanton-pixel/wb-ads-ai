@@ -65,3 +65,22 @@ def day_spend(items, today: str, t_now: Optional[datetime] = None) -> DaySpend:
         if age is not None and (out.lag_min is None or age > out.lag_min):
             out.lag_min = age
     return out
+
+
+def carry_spend(prev_spend, prev_day, prev_at, row, today: str, stamp):
+    """Расход (кампания, товар) после очередного ответа WB -> (spend_today, spend_day, spend_at).
+
+    row — запись из parsing.fullstats или None, если кампании в ответе нет (частичный ответ, пропуск).
+    - запись есть: ноль — настоящий ноль; в течение суток расход не убывает, поэтому меньшее значение
+      не затирает уже известное за эти сутки;
+    - записи нет: ранее известный расход этих суток сохраняем вместе с его прежним временем (задержка видна),
+      а если известного нет — расход неизвестен (None), а не ноль;
+    - вчерашнее значение никогда не переносим."""
+    if row is not None:
+        val = float(row.get("spend_today") or 0.0)
+        if prev_spend is not None and prev_day == today:
+            val = max(val, float(prev_spend))
+        return val, today, stamp
+    if prev_spend is not None and prev_day == today:
+        return float(prev_spend), prev_day, prev_at
+    return None, None, None

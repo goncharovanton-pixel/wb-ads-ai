@@ -156,3 +156,99 @@ def test_topup_blocked_by_hard_limit(env):
             return await budget_runner.over_limit_adverts(s, seller.id), await runner.cabinet_spend(s, seller.id)
     blocked, cab = run(f())
     assert blocked == {1, 2} and cab == 1530
+
+
+# ---------- P0 #214, п. 4: частичный ответ WB, сбой цикла, старый снимок ----------
+class StatsWB:
+    advert_rows, stats, fail = [], [], None
+
+    def __init__(self, *a, **kw):
+        pass
+
+    async def adverts(self, ids):
+        raise runner.WBWait("окно не открыто")
+
+    async def fullstats(self, ids, begin, end):
+        if StatsWB.fail:
+            raise StatsWB.fail
+        return StatsWB.stats
+
+
+def _stat(advert, nm, spend):  # ответ fullstats WB по одной кампании за сегодня
+    return {"advertId": advert, "days": [{"date": TODAY, "apps": [{"nms": [{"nmId": nm, "sum": spend}]}]}]}
+
+
+def pace(maker, products, items, stats, fail=None):
+    StatsWB.stats, StatsWB.fail = stats, fail
+
+    async def f():
+        async with maker() as s:
+            seller = await seed(s, products, items)
+            seller.token_enc = "x"
+            await s.commit()
+            err = None
+            try:
+                await runner.pace_seller(s, seller)
+            except Exception as e:  # как в runner.pace_all: сбой цикла откатывает сессию
+                err = e
+                await s.rollback()
+            rows = {(i.advert_id, i.nm_id): (i.spend_today, i.spend_day) for i in (await s.scalars(select(Item))).all()}
+            return err, rows, (await s.scalars(select(Decision))).all()
+    return run(f())
+
+
+@pytest.fixture
+def wb(monkeypatch):
+    monkeypatch.setattr(runner, "WBClient", StatsWB)
+    monkeypatch.setattr(runner, "decrypt", lambda x: "t")
+
+
+def test_partial_response_keeps_known_1400(env, wb):
+    # из двух кампаний WB прислал одну; у второй ранее известно 1400 (лимит 1500): не обнуляем, лимит достигнут
+    err, rows, ds = pace(env, [dict(nm_id=10, daily_budget=1500)],
+                         [it(advert=1, status=9, spend=120, bid=300), it(advert=2, status=11, spend=1400, bid=300)],
+                         [_stat(1, 10, 120)])
+    assert err is None
+    assert rows[(2, 10)] == (1400, TODAY) and rows[(1, 10)] == (120, TODAY)
+    assert ds and all(d.new_bid < d.old_bid for d in ds), "1520 ≥ 1500: ставка на минимум, не повышение"
+
+
+def test_missing_campaign_without_history_is_unknown_not_zero(env, wb):
+    err, rows, ds = pace(env, [dict(nm_id=10, daily_budget=1500)],
+                         [it(advert=1, status=9, spend=0, bid=120), it(advert=2, status=11, spend=None, bid=120)],
+                         [_stat(1, 10, 0)])
+    assert rows[(1, 10)] == (0, TODAY)            # явный ноль в ответе — это ноль
+    assert rows[(2, 10)] == (None, None)          # пропуск — неизвестно, не ноль
+    assert not [d for d in ds if d.new_bid > d.old_bid], "при неизвестном расходе ставку не повышаем"
+
+
+def test_empty_response_keeps_known_and_marks_unknown_otherwise(env, wb):
+    err, rows, _ = pace(env, [], [it(advert=1, spend=700), it(advert=2, spend=300, day="2026-12-27")], [])
+    assert rows[(1, 10)][0] == 700 and rows[(2, 10)] == (None, None)  # вчерашнее не переносим
+
+
+def test_known_spend_never_decreases_within_day(env, wb):
+    err, rows, _ = pace(env, [], [it(advert=1, spend=700)], [_stat(1, 10, 650)])
+    assert rows[(1, 10)][0] == 700
+
+
+def test_cycle_failure_keeps_old_snapshot_and_does_not_raise(env, wb):
+    err, rows, ds = pace(env, [dict(nm_id=10, daily_budget=1500)], [it(advert=1, spend=1400, bid=120, age=200)],
+                         [], fail=runner.WBError("429"))
+    assert err is not None and rows[(1, 10)] == (1400, TODAY) and ds == []
+
+
+def test_stale_snapshot_blocks_raise(env):
+    ds = decide(env, [dict(nm_id=10, daily_budget=1500)], [it(spend=50, bid=120, age=130)])
+    assert not [d for d in ds if d.new_bid > d.old_bid]
+
+
+def test_carry_spend_rules():
+    c = dayspend.carry_spend
+    now = datetime.now(timezone.utc)
+    assert c(None, None, None, {"spend_today": 0.0}, TODAY, now) == (0.0, TODAY, now)
+    assert c(1400, TODAY, "old", None, TODAY, now) == (1400.0, TODAY, "old")
+    assert c(1400, TODAY, "old", {"spend_today": 1450.0}, TODAY, now) == (1450.0, TODAY, now)
+    assert c(1400, "2026-12-27", "old", None, TODAY, now) == (None, None, None)
+    assert c(1400, "2026-12-27", "old", {"spend_today": 5.0}, TODAY, now) == (5.0, TODAY, now)
+    assert c(None, None, None, None, TODAY, now) == (None, None, None)

@@ -130,20 +130,25 @@ async def sync_seller(session, seller: Seller) -> int:
         for (nm_id, day), x in parsing.ad_days(raw).items():
             session.add(AdDay(seller_id=seller.id, nm_id=nm_id, day=day, **x))
 
-    old_bids = {(i.advert_id, i.nm_id, i.placement): i.bid for i in (await session.scalars(
-        select(Item).where(Item.seller_id == seller.id))).all()}
+    old_items = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
+    old_bids = {(i.advert_id, i.nm_id, i.placement): i.bid for i in old_items}
+    # ранее известный расход за сутки: пересоздание строк не должно его стирать (частичный ответ WB)
+    old_spend = {(i.advert_id, i.nm_id): (i.spend_today, i.spend_day, i.spend_at) for i in old_items
+                 if i.spend_today is not None and i.spend_day == end.isoformat()}
+    stamp = now()
     _note_external(session, seller.id, old_bids, rows)
     await session.execute(delete(Item).where(Item.seller_id == seller.id))
     for r in rows:
         st = stats.get((r["advert_id"], r["nm_id"]), {})
+        spend_t = dayspend.carry_spend(*old_spend.get((r["advert_id"], r["nm_id"]), (None, None, None)),
+                                       stats.get((r["advert_id"], r["nm_id"])), end.isoformat(), stamp)
         session.add(Item(seller_id=seller.id, **r,
                          min_bid=floors.get((r["advert_id"], r["nm_id"], r["placement"])),
                          views=st.get("views", 0), clicks=st.get("clicks", 0),
                          orders=st.get("orders", 0), spend=st.get("spend", 0.0),
                          revenue=st.get("revenue", 0.0),
-                         # WB не прислал статистику вовсе — расход неизвестен (None), а не ноль
-                         spend_today=st.get("spend_today", 0.0) if stats else None,
-                         spend_day=end.isoformat() if stats else None, spend_at=now() if stats else None))
+                         # кампании нет в ответе WB — расход неизвестен (None) или прежний за эти сутки, но не ноль
+                         spend_today=spend_t[0], spend_day=spend_t[1], spend_at=spend_t[2]))
     seller.last_sync = now()
     seller.last_error = None
     await session.commit()
@@ -410,9 +415,11 @@ async def pace_seller(session, seller: Seller) -> int:
     stat_ids = sorted(set(ids) | {i.advert_id for i in paused})
     stats = parsing.fullstats(await client.fullstats(stat_ids, today, today), today=today)
     stamp = now()
-    for it in list(items) + list(paused):  # пустой ответ WB — расход неизвестен: темп по нему не считаем
-        it.spend_today = stats.get((it.advert_id, it.nm_id), {}).get("spend_today", 0.0) if stats else None
-        it.spend_day, it.spend_at = (today, stamp) if stats else (None, None)
+    # частичный или пустой ответ WB: кампании без записи не обнуляем — сохраняем известный расход этих суток
+    # (с прежним временем) или считаем неизвестным; темп и лимит по неизвестному не считаем
+    for it in list(items) + list(paused):
+        it.spend_today, it.spend_day, it.spend_at = dayspend.carry_spend(
+            it.spend_today, it.spend_day, it.spend_at, stats.get((it.advert_id, it.nm_id)), today, stamp)
     await session.flush()
     return await decide_seller(session, seller)
 

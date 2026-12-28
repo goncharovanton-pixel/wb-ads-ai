@@ -294,3 +294,66 @@ def test_topup_ok_is_committed_per_row(env):
             return (await s2.scalars(select(BudgetTopup))).one()
     row = run(go())
     assert row.status == "done" and row.budget_after == 1100
+
+
+# ---------- P0 #214, п. 4: неизвестный баланс, незавершённый запрос, повтор после таймаута ----------
+def test_unknown_balance_no_deposit(env, monkeypatch):
+    maker, _ = env
+
+    async def no_balance(self):
+        return {}  # WB не вернул поля баланса
+    monkeypatch.setattr(FakeWB, "balance", no_balance)
+
+    async def go():
+        async with maker() as s:
+            seller = await _budget_case(s)
+            return await budget_runner.topup_seller(s, seller)
+    assert run(go()) == 0 and not [c for c in FakeWB.calls if c[0] == "deposit"]
+
+
+def test_balance_request_failure_no_deposit(env, monkeypatch):
+    maker, _ = env
+
+    async def boom(self):
+        raise WBNetworkError("timeout")
+    monkeypatch.setattr(FakeWB, "balance", boom)
+
+    async def go():
+        async with maker() as s:
+            seller = await _budget_case(s)
+            with pytest.raises(WBNetworkError):
+                await budget_runner.topup_seller(s, seller)
+    run(go())
+    assert not [c for c in FakeWB.calls if c[0] == "deposit"]
+
+
+@pytest.mark.parametrize("status", ["unknown", "pending"])
+def test_no_repeat_deposit_after_timeout_even_after_an_hour(env, status):
+    """Таймаут (или обрыв процесса) — WB мог принять платёж. Через час и позже автоматического повтора нет."""
+    maker, _ = env
+
+    async def go():
+        async with maker() as s:
+            seller = await _budget_case(s)
+            s.add(BudgetTopup(seller_id=seller.id, advert_id=1, amount=1000, source=1, status=status,
+                              created_at=datetime.now(timezone.utc) - timedelta(hours=3)))
+            await s.commit()
+            return await budget_runner.topup_seller(s, seller)
+    assert run(go()) == 0 and not [c for c in FakeWB.calls if c[0] == "deposit"]
+
+
+def test_timeout_then_retry_single_deposit(env):
+    maker, _ = env
+    FakeWB.fail_deposit = WBNetworkError("timeout")
+
+    async def go():
+        async with maker() as s:
+            seller = await _budget_case(s)
+            await budget_runner.topup_seller(s, seller)
+            FakeWB.fail_deposit = None  # WB ожил; прошло больше часа
+            for r in (await s.scalars(select(BudgetTopup))).all():
+                r.created_at = datetime.now(timezone.utc) - timedelta(hours=2)
+            await s.commit()
+            await budget_runner.topup_seller(s, seller)
+    run(go())
+    assert len([c for c in FakeWB.calls if c[0] == "deposit"]) == 1

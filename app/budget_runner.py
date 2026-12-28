@@ -38,6 +38,15 @@ async def failed_recently(session, seller_id: int, advert_id: int, minutes: int 
         BudgetTopup.status.in_(("failed", "unknown", "pending")), BudgetTopup.created_at >= since)))
 
 
+async def unresolved_recently(session, seller_id: int, advert_id: int, hours: int = 24) -> bool:
+    """Есть пополнение с неизвестным исходом (pending/unknown): WB мог его принять. Автоматически не повторяем,
+    пока владелец не сверит бюджет в кабинете WB, — иначе возможно двойное списание после таймаута."""
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    return bool(await session.scalar(select(func.count(BudgetTopup.id)).where(
+        BudgetTopup.seller_id == seller_id, BudgetTopup.advert_id == advert_id,
+        BudgetTopup.status.in_(("unknown", "pending")), BudgetTopup.created_at >= since)))
+
+
 async def campaign_status(session, seller_id: int) -> dict[int, int]:
     rows = (await session.execute(select(Item.advert_id, Item.status).where(Item.seller_id == seller_id))).all()
     return {int(a): s for a, s in rows if s is not None}
@@ -89,6 +98,9 @@ async def topup_seller(session, seller: Seller) -> int:
         before = budgets.get(int(r.advert_id))
         money = budget.available(balance, r.source)
         amount, reason = budget.plan_topup(rule, before, await topped_today(session, seller.id, r.advert_id), money)
+        if amount and await unresolved_recently(session, seller.id, r.advert_id):
+            log.info("пополнение кампании %s пропущено: прошлое пополнение с неизвестным исходом", r.advert_id)
+            continue
         if not amount or await failed_recently(session, seller.id, r.advert_id):
             continue
         row = BudgetTopup(seller_id=seller.id, advert_id=r.advert_id, amount=amount, source=r.source,
