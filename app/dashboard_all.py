@@ -38,6 +38,9 @@ def _rows(series: list[list[dict]]) -> list[dict]:
 
 def _totals(ts: list[dict]) -> dict:
     t = {m: _sum(x.get(m) for x in ts) for m in METRICS}
+    for m in ("sales_qty", "sales_sum", "returns_qty"):  # выкупы части магазинов неизвестны — общих нет
+        if any(x.get(m) is None for x in ts):
+            t[m] = None
     t["funnel_days"] = min((x.get("funnel_days") or 0 for x in ts), default=0)
     z = {m: t[m] if t[m] is not None else 0 for m in METRICS}
     t.update(derived(z, t["funnel_days"] > 0))
@@ -158,7 +161,8 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
                       "top_regions": [{"region": k, "orders_qty": v, "share": round(v / total_r * 100, 1) if total_r else None}
                                       for k, v in sorted(reg.items(), key=lambda kv: -kv[1])[:10]]}
     st = [d.get("stock") or {} for _, d in parts]
-    out["stock"] = {k: _sum(x.get(k) for x in st) or 0 for k in ("total", "wb", "mp", "retail_value")}
+    out["stock"] = {k: _sum(x.get(k) for x in st) or 0 for k in ("total", "wb", "mp")}
+    out["stock"]["retail_value"] = None if any(x.get("total") and x.get("retail_value") is None for x in st) else _sum(x.get("retail_value") for x in st) or 0
     cv = [x.get("cost_value") for x in st if x.get("cost_value") is not None]
     out["stock"]["cost_value"] = round(sum(cv), 2) if cv else None
     out["stock"]["cost_covered"] = sum(x.get("cost_covered") or 0 for x in st)

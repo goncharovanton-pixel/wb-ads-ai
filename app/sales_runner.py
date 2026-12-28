@@ -130,10 +130,11 @@ async def sync_funnel(session, seller: Seller, min_interval_hours: float = 2) ->
 
 
 async def get_digest(session, seller_id: int) -> dict:
+    rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()
     days = [{"nm_id": r.nm_id, "day": r.day, "article": r.article, "orders_qty": r.orders_qty,
              "orders_sum": r.orders_sum, "cancels": r.cancels, "sales_qty": r.sales_qty,
-             "sales_sum": r.sales_sum, "returns_qty": r.returns_qty}
-            for r in (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()]
+             "sales_sum": r.sales_sum, "returns_qty": r.returns_qty} for r in rows]
+    platform = await session.scalar(select(Seller.platform).where(Seller.id == seller_id))
     stock = {s.nm_id: {"quantity": s.quantity, "in_way": s.in_way, "article": s.article, "subject": s.subject}
              for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all()}
     ads: dict[int, dict] = {}
@@ -149,4 +150,4 @@ async def get_digest(session, seller_id: int) -> dict:
     today = msk_now().date()
     _, gaps = await coverage.known_days(session, seller_id, "sales", (today - timedelta(days=14)).isoformat(),
                                         (today - timedelta(days=1)).isoformat())
-    return sales.build_digest(days, stock, ads, today, complete=not gaps)
+    return sales.build_digest(days, stock, ads, today, complete=not gaps, buyouts=sales.buyouts_loaded(platform, rows))

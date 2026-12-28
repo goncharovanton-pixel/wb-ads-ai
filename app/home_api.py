@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import coverage, dashboard, home, notices, ozon_client, runner
+from . import coverage, dashboard, home, notices, ozon_client, ozon_runner, runner
 from . import main as m
 from .auth import Principal
 from .crypto import decrypt, encrypt
@@ -93,14 +93,13 @@ class Shop:
     @property
     def loading(self) -> bool:
         """Только что добавлен, первая загрузка ещё идёт и не падала."""
-        return (self.x.platform == "wb" and not self.states and self.x.last_sync is None and not self.x.last_error
+        return (not self.states and self.x.last_sync is None and not self.x.last_error
                 and (now() - _utc(self.x.created_at)) < timedelta(hours=LOADING_H))
 
     def row(self) -> dict:
         x = self.x
         return {"id": x.id, "name": x.name, "platform": x.platform, "currency": x.currency, "d": self.d, "halted": x.halted,
-                "loading": self.loading, "ads_state": self.ads_state, "ads_note": self.ads_note,
-                "orders_supported": x.platform == "wb" or bool(self.d and self.d["totals"]["known_days"])}
+                "loading": self.loading, "ads_state": self.ads_state, "ads_note": self.ads_note}
 
     def _at(self, source: str) -> Optional[datetime]:
         """Время последнего ответа источника; у магазинов, загруженных до отметок, — общее время обновления."""
@@ -111,7 +110,7 @@ class Shop:
         at, err = self._at(source), (self.states.get(source) or {}).get("error")
         age = coverage.age_hours(at)
         if err:
-            note = "; ".join(filter(None, (note, notices.from_error(err)["text"])))
+            note = "; ".join(filter(None, (note, notices.from_error(err, self.x.platform)["text"])))
         return {"state": state, "note": note, "source": title, "updated_at": at, "delayed": bool(age is not None and age > STALE_H), **values}
 
     def sections(self, owner: bool) -> dict:
@@ -129,14 +128,16 @@ class Shop:
                 return "partial", gaps["sales"]
             if self.loading:
                 return "loading", "первые данные загружаются"
-            if x.platform == "ozon":
-                return "unsupported", "загрузка заказов Ozon в сервисе ещё не подключена"
+            if x.platform == "ozon" and ozon_runner._refused((self.states.get("sales") or {}).get("error") or ""):
+                return "denied", None  # что именно не так с ключом, скажет текст ошибки
             if sc.get("statistics") is False:
                 return "denied", "в токене WB нет категории «Статистика»"
             return ("error" if (self.states.get("sales") or {}).get("error") else "none"), "отчёт о заказах не получен"
         ss, sn = sales_state()
         orders = self._section("sales", f"{pl}: отчёт о заказах", ss, sn, value=t["orders_sum"], qty=t["orders_qty"], delta=dl["orders_sum"])
-        buyouts = self._section("sales", f"{pl}: отчёт о выкупах", ss, sn, value=t["sales_qty"], sum=t["sales_sum"], delta=dl["sales_qty"], unit="шт.")
+        no_buyouts = d.get("buyouts_known") is False
+        buyouts = self._section("sales", f"{pl}: отчёт о выкупах", "unsupported" if no_buyouts else ss,
+                                "сервис загружает только заказы Ozon, выкупы и возвраты — нет" if no_buyouts else sn, value=t["sales_qty"], sum=t["sales_sum"], delta=dl["sales_qty"], unit="шт.")
         a_state = self.ads_state if self.ads_state != "ok" else "ok" if t["ads_known"] else "partial" if t["ads_days"] else "loading" if self.loading else "none"
         ads = self._section("ads", f"{pl}: статистика кампаний", a_state, self.ads_note, value=t["ad_spend"], delta=dl["ad_spend"], views=t["ad_views"],
                             clicks=t["ad_clicks"], orders=t["ad_orders"])
@@ -145,8 +146,9 @@ class Shop:
                             value=t["drr"], delta=dl["drr"], unit="%")
         st, owner_cost = d["stock"], owner and d["stock"].get("cost_value") is not None
         has_stock = bool(d["stock_total"]) or bool((self.states.get("stock") or {}).get("ok_at")) or any(p.get("stock") is not None for p in d["products"])
-        stock = self._section("stock", "По себестоимости" if owner_cost else f"{pl}: по цене продажи", "ok" if has_stock else "none",
-                              None if has_stock else "остатки не загружены",
+        priced = owner_cost or st["retail_value"] is not None
+        stock = self._section("stock", "По себестоимости" if owner_cost else f"{pl}: по цене продажи", "ok" if has_stock and priced else "none",
+                              ("стоимость неизвестна: Ozon отдаёт остатки без цены" + (", укажите себестоимость" if owner else "") if not priced else None) if has_stock else "остатки не загружены",
                               value=(st["cost_value"] if owner_cost else st["retail_value"]) if has_stock else None, qty=st["total"] if has_stock else None,
                               covered=st.get("cost_covered") if owner_cost else None)
         low = [p for p in d["products"] if p.get("days_left") is not None and p["days_left"] < home.LOW_DAYS and p["orders_sum"]]
@@ -163,7 +165,7 @@ class Shop:
                 why.append(f"себестоимость не указана у {d['missing_cost']} тов. — оценка завышена")
             known = t["profit"] is not None and bool(cov) and t["known_days"]
             out["profit"] = self._section("finance", "Расчёт: выкупы × маржа − реклама", ("partial" if why else "ok") if known else "none",
-                                          ("; ".join(why) or None) if known else "без расхода на рекламу не посчитать" if not t["ads_days"] and t["known_days"] else "нужны полный отчёт о выкупах и финотчёт", value=t["profit"] if known else None, delta=dl["profit"])
+                                          ("; ".join(why) or None) if known else "выкупы, удержания и реклама Ozon не загружаются" if no_buyouts else "без расхода на рекламу не посчитать" if not t["ads_days"] and t["known_days"] else "нужны полный отчёт о выкупах и финотчёт", value=t["profit"] if known else None, delta=dl["profit"])
             last = (d.get("finance_period") or {}).get("last_report_day")
             out["payout"] = self._section("finance", f"{pl}: финансовый отчёт", "ok" if last else "none",
                                           f"отчёт закрыт по {last[8:10]}.{last[5:7]}; перевод на счёт сервис не видит" if last else "финотчёта за период нет",
@@ -211,15 +213,16 @@ async def home_view(days: int = 7, shop: Optional[int] = None, platform: Optiona
 
 # ---------- разбор проблемы ----------
 
-async def _facts(session, seller_id: int, nm_ids: list[int], start: str, end: str, owner: bool) -> dict[int, dict]:
+async def _facts(session, seller_id: int, nm_ids: list[int], start: str, end: str, owner: bool, buyouts: bool = True) -> dict[int, dict]:
     """Заказы, выкупы, реклама, остаток и (для руководителя) себестоимость товаров за период."""
-    out = {nm: {"nm_id": nm, "orders_qty": 0, "orders_sum": 0.0, "sales_qty": 0, "spend": 0.0, "clicks": 0, "ad_orders": 0} for nm in nm_ids}
+    out = {nm: {"nm_id": nm, "orders_qty": 0, "orders_sum": 0.0, **({"sales_qty": 0} if buyouts else {}), "spend": 0.0, "clicks": 0, "ad_orders": 0} for nm in nm_ids}
     for r in (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id, SaleDay.day >= start, SaleDay.day <= end,
                                                           SaleDay.nm_id.in_(nm_ids)))).all():
         x = out[r.nm_id]
         x["orders_qty"] += r.orders_qty or 0
         x["orders_sum"] += r.orders_sum or 0
-        x["sales_qty"] += r.sales_qty or 0
+        if buyouts:
+            x["sales_qty"] += r.sales_qty or 0
         x["article"] = x.get("article") or r.article
     for r in (await session.scalars(select(AdDay).where(AdDay.seller_id == seller_id, AdDay.day >= start, AdDay.day <= end, AdDay.nm_id.in_(nm_ids)))).all():
         x = out[r.nm_id]
@@ -275,7 +278,7 @@ async def problem_view(seller_id: int, id: str, days: int = 7, compare_from: Opt
         out["products"] = sorted(facts.values(), key=lambda x: -x["spend"])
         out["orders_known"] = s.d["totals"]["known"]
     elif p.get("nm_ids"):
-        facts = await _facts(session, seller_id, p["nm_ids"], a, b, user.is_owner)
+        facts = await _facts(session, seller_id, p["nm_ids"], a, b, user.is_owner, s.d.get("buyouts_known") is not False)
         for q in s.d["products"]:
             if q["nm_id"] in facts:
                 facts[q["nm_id"]].update({k: q.get(k) for k in ("stock", "days_left", "prev_orders_sum", "orders_delta")},
@@ -450,7 +453,7 @@ async def journal(shop: Optional[int] = None, platform: Optional[str] = None, li
         for r in (await session.scalars(q)).all():
             add(r.created_at, r.seller_id, r.action, "ok", _plain(r.details), r.user)
     for r in (await session.scalars(select(SourceState).where(SourceState.seller_id.in_(ids), SourceState.error.is_not(None)))).all():
-        n = notices.from_error(r.error)
+        n = notices.from_error(r.error, names[r.seller_id].platform)
         name = {"sales": "заказы", "ads": "реклама", "stock": "остатки", "finance": "финотчёт"}.get(r.source, r.source)
         add(r.error_at, r.seller_id, f"Не обновились данные: {name}", "fail", n["text"], "сервис")
     out.sort(key=lambda e: e["time"] or datetime(1970, 1, 1, tzinfo=timezone.utc), reverse=True)

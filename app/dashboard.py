@@ -14,6 +14,7 @@ METRICS = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "returns_qty", 
 AD_METRICS = ("ad_spend", "ad_views", "ad_clicks", "ad_orders")
 PERIODS = (7, 14, 30, 90)  # какие периоды умеет сервер; заканчиваются вчера: сегодняшние сутки ещё идут
 FUNNEL = ("open_count", "cart_count", "funnel_orders")
+BUYOUTS = ("sales_qty", "sales_sum", "returns_qty", "buyout_pct", "profit")  # прибыль считается от выкупов
 
 
 def _ratio(a, b, k=100.0, digits=1):
@@ -172,6 +173,15 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
             # То же, если за период есть незагруженные дни заказов или рекламы
             "profit_incomplete": bool(ads_no_margin) or covered < (tc["sales_sum"] or 0) or not (tc["known"] and tc["ads_known"]),
             "ad_spend_unknown_margin": ads_no_margin}
+
+
+def hide_buyouts(d: dict) -> None:
+    """Площадка не отдаёт выкупы (Ozon): None вместо нулей в рядах, итогах и товарах сводки магазина."""
+    d["buyouts_known"] = False
+    for row in (*d["current"], *d["previous"], d["totals"], d["prev_totals"], d["delta"], *d["products"]):
+        row.update({k: None for k in BUYOUTS if k in row})
+    for p in d["products"]:  # воронки и расхода по товарам у площадки тоже нет
+        p.update(dict.fromkeys(("open_count",) if p["ad_spend"] else ("open_count", "ad_spend", "ad_orders", "drr")))
 
 
 def revenue_structure(totals: dict, shop_costs: dict) -> dict:

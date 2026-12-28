@@ -192,11 +192,13 @@ def test_ozon_ads_are_separate_from_orders(tmp_path):
         ozon_client.SellerAPI.check, ozon_client.SellerAPI.info, ozon_client.PerfAPI.check = ok, none, bad
         base = {"client_id": "42", "api_key": "k" * 30}
         r = c.post("/api/sellers/ozon", headers=E, json={**base, "perf_client_id": "cid"}); assert r.status_code == 422 and "оба" in r.text
+        async def later(sid): pass   # первая загрузка идёт в фоне: здесь проверяем экран до неё
+        runner.run_seller = later
         r = c.post("/api/sellers/ozon", headers=E, json={**base, "perf_client_id": "cid", "perf_secret": secret})
         assert r.status_code == 200 and "Магазин добавлен" in r.json()["check"]["performance_error"] and secret not in r.text
         h = get("/api/home", E)
-        assert h["shops"][0]["sections"]["orders"]["state"] == "unsupported" and h["shops"][0]["sections"]["orders"]["value"] is None
-        assert [p["kind"] for p in h["problems"]] == ["unsupported", "ozon_ads"] or {p["kind"] for p in h["problems"]} == {"unsupported", "ozon_ads"}
+        assert h["shops"][0]["sections"]["orders"]["state"] == "loading" and h["shops"][0]["sections"]["orders"]["value"] is None
+        assert [p["kind"] for p in h["problems"]] == ["loading", "ozon_ads"]
     ''')
 
 

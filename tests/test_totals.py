@@ -97,6 +97,8 @@ SCRIPT = textwrap.dedent(r'''
     wb_client.check_scopes, wb_client.seller_info = scopes, info
     async def ok(self): return {"products": 1}
     async def none(self): return None
+    async def no_net(self, path, body=None, method="POST"): raise ozon_client.OzonNetworkError(path + ": Ozon не ответил (заглушка)")
+    ozon_client.SellerAPI.call = no_net
     ozon_client.SellerAPI.check, ozon_client.SellerAPI.info = ok, none
 
     end = runner.msk_now().date() - timedelta(days=1)
@@ -149,7 +151,7 @@ SCRIPT = textwrap.dedent(r'''
     # команды WB не уходят с ключом Ozon, а «Обновить» у Ozon не зовёт WB
     calls.clear()
     r = c.post("/api/sellers/2/refresh", headers=A)
-    assert r.status_code == 200 and r.json()["platform"] == "ozon" and "не подключена" in r.json()["message"]
+    assert r.status_code == 200 and r.json()["platform"] == "ozon" and "WB" not in r.json()["message"]
     assert c.get("/api/sellers/2/token", headers=A).status_code == 409
     assert c.put("/api/sellers/2/token", headers=A, json={"token": "x" * 30}).status_code == 409
     assert c.get("/api/sellers/2/budgets", headers=A).status_code == 409

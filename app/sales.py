@@ -15,15 +15,22 @@ def _change(cur: float, prev: float) -> Optional[float]:
 
 
 KEYS = ("orders_qty", "orders_sum", "cancels", "sales_qty", "sales_sum", "returns_qty")
+BUYOUT_KEYS = ("sales_qty", "sales_sum", "returns_qty")
+
+
+def buyouts_loaded(platform: str, rows) -> bool:
+    """Загружает ли сервис выкупы и возвраты. У Ozon пока только заказы: нули в SaleDay — не ноль выкупов."""
+    return platform != "ozon" or any(r.sales_qty or r.sales_sum or r.returns_qty for r in rows)
 
 
 def build_digest(days: list[dict], stocks: dict[int, dict], ads: dict[int, dict], today: date,
-                 complete: bool = True) -> dict:
+                 complete: bool = True, buyouts: bool = True) -> dict:
     """days: строки {nm_id, day 'YYYY-MM-DD', orders_qty, orders_sum, cancels, sales_qty, sales_sum, returns_qty}.
     stocks: {nm_id: {quantity, in_way, article, subject}}.  ads: {nm_id: {spend, orders, revenue}}.
 
     Недели считаются по полным дням: последние 7 дней до вчера против 7 дней перед ними.
     complete=False — за эти две недели есть незагруженные дни: падение заказов не утверждаем.
+    buyouts=False — выкупы площадки не загружаются: None, а не ноль.
     """
     d = lambda n: (today - timedelta(days=n)).isoformat()  # noqa: E731
     cur_from, cur_to, prev_from, prev_to = d(7), d(1), d(14), d(8)
@@ -71,7 +78,7 @@ def build_digest(days: list[dict], stocks: dict[int, dict], ads: dict[int, dict]
             alerts.append(f"{name}: заказы упали на {abs(p['orders_change_pct']):g}% к прошлой неделе")
         if p["ad_spend"] >= 500 and p["ad_orders"] == 0:
             alerts.append(f"{name}: реклама потратила {p['ad_spend']} ₽ без заказов")
-    return {
+    out = {
         "date": today.isoformat(),
         "week": {"from": cur_from, "to": cur_to, **{k: round(v) for k, v in cur.items()},
                  "orders_change_pct": _change(cur["orders_sum"], prev["orders_sum"]) if complete else None},
@@ -81,3 +88,12 @@ def build_digest(days: list[dict], stocks: dict[int, dict], ads: dict[int, dict]
         "ad_spend_total": sum(p["ad_spend"] for p in products),
         "complete": complete, "alerts": alerts, "products": products,
     }
+    if not buyouts:
+        for k in ("week", "prev_week", "today"):
+            out[k].update(dict.fromkeys(BUYOUT_KEYS))
+        for p in products:
+            p.update(sales_qty_30=None, returns_qty_30=None, buyout_pct_30=None)
+            if not ads:  # расход тоже неизвестен
+                p.update(ad_spend=None, ad_orders=None)
+        out["ad_spend_total"] = out["ad_spend_total"] if ads else None
+    return out

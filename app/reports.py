@@ -5,9 +5,9 @@ from datetime import timedelta
 
 from sqlalchemy import func, select
 
-from . import backup, notify
+from . import backup, notices, notify
 from .db import Session
-from .models import AdDay, AppSetting, Review, SaleDay, Seller
+from .models import AdDay, AppSetting, DataDay, Review, SaleDay, Seller
 
 log = logging.getLogger("wbads.reports")
 REPORT_HOUR = 10  # МСК
@@ -31,6 +31,14 @@ async def seller_day(session, seller: Seller, day: str) -> str:
     waiting = (await session.execute(select(func.count()).where(
         Review.seller_id == seller.id, Review.status.in_(("draft", "new", "error"))))).scalar()
     drr = (spend or 0) / s * 100 if s else None
+    if seller.platform == "ozon":  # загружаются только заказы: нули рекламы и отзывов были бы неправдой
+        row = await session.scalar(select(DataDay).where(DataDay.seller_id == seller.id, DataDay.source == "sales", DataDay.day == day))
+        cur = "₽" if seller.currency in (None, "RUB") else seller.currency
+        lines = [f"📦 {seller.name} (Ozon)", f"Заказы: {q or 0} шт. на {_num(s or 0)} {cur}" if row else "Заказы: данные за этот день не загружены",
+                 "Реклама Ozon в сервис не загружается"]
+        if seller.last_error:
+            lines.append(f"⚠️ {notices.from_error(seller.last_error, 'ozon')['text']}")
+        return "\n".join(lines)
     lines = [f"📦 {seller.name}",
              f"Заказы: {q or 0} шт. на {_num(s or 0)} ₽",
              f"Реклама: {_num(spend or 0)} ₽, заказов с рекламы {ad_orders or 0}" + (f", ДРР {drr:.1f} %" if drr is not None else ""),

@@ -53,7 +53,8 @@ def total(shops: list[dict]) -> dict:
     out = {"shops_total": len(shops), "shops_in": len(inside), "excluded": excluded, "partial": partial,
            "complete": bool(inside) and not excluded and not partial}
     val = lambda k: round(sum(s["d"]["totals"].get(k) or 0 for s in inside), 2) if inside else None  # noqa: E731
-    out["orders_sum"], out["orders_qty"], out["sales_qty"] = val("orders_sum"), val("orders_qty"), val("sales_qty")
+    out["orders_sum"], out["orders_qty"] = val("orders_sum"), val("orders_qty")
+    out["sales_qty"] = val("sales_qty") if all(s["d"]["totals"].get("sales_qty") is not None for s in inside) else None
     prevs = [s["d"]["prev_totals"].get("orders_sum") for s in inside]
     prev_ok = out["complete"] and all(v is not None for v in prevs)
     out["prev_orders_sum"] = round(sum(prevs), 2) if prev_ok else None
@@ -126,7 +127,7 @@ def _problem(kind, s, urgency, title, reason, action, href, amount=None, amount_
 
 
 def shop_problems(s: dict, days: int, campaigns: list[dict], owner: bool, conn: Optional[dict] = None) -> list[dict]:
-    """Проблемы одного магазина. s: {id, name, platform, d, halted, loading, orders_supported, ads_state};
+    """Проблемы одного магазина. s: {id, name, platform, d, halted, loading, ads_state};
     campaigns: [{advert_id, name, status, spend, views, clicks, atbs, orders, order_sum}] за период."""
     out, d, base, pl = [], s["d"], f"#/shop/{s['id']}", SHORT[s["platform"]]
     span = f"за {days} {plural(days, 'день', 'дня', 'дней')}"
@@ -141,12 +142,9 @@ def shop_problems(s: dict, days: int, campaigns: list[dict], owner: bool, conn: 
                             "Открыть уведомления", "#notices", confidence=NO_DATA))
         return out
     t, gaps = d["totals"], d.get("gaps") or {}
-    if not s.get("orders_supported", True) and t["orders_sum"] is None:
-        out.append(_problem("unsupported", s, 0, f"{pl} · заказы пока не загружаются",
-                            "Ключ принят, но загрузка заказов Ozon в сервисе ещё не подключена. Это ограничение сервиса, а не отсутствие продаж.",
-                            "Открыть подключение" if owner else "", f"{base}/settings" if owner else "", confidence=WAIT))
-    elif s.get("loading"):
-        out.append(_problem("loading", s, 1, f"{pl} · первые данные загружаются", "Доступ проверен. Первая загрузка занимает до часа: площадка ограничивает частоту запросов.",
+    if s.get("loading"):
+        out.append(_problem("loading", s, 1, f"{pl} · первые данные загружаются", "Доступ проверен. Первая загрузка занимает до часа: площадка ограничивает частоту запросов."
+                            if s["platform"] == "wb" else "Доступ проверен. Сначала появятся последние две недели, затем история заказов.",
                             "Открыть магазин", base, confidence=WAIT))
     elif not t["known"]:
         missing = days - (t.get("known_days") or 0)

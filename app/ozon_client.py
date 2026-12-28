@@ -1,8 +1,8 @@
 """Клиент Ozon: Seller API (товары, остатки, продажи, финансы; ключ Client-Id + Api-Key) и Performance API
 (реклама; сервисный аккаунт client_id + client_secret, OAuth). Только официальные API Ozon.
 
-Ozon часто меняет методы (например, финансовые транзакции), поэтому парсеры ответов — в ozon_runner, и при
-первом подключении кабинета форма ответов сверяется с живыми данными.
+Ozon часто меняет методы (например, финансовые транзакции), поэтому разбор ответов отдельно (ozon_orders) и строгий:
+непонятный ответ — ошибка, а не пустой список. Форму ответов живого кабинета показывает ozon_runner.probe.
 """
 import asyncio
 import logging
@@ -11,9 +11,12 @@ from typing import Optional
 
 import httpx
 
+from . import ozon_orders
+
 log = logging.getLogger("wbads.ozon")
 SELLER = "https://api-seller.ozon.ru"
 PERF = "https://api-performance.ozon.ru"
+MAX_PAGES = 3000  # 300 тыс. отправлений за окно: больше — почти наверняка сбой курсора
 
 
 class OzonError(Exception):
@@ -54,6 +57,32 @@ class SellerAPI:
                 raise OzonError(f"{path}: Ozon {r.status_code}: {msg}")
             return r.json() if r.content else {}
         raise OzonError(f"{path}: Ozon ограничил запросы")
+
+    async def postings(self, path: str, since: str, to: str) -> list[dict]:
+        """Все отправления за период (UTC). Страницы по 100 (предел метода) и курсор; недочитанный список — ошибка."""
+        return await self._pages(path, "postings", lambda cur: {"filter": {"since": since, "to": to}, "limit": 100, "cursor": cur, "sort_dir": "ASC"},
+                                 lambda d, rows: d["has_next"])
+
+    async def stocks(self) -> list[dict]:
+        """Остатки всех товаров. Пустой курсор или пустая страница — конец списка."""
+        return await self._pages("/v4/product/info/stocks", "items", lambda cur: {"filter": {"visibility": "ALL"}, "limit": 1000, "cursor": cur},
+                                 lambda d, rows: bool(rows and d.get("cursor")))
+
+    async def _pages(self, path: str, key: str, request, more) -> list[dict]:
+        out, cur, seen = [], "", {""}
+        for _ in range(MAX_PAGES):
+            d = ozon_orders.body(await self.call(path, request(cur)))
+            rows = d.get(key)
+            if not isinstance(rows, list) or (key == "postings" and not isinstance(d.get("has_next"), bool)):
+                raise ozon_orders.OzonFormatError(f"{path}: в ответе нет списка {key} или признака продолжения")
+            out += rows
+            if not more(d, rows):
+                return out
+            cur = str(d.get("cursor") or "")
+            if cur in seen:  # курсор стоит на месте: список неполный, цикл бесконечный
+                raise ozon_orders.OzonFormatError(f"{path}: Ozon не отдал следующую страницу, список неполный")
+            seen.add(cur)
+        raise ozon_orders.OzonFormatError(f"{path}: слишком много страниц, список неполный")
 
     async def info(self) -> Optional[dict]:
         """Название компании продавца (если метод доступен ключу); None — не удалось."""

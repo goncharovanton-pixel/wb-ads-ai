@@ -567,10 +567,10 @@ function shopHead(o, active, extra = "") {
   lastShop = { id: o.seller.id, name: o.seller.name };
   drawNav(sectionOf(active), o.seller);
   const halt = o.seller.halted ? `<div class="note" style="background:var(--badbg);color:var(--bad);margin:0 0 14px"><b>Стоп-кран включён</b>: сервис ничего не отправляет на площадку по этому кабинету.${isOwner() ? ` <a href="#/shop/${o.seller.id}/settings">Снять в Настройках</a>` : ""}</div>` : "";
-  const oz = o.seller.platform === "ozon" ? `<div class="note" style="margin:0 0 14px"><b>Кабинет Ozon подключён</b>: ключи проверены и хранятся зашифрованными.
-    Загрузка заказов, остатков и рекламы Ozon в сервисе ещё не подключена. Пустые цифры ниже — это отсутствие данных, а не отсутствие продаж.</div>` : "";
+  const oz = o.seller.platform === "ozon" ? `<div class="note" style="margin:0 0 14px"><b>Заказы и остатки Ozon ещё не загружены.</b>
+    Сначала появятся последние две недели, затем история. Пустые цифры ниже — это отсутствие данных, а не отсутствие продаж.</div>` : "";
   return subNav(o, active) + halt + (o.seller.last_sync ? "" : oz) + `<div class="between"><div><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px">${marketBadge(o.seller.platform)}<b>${esc(o.seller.name)}</b>${o.seller.legal_name ? `<span class="mute">· ${esc(o.seller.legal_name)}</span>` : ""}</div><h1>${TITLE[active] || ""}</h1>
-      ${o.seller.currency && o.seller.currency !== "RUB" ? `<p class="sub" style="margin:-2px 0 4px"><span class="chip">расчёты WB в ${esc(o.seller.currency)}</span> финотчёт показан в рублях по курсу ЦБ на день операции; заказы и реклама — как прислала площадка, без пересчёта</p>` : ""}
+      ${o.seller.currency && o.seller.currency !== "RUB" ? `<p class="sub" style="margin:-2px 0 4px"><span class="chip">${o.seller.platform === "ozon" ? "заказы Ozon" : "расчёты WB"} в ${esc(o.seller.currency)}</span> ${o.seller.platform === "ozon" ? "суммы ниже — в этой валюте, без пересчёта в рубли" : "финотчёт показан в рублях по курсу ЦБ на день операции; заказы и реклама — как прислала площадка, без пересчёта"}</p>` : ""}
       <p class="sub">${o.seller.last_sync ? `Данные ${o.seller.platform === "ozon" ? "Ozon" : "WB"} обновлены ` + when(o.seller.last_sync) : "Данные ещё не загружались"}${o.seller.last_error ? ' · <a href="javascript:void 0" data-action="notices" class="mute">часть данных ждёт обновления — подробнее в уведомлениях</a>' : ""}</p></div>
     <div class="row" style="align-items:center">${extra}<button class="plain" data-action="refresh" data-id="${o.seller.id}">Обновить данные</button></div></div>${spanNote(active)}`;
 }
@@ -759,23 +759,24 @@ function renderDashboard(id) {
   const seg = `<div class="seg">${[7, 14, 30, 90].map((n) => `<button class="${n === dashDays ? "on" : ""}" data-action="dash-days" data-id="${id}" data-d="${n}">${n} дней</button>`).join("")}</div>`;
   view.innerHTML = shopHead(o, "dashboard", seg) + dashBody(id, d);
   bindCharts();
-  if (isOwner()) loadAdvice(id);
+  if (isOwner() && o.seller.platform !== "ozon") loadAdvice(id);  // советы и тарифы складов — только WB
 }
+const isOzon = (id) => (shopsList || []).some((x) => x.id === id && x.platform === "ozon");
 function dashBody(id, d, extra = "") {
   const all = id === "all", t = d.totals, dl = d.delta, owner = isOwner(), labels = d.current.map((r) => r.day);
-  const noProfit = !d.profit_coverage_pct, f = d.finance || {}, st = d.stock || {};
+  const noProfit = !d.profit_coverage_pct, f = d.finance || {}, st = d.stock || {}, oz = isOzon(id), noBuy = d.buyouts_known === false;
   if (dashMetric === "profit" && (!owner || noProfit)) dashMetric = "orders_sum";
   const prevNote = d.prev_totals.orders_sum == null ? "сравнения нет: данные неполные" : `к прошлым ${d.days} дн.`;
   const fNote = t.funnel_partial ? `воронка есть за ${t.funnel_days} из ${d.days} дн.` : "";
   const sales = group("Продажи", [
     kpi("Заказы", money(t.orders_sum), dl.orders_sum, "up", `${num(t.orders_qty)} шт. · ${prevNote}`),
-    kpi("Выкупы", num(t.sales_qty) + " шт.", dl.sales_qty, "up", `к перечислению ${money(t.sales_sum)}`),
-    kpi("Возвраты и отмены", `${num(t.returns_qty)} / ${num(t.cancels)}`, null, null, `шт. за период; отменено ${pct(t.orders_qty ? t.cancels / t.orders_qty * 100 : null, 1)} заказов`),
+    t.sales_qty == null ? kpi("Выкупы", "—", null, null, t.orders_sum == null ? "" : "выкупы Ozon сервис не загружает") : kpi("Выкупы", num(t.sales_qty) + " шт.", dl.sales_qty, "up", `к перечислению ${money(t.sales_sum)}`),
+    kpi(noBuy ? "Отмены" : "Возвраты и отмены", noBuy ? num(t.cancels) : `${num(t.returns_qty)} / ${num(t.cancels)}`, null, null, `шт. за период; отменено ${pct(t.orders_qty ? t.cancels / t.orders_qty * 100 : null, 1)} заказов`),
     kpi("Средний чек", money(t.avg_check), dl.avg_check, "up"),
     kpi("СПП", pct(t.spp), dl.spp, null, t.buyer_sum ? `покупатели заплатили ${money(t.buyer_sum)}` : "", "pp"),
     kpi("Со своего склада", pct(t.fbs_share, 0), dl.fbs_share, null, "доля заказов FBS", "pp"),
   ]);
-  const ads = group("Реклама и воронка", [
+  const ads = noBuy ? `<div class="note" style="margin:16px 0"><b>Рекламы, воронки и денег по Ozon здесь пока нет.</b> Сервис загружает только заказы и остатки, поэтому расход, ДРР, комиссию, логистику, штрафы и прибыль посчитать не из чего.</div>` : group("Реклама и воронка", [
     kpi("Реклама", money(t.ad_spend), dl.ad_spend, null, `${num(t.ad_orders)} заказов с рекламы`),
     kpi("ДРР", pct(t.drr), dl.drr, "down", "реклама / заказы", "pp"),
     kpi("CTR рекламы", pct(t.ctr, 2), dl.ctr, "up", `${num(t.ad_clicks)} кликов из ${num(t.ad_views)} показов`, "pp"),
@@ -783,7 +784,7 @@ function dashBody(id, d, extra = "") {
     kpi("Переходы в карточку", num(t.open_count), t.funnel_partial ? null : dl.open_count, "up", fNote || "все источники"),
     kpi("В корзину / в заказ", `${pct(t.cart_conv, 0)} / ${pct(t.order_conv, 0)}`, null, null, "конверсия из переходов / из корзины"),
   ]);
-  const money_ = owner ? group("Деньги", [
+  const money_ = owner && !noBuy ? group("Деньги", [
     kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? "нет данных финотчёта" : d.missing_cost ? `без себестоимости у ${d.missing_cost} тов. — прибыль завышена, ${shopA(id, "economics", "укажите")}` : d.profit_incomplete ? "часть доходов или расходов неизвестна" : "по марже товаров"),
     kpi("Маржинальность", pct(f.margin_pct), null, null, d.missing_cost ? `без себестоимости ${d.missing_cost} тов. — завышена` : `ROI ${pct(f.roi, 0)} · по финотчёту WB`),
     f.commission_rate_pct != null
@@ -798,10 +799,10 @@ function dashBody(id, d, extra = "") {
         : `${shopA(id, "settings", "укажите режим")}`),
   ]) : "";
   const stock = group("Склад", [
-    kpi("Остаток", num(st.total) + " шт.", null, null, `на WB ${num(st.wb)} · на своём складе ${num(st.mp)}`),
-    kpi("Остаток по цене продажи", money(st.retail_value), null, null, "по данным воронки WB"),
+    kpi("Остаток", num(st.total) + " шт.", null, null, `на ${oz ? "Ozon" : all ? "складах площадок" : "WB"} ${num(st.wb)} · на своём складе ${num(st.mp)}`),
+    kpi("Остаток по цене продажи", money(st.retail_value), null, null, st.retail_value == null ? "Ozon отдаёт остатки без цены" : "по данным воронки WB"),
     owner ? kpi("Остаток по себестоимости", st.cost_value == null ? "—" : money(st.cost_value), null, null, st.cost_value == null ? `${shopA(id, "economics", "укажите себестоимость")}` : `по ${num(st.cost_covered)} товарам с себестоимостью`) : "",
-    kpi("Скоро закончатся", num(d.low_stock.length), null, null, `${shopA(id, "supply", "план поставок")}`),
+    kpi("Скоро закончатся", num(d.low_stock.length), null, null, oz ? "меньше 14 дней запаса" : `${shopA(id, "supply", "план поставок")}`),
   ]);
   const m = METRIC[dashMetric];
   const val = (r) => dashMetric === "avg_check" ? (r.orders_qty ? r.orders_sum / r.orders_qty : null) : r[dashMetric];
@@ -818,13 +819,13 @@ function dashBody(id, d, extra = "") {
     + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
         ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
     ${sppCard(d, labels)}
-    <div class="grid2">${owner ? structureCard(d.structure, d.finance_period, id, d.missing_cost) : attentionCard(id, d)}${regionsCard(d.regions)}</div>
+    ${noBuy ? "" : `<div class="grid2">${owner ? structureCard(d.structure, d.finance_period, id, d.missing_cost) : attentionCard(id, d)}${regionsCard(d.regions)}</div>`}
     ${heatCard(id, d.heatmap)}
     <section><div class="between"><h2 style="margin:0">Товары за ${d.days} дн.</h2><span class="sub">нажмите на заголовок, чтобы отсортировать</span></div>
       <div class="scroll" id="prodTable">${productsTable(id, d.products, owner)}</div>
-      <p class="sub" style="margin:8px 0 0">* Выкуп — доля выкупленных заказов за 30 дней (оценка: часть заказов ещё в пути). Переходы и конверсии — по воронке WB.${owner && d.products.some((p) => p.profit_partial) ? " ** Доход товара неизвестен: в прибыли учтена только известная часть, обычно расход на рекламу." : ""}</p>
+      <p class="sub" style="margin:8px 0 0">${noBuy ? "Прочерк — сервис эти данные Ozon не загружает." : `* Выкуп — доля выкупленных заказов за 30 дней (оценка: часть заказов ещё в пути). Переходы и конверсии — по воронке WB.`}${owner && d.products.some((p) => p.profit_partial) ? " ** Доход товара неизвестен: в прибыли учтена только известная часть, обычно расход на рекламу." : ""}</p>
       ${d.products.length > PROD_LIMIT ? `<p style="margin:10px 0 0"><button class="plain small" data-action="dash-all" data-id="${id}">${dashAll ? "Свернуть" : `Показать все ${d.products.length}`}</button></p>` : ""}</section>
-    ${owner ? `<div class="grid2">${attentionCard(id, d)}${supplyTeaser(id, d)}</div>` : supplyTeaser(id, d)}`;
+    ${owner ? `<div class="grid2">${attentionCard(id, d)}${oz ? "" : supplyTeaser(id, d)}</div>` : oz ? (noBuy ? attentionCard(id, d) : "") : supplyTeaser(id, d)}`;
 }
 function sppCard(d, labels) {
   const rows = (d.spp_subjects || []).slice(0, 8);
@@ -874,7 +875,7 @@ const PCOLS = [["abc", "ABC"], ["article", "Артикул"], ["orders_qty", "З
 const PROD_LIMIT = 25;
 let dashAll = false;
 function productsTable(id, rows, owner) {
-  const cols = PCOLS.filter((c) => !c[3] || owner), { k, dir } = dashSort;
+  const cols = PCOLS.filter((c) => !c[3] || owner).map((c) => c[0] === "stock_wb" && isOzon(id) ? ["stock_wb", "На Ozon", 0] : c), { k, dir } = dashSort;
   const sorted = [...rows].sort((a, b) => {
     const x = a[k], y = b[k];
     if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;
@@ -1501,12 +1502,12 @@ async function viewProduct(id, nm) {
   const p = o.products.find((x) => x.nm_id === nm);
   if (!p) {
     // Товар без рекламы (ссылки на него есть в «Продажах» и «Финансах»): показываем продажи и остаток.
-    const s = (await api(`/sellers/${id}/sales`)).products.find((x) => x.nm_id === nm);
+    const s = (await api(`/sellers/${id}/sales`)).products.find((x) => x.nm_id === nm), oz = o.seller.platform === "ozon";
     view.innerHTML = shopHead(o, "sales") + `<section>
       <h1>Артикул ${nm}${s && s.article ? ` <span class="mute" style="font-size:15px">${esc(s.article)}</span>` : ""}
-        <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
-      <p class="mute" style="font-size:13px">Товара нет в рекламных кампаниях, поэтому ставок, кластеров и ИИ-управления у него нет.</p>
-      ${isOwner() ? adStartBlock(id, o, nm) : ""}
+        <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="${oz ? `https://www.ozon.ru/product/${nm}/` : `https://www.wildberries.ru/catalog/${nm}/detail.aspx`}">открыть на ${oz ? "Ozon" : "WB"} ↗</a></h1>
+      <p class="mute" style="font-size:13px">${oz ? "Номер товара — SKU Ozon. Выкупы и рекламу Ozon сервис пока не загружает." : "Товара нет в рекламных кампаниях, поэтому ставок, кластеров и ИИ-управления у него нет."}</p>
+      ${isOwner() && !oz ? adStartBlock(id, o, nm) : ""}
       ${s ? `<div class="tiles">${tile("Заказы 7 дн., шт.", num(s.orders_qty_7))}${tile("Заказы 7 дн., ₽", num(s.orders_sum_7))}
         ${tile("к прошлой неделе", s.orders_change_pct == null ? "—" : `<span class="${s.orders_change_pct >= 0 ? "up" : "down"}">${s.orders_change_pct > 0 ? "+" : ""}${num(s.orders_change_pct, 1)}%</span>`)}
         ${tile("Заказы сегодня", num(s.orders_today))}${tile("Заказы 30 дн., шт.", num(s.orders_qty_30))}${tile("Выкуп 30 дн., %", num(s.buyout_pct_30))}
@@ -1574,7 +1575,7 @@ async function viewProduct(id, nm) {
 async function viewSales(id) {
   const [o, d] = await Promise.all([loadOverview(id), api(`/sellers/${id}/sales`)]);
   const w = d.week, ch = w.orders_change_pct;
-  const head = `<tr><th>Артикул WB</th><th>Артикул продавца</th><th class="num">Заказы 7 дн.</th><th class="num">Сумма 7 дн., ₽</th>
+  const oz = o.seller.platform === "ozon", head = `<tr><th>${oz ? "SKU Ozon" : "Артикул WB"}</th><th>Артикул продавца</th><th class="num">Заказы 7 дн.</th><th class="num">Сумма 7 дн., ₽</th>
     <th class="num">к прошлой неделе</th><th class="num">Сегодня</th><th class="num">Выкуп 30 дн., %</th><th class="num">Остаток</th>
     <th class="num">Хватит, дн.</th><th class="num">Реклама, ₽</th><th class="num">ДРР рекламы, %</th></tr>`;
   const rows = d.products.map((p) => `<tr><td><a href="#/shop/${id}/product/${p.nm_id}">${p.nm_id}</a></td><td>${esc(p.article || "—")}</td>
@@ -1590,8 +1591,8 @@ async function viewSales(id) {
         ${tile("Остаток, шт.", num(d.stock_total))}${tile("Реклама за окно, ₽", num(d.ad_spend_total))}</div></section>
     <section><h2>Требует внимания</h2>${d.alerts.length ? `<ul class="alerts">${d.alerts.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : '<p class="mute">Тревог нет.</p>'}</section>
     <section><h2>Товары</h2><div class="scroll"><table>${rows.length ? head + rows.join("")
-      : '<tr><td class="mute">Данных о продажах нет. Нажмите «Обновить данные». Для продаж и остатков в токене WB нужна категория «Статистика».</td></tr>'}</table></div>
-      <p class="mute" style="font-size:13px;margin-bottom:0">Выкуп за 30 дней — грубая оценка: выкупы приходят позже заказов. «Хватит, дн.» — при темпе заказов последних 14 дней.</p></section>`;
+      : '<tr><td class="mute">Данных о продажах нет. Нажмите «Обновить данные».' + (oz ? "" : " Для продаж и остатков в токене WB нужна категория «Статистика».") + "</td></tr>"}</table></div>
+      <p class="mute" style="font-size:13px;margin-bottom:0">${oz ? "Выкупы, возвраты и рекламу Ozon сервис пока не загружает." : "Выкуп за 30 дней — грубая оценка: выкупы приходят позже заказов."} «Хватит, дн.» — при темпе заказов последних 14 дней.</p></section>`;
 }
 
 /* ---------- бюджеты кампаний ---------- */

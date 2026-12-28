@@ -68,9 +68,26 @@ def limits(token: str, now: float = None) -> list[dict]:
     return sorted(out, key=lambda x: x["until"])
 
 
-def from_error(err: str) -> dict:
+def _ozon(e: str) -> dict:
+    sec = e.split(":", 1)[0] if ":" in e[:30] else "Данные Ozon"
+    if "ограничил" in e or "Ozon 429" in e:
+        level, text = "warn", "Ozon временно ограничил запросы. Показываем последние данные, загрузка продолжится сама."
+    elif "Ozon 401" in e or "Ozon 403" in e:
+        level, text = "error", "Ozon отказал ключу в этих данных: ключ отозван, истёк или у него нет прав на чтение отправлений и товаров. Замените ключ в Настройках."
+    elif "не ответил" in e or re.search(r"Ozon 5\d\d", e):
+        level, text = "info", "Ozon не ответил. Повторим автоматически в следующем цикле."
+    elif "валют" in e:
+        level, text = "warn", "Заказы не загружены: валюта не указана или их несколько, складывать такие суммы нельзя. Прежние данные на месте."
+    else:
+        level, text = "warn", "Не удалось разобрать ответ Ozon, прежние данные на месте. Повторим автоматически; если повторяется — напишите нам."
+    return {"level": level, "section": sec, "text": text, "detail": e}
+
+
+def from_error(err: str, platform: str = "wb") -> dict:
     """Текст last_error -> понятное уведомление."""
     e = err or ""
+    if platform == "ozon":
+        return _ozon(e)
     head = e.split(":", 1)[0] if ":" in e[:30] else ""
     sec = head or next((t for k, t in PATHS if k in e), "Данные WB")
     if "ограничил" in e or "лимит" in e.lower():

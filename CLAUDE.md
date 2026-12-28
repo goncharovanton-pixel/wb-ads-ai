@@ -127,6 +127,9 @@
   `app/home_api.py` — `/api/home`, разбор проблемы, журнал, реклама Ozon; `static/cabinet.js` и `cabinet.css` — навигация
   из восьми разделов, главная, мастер подключения (загружаются до скрипта `index.html`). Ответ экрана, с которого ушли,
   не рисуется (`api()` сверяет адрес). Анимация склада выключена по умолчанию.
+- Ozon (`app/ozon_orders.py` — разбор, `app/ozon_runner.py` — загрузка, подробности — `docs/cabinet.md`): заказы и остатки в
+  `SaleDay` и `Stock`, nm_id = SKU. Выкупов, финансов и рекламы нет: `sales.buyouts_loaded`, `dashboard.hide_buyouts` дают
+  None, не ноль. Своя блокировка на кабинет, не `runner.LOCK`. На живом кабинете не проверено.
 - Логи — в файлах `data/logs/app.log` (год) и `data/logs/wb_limits.log` (все 429 и «осталось 0», 10 лет), gzip
   по суткам (`app/logs.py`); секреты (токен бота в URL) вырезает `logs.Redact`. Логи Docker при пересоздании пропадают.
 - Уведомления (`app/notices.py`, `GET /api/notifications`, колокольчик в шапке): ограничения WB, сбои обновления,
