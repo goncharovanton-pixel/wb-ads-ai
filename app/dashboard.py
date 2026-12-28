@@ -255,7 +255,7 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
         out.append({
             "nm_id": nm, "article": inf.get("article"), "abc": inf.get("abc"),
             "orders_qty": x["orders_qty"], "orders_sum": round(x["orders_sum"], 2),
-            "orders_delta": _pct(x["orders_sum"], x["prev_orders_sum"]),
+            "orders_delta": _pct(x["orders_sum"], x["prev_orders_sum"]), "prev_orders_sum": round(x["prev_orders_sum"], 2),
             "sales_qty": x["sales_qty"], "returns_qty": x["returns_qty"],
             "buyout_pct": inf.get("buyout_pct"),
             "spp": round(100 - x["buyer_sum"] / x["price_sum"] * 100, 1) if x["price_sum"] else None,

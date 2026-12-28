@@ -787,3 +787,20 @@ class MemoryNote(Base):
     pinned: Mapped[bool] = mapped_column(Boolean, default=False)
     log_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # из какого разговора
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Hypothesis(Base):
+    """Гипотеза, по которой владелец принял решение. Пока решения нет, она нигде не записана — считается на лету.
+
+    status: check — на проверке, confirmed — подтверждена, rejected — отклонена, insufficient — данных не хватило.
+    Само изменение в кабинете сервис не выполняет: здесь только наблюдение и результат проверки."""
+    __tablename__ = "hypotheses"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    key: Mapped[str] = mapped_column(String(80), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="check")
+    data: Mapped[str] = mapped_column(Text, default="{}")  # JSON: наблюдение, метрика и её значение на момент решения
+    note: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    user: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

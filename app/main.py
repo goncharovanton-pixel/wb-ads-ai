@@ -327,6 +327,16 @@ async def index():
     return FileResponse(INDEX)
 
 
+STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
+
+
+@app.get("/static/{name}")
+async def static_file(name: str):
+    if name not in STATIC:
+        raise HTTPException(404, "Не найдено")
+    return FileResponse(INDEX.parent / name, media_type=STATIC[name], headers={"Cache-Control": "no-cache"})
+
+
 class LoginIn(BaseModel):
     login: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1, max_length=200)
@@ -739,7 +749,7 @@ async def add_seller(body: SellerIn, user: Principal = Depends(owner), session: 
 
 
 class OzonIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
+    name: str = Field(default="", max_length=200)  # пусто — название возьмём из Ozon
     client_id: str = Field(min_length=1, max_length=64, pattern=r"^\d+$")
     api_key: str = Field(min_length=10, max_length=200)
     perf_client_id: str = Field(default="", max_length=200)
@@ -760,26 +770,32 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
     acc = await session.get(Account, user.account_id)
     if acc is not None and acc.kind != "platform" and mine >= (acc.max_cabinets or 3):
         raise HTTPException(409, f"В тестовом доступе — до {acc.max_cabinets} кабинетов.")
+    if bool(body.perf_client_id.strip()) != bool(body.perf_secret.strip()):
+        raise HTTPException(422, "Для рекламы Ozon нужны оба значения: Client ID и Client Secret. Или оставьте оба поля пустыми — рекламу можно подключить позже.")
     try:
         info = await ozon_client.SellerAPI(body.client_id, body.api_key).check()
     except ozon_client.OzonError as e:
         raise HTTPException(422, f"Ozon не принял Client-Id и API-ключ Seller API: {e}")
-    perf = None
+    perf, perf_error = None, None
     if body.perf_client_id.strip() or body.perf_secret.strip():
         try:
             perf = await ozon_client.PerfAPI(body.perf_client_id, body.perf_secret).check()
-        except ozon_client.OzonError as e:
-            raise HTTPException(422, f"Ozon не принял ключ Performance API (реклама): {e}")
-    seller = Seller(name=body.name.strip(), platform="ozon", ext_id=body.client_id.strip(),
+        except ozon_client.OzonNetworkError:
+            perf_error = "Ozon не ответил на проверку ключа рекламы. Магазин добавлен, рекламу можно подключить позже в его настройках."
+        except ozon_client.OzonError:  # реклама необязательна: из-за её ключа продажи не блокируем
+            perf_error = "Ключ рекламы Ozon не принят. Магазин добавлен, рекламу можно подключить позже в его настройках."
+    seller = Seller(name=body.name.strip() or "Магазин Ozon", platform="ozon", ext_id=body.client_id.strip(),
                     token_enc=encrypt(body.api_key.strip()), account_id=user.account_id,
                     perf_enc=encrypt(_json.dumps({"client_id": body.perf_client_id.strip(), "client_secret": body.perf_secret.strip()}))
                     if perf is not None else None)
     await refresh_connection(seller)
+    if not body.name.strip() and seller.legal_name:
+        seller.name = seller.legal_name[:200]
     session.add(seller)
     await session.flush()
     await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
     await session.commit()
-    return {**seller_out(seller, user), "check": {"seller": info, "performance": perf}, "connection": _connection_out(seller)}
+    return {**seller_out(seller, user), "check": {"seller": info, "performance": perf, "performance_error": perf_error}, "connection": _connection_out(seller)}
 
 
 @app.patch("/api/sellers/{seller_id}")
@@ -3229,3 +3245,9 @@ async def wb_tariffs(seller_id: int, user: Principal = Depends(auth), session: A
 async def finance_report(seller_id: int, days: int = 30, session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     return await finance_runner.get_report(session, seller_id, max(7, min(90, days)))
+
+
+# новая главная — отдельным модулем: ему нужны проверки входа и сводка магазина, объявленные выше
+from . import home_api  # noqa: E402
+
+app.include_router(home_api.router)
