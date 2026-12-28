@@ -17,6 +17,7 @@ from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import notify, reports
+from .cap_migration import migrate_cap_pauses
 from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
 from .auth import ROLES, Principal, check_password, hash_password, login_blocked, login_failed, login_ok, make_token, read_token
 from . import clusters as cl
@@ -107,9 +108,6 @@ def _ensure_columns(conn):
                     "perf_enc": "TEXT", "legal_name": "VARCHAR(300)", "scopes": "TEXT", "token_exp": "DATETIME",
                     "checked_at": "DATETIME"},
         "bid_changes": {"user": "VARCHAR(100)"},
-        # старые записи — это уже подтверждённые паузы (раньше «успех вызова» считался подтверждением)
-        "cap_pauses": {"state": "VARCHAR(12) DEFAULT 'confirmed'", "attempts": "INTEGER DEFAULT 1",
-                       "updated_at": "DATETIME"},
         "action_log": {"account_id": "INTEGER DEFAULT 1"},
         "tg_chats": {"account_id": "INTEGER DEFAULT 1"},
         "users": {"token_version": "INTEGER DEFAULT 0"},
@@ -120,8 +118,8 @@ def _ensure_columns(conn):
         for name, ddl in columns.items():
             if name not in have:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
-    # одна запись паузы на кампанию и сутки — защита от параллельных циклов (в старых базах таблица без ограничения)
-    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_cap_pause_day ON cap_pauses (seller_id, advert_id, day)"))
+    # cap_pauses: старые записи → ambiguous (остановку сервисом не доказать), дубли схлопываются с архивом, затем уникальность
+    migrate_cap_pauses(conn)
 
 
 @asynccontextmanager
