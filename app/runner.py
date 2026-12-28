@@ -8,15 +8,15 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from . import ad_history, dayspend
+from . import ad_history, coverage, dayspend
 from . import engine as eng
 from . import parsing
 from .bidcheck import check_bid
 from .config import settings
 from .crypto import decrypt
 from .db import Session
-from .models import AdDay, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now
-from .wb_client import WBClient, WBError, WBNetworkError, WBWait
+from .models import AppSetting, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now
+from .wb_client import ADVERTS_BATCH, WBClient, WBError, WBNetworkError, WBWait
 
 log = logging.getLogger("runner")
 RULE_FIELDS = [f.name for f in dataclasses.fields(eng.Rule)]
@@ -35,12 +35,26 @@ EXTERNAL_FREEZE_H = 6
 # запрет почти на час). Окно ведёт wb_client (MIN_GAP, переживает перезапуск): за раз — одна порция до 50
 # кампаний, остальное время все циклы работают по сохранённым ставкам. Порции: новые, активные, затем
 # приостановленные по кругу.
-_paused_turn: dict[int, int] = {}
+PAUSED_RESERVE = 10  # одна из скольких позиций порции остаётся приостановленным, даже если активных больше порции
+BID_STALE_H = 6      # ставка не подтверждена WB дольше — не повышаем: в кабинете она уже может быть другой
 
 
-def advert_batch(statuses: dict[int, int], known: set[int], size: int = 50, turn: int = 0) -> list[int]:
-    """Какие кампании спросить у WB в этот раз: сначала новые (их ещё нет в базе), потом активные,
-    остаток — приостановленные по кругу (turn сдвигает круг)."""
+def advert_batch(statuses: dict[int, int], known: set[int], size: int = ADVERTS_BATCH, turn: int = 0,
+                 fresh: dict = None) -> list[int]:
+    """Какие кампании спросить у WB в этот раз: новые (их ещё нет в базе), затем активные, остаток —
+    приостановленные. fresh {кампания: когда WB прислал ставку} — внутри группы первыми идут самые давние,
+    поэтому за несколько окон проходят все, сколько бы их ни было, и после перезапуска очередь не сбивается.
+    Без fresh — прежний порядок по номеру (turn сдвигает круг приостановленных)."""
+    if fresh is not None:
+        old = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        by_age = lambda ids: sorted(ids, key=lambda a: (_aware(fresh.get(a)) or old, a))  # noqa: E731
+        new = sorted(a for a in statuses if a not in known)[:size]
+        active = by_age(a for a, st in statuses.items() if st == 9 and a in known)
+        paused = by_age(a for a, st in statuses.items() if st != 9 and a in known)
+        room = size - len(new)
+        keep = min(len(paused), room // PAUSED_RESERVE) if len(active) >= room else 0
+        head = active[:room - keep]
+        return new + head + paused[:room - len(head)]
     new = sorted(a for a in statuses if a not in known)
     active = sorted(a for a, st in statuses.items() if st == 9 and a in known)
     paused = sorted(a for a, st in statuses.items() if st != 9 and a in known)
@@ -85,15 +99,20 @@ async def sync_seller(session, seller: Seller) -> int:
     client = WBClient(decrypt(seller.token_enc), seller.id)
     rule = await get_rule(session, seller.id)
 
-    statuses = parsing.campaign_statuses(await client.campaigns_count())
+    end = msk_now().date()
+    count = await client.campaigns_count()
+    statuses = parsing.campaign_statuses(count)
     stored = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
     known = {i.advert_id for i in stored}
-    batch = advert_batch(statuses, known, turn=_paused_turn.get(seller.id, 0))
+    fresh_at: dict = {}  # самая давняя ставка кампании: её и спрашиваем первой
+    for i in stored:
+        a, b = fresh_at.get(i.advert_id, i.bid_at), i.bid_at
+        fresh_at[i.advert_id] = None if a is None or b is None else min(_aware(a), _aware(b))
+    batch = advert_batch(statuses, known, fresh=fresh_at)
     fresh = []
     if batch:
         try:
             fresh = parsing.adverts(await client.adverts(batch))
-            _paused_turn[seller.id] = _paused_turn.get(seller.id, 0) + max(0, len(batch) - len([a for a in batch if statuses.get(a) == 9]))
         except WBWait:  # окно WB не открылось: ставки — по сохранённым, статус — из счётчика кампаний
             batch = []
         except WBError as e:  # WB ограничил список кампаний — тоже работаем по сохранённым (уведомление — из запрета)
@@ -118,16 +137,24 @@ async def sync_seller(session, seller: Seller) -> int:
             floors[(advert_id, nm_id, zone)] = rub
 
     stats = {}
-    advert_ids = sorted({r["advert_id"] for r in rows})
+    history_from = (end - timedelta(days=AD_HISTORY_DAYS - 1)).isoformat()
+    finished = parsing.finished_campaigns(count, history_from)  # потраченное завершёнными остаётся в истории
+    advert_ids = sorted({r["advert_id"] for r in rows} | set(statuses) | set(finished))
     if advert_ids:
         days = max(1, min(31, rule.window_days))
-        end = msk_now().date()
         begin = end - timedelta(days=days - 1)
         history_begin = end - timedelta(days=AD_HISTORY_DAYS - 1)  # 30 дней — для прибыли за месяц
         raw = await client.fullstats(advert_ids, min(begin, history_begin).isoformat(), end.isoformat())
         stats = parsing.fullstats(raw, today=end.isoformat(), since=begin.isoformat())
         # история по кампании/товару/дню: только upsert пришедших ключей — неполный ответ и смена статуса 9 → 7 не обнуляют
-        await ad_history.import_campaign_days(session, seller.id, parsing.ad_campaign_days(raw))
+        past = await _older_stats(session, seller.id, client, count, statuses, end.isoformat())
+        await ad_history.store(session, seller.id, raw, advert_ids, [a for a, st in statuses.items() if st == 9],
+                              min(begin, history_begin).isoformat(), end.isoformat(), end.isoformat())
+        if past:
+            await ad_history.store(session, seller.id, past[0], [], [], past[1], past[2], end.isoformat(), backfill=True)
+    else:  # рекламы нет вовсе — это подтверждённый ноль, а не пропуск
+        await coverage.mark_days(session, seller.id, "ads", coverage.day_range(history_from, end.isoformat()), end.isoformat())
+    await coverage.mark_ok(session, seller.id, "ads")
 
     old_items = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
     old_bids = {(i.advert_id, i.nm_id, i.placement): i.bid for i in old_items}
@@ -135,6 +162,7 @@ async def sync_seller(session, seller: Seller) -> int:
     old_spend = {(i.advert_id, i.nm_id): (i.spend_today, i.spend_day, i.spend_at) for i in old_items
                  if i.spend_today is not None and i.spend_day == end.isoformat()}
     stamp = now()
+    old_at = {(i.advert_id, i.nm_id, i.placement): i.bid_at for i in old_items}
     _note_external(session, seller.id, old_bids, rows)
     await session.execute(delete(Item).where(Item.seller_id == seller.id))
     for r in rows:
@@ -143,6 +171,7 @@ async def sync_seller(session, seller: Seller) -> int:
                                        stats.get((r["advert_id"], r["nm_id"])), end.isoformat(), stamp)
         session.add(Item(seller_id=seller.id, **r,
                          min_bid=floors.get((r["advert_id"], r["nm_id"], r["placement"])),
+                         bid_at=stamp if r["advert_id"] in got else old_at.get((r["advert_id"], r["nm_id"], r["placement"])),
                          views=st.get("views", 0), clicks=st.get("clicks", 0),
                          orders=st.get("orders", 0), spend=st.get("spend", 0.0),
                          revenue=st.get("revenue", 0.0),
@@ -152,6 +181,27 @@ async def sync_seller(session, seller: Seller) -> int:
     seller.last_error = None
     await session.commit()
     return len(rows)
+
+
+async def _older_stats(session, seller_id: int, client, count: dict, statuses: dict, today: str):
+    """Одно окно истории рекламы назад за проход, пока не наберётся период с сравнением. Сбой не мешает циклу."""
+    key = f"ads_history:{seller_id}"
+    mark = await session.get(AppSetting, key)
+    oldest = mark.value if mark and mark.value else (date.fromisoformat(today) - timedelta(days=AD_HISTORY_DAYS - 1)).isoformat()
+    win = ad_history.backfill_window(oldest, today)
+    if win is None:
+        return None
+    ids = sorted(set(statuses) | set(parsing.finished_campaigns(count, win[0])))
+    try:
+        raw = await client.fullstats(ids, *win)
+    except WBError as e:
+        log.warning("история рекламы, seller %s: %s", seller_id, e)
+        return None
+    if mark is None:
+        mark = AppSetting(key=key)
+        session.add(mark)
+    mark.value = win[0]
+    return raw, win[0], win[1]
 
 
 async def apply_decision(session, seller: Seller, d: Decision, source: str = "user", user: str = None):
@@ -306,6 +356,9 @@ async def decide_seller(session, seller: Seller) -> int:
                     res = dataclasses.replace(res, reason=f"{res.reason} ({ds.lag_note()})")
         else:
             res = econ
+        if res.new_bid is not None and res.new_bid > it.bid and it.bid_at is not None \
+                and now() - _aware(it.bid_at) > timedelta(hours=BID_STALE_H):
+            continue  # ставка давно не сверялась с WB: повышать от старой цифры нельзя
         if res.new_bid is None or res.new_bid == it.bid:
             continue
         d = Decision(seller_id=seller.id, advert_id=it.advert_id, nm_id=it.nm_id,
@@ -398,19 +451,25 @@ async def pace_seller(session, seller: Seller) -> int:
         return 0
     client = WBClient(decrypt(seller.token_enc), seller.id)
     rows = []
-    try:  # свежие ставки — когда окно WB открыто, иначе работаем по сохранённым
-        rows = parsing.adverts(await client.adverts(ids))
+    paused = (await session.scalars(select(Item).where(Item.seller_id == seller.id, Item.status == 11))).all()
+    live = list(items) + list(paused)
+    fresh_at: dict = {}
+    for i in live:
+        a, b = fresh_at.get(i.advert_id, i.bid_at), i.bid_at
+        fresh_at[i.advert_id] = None if a is None or b is None else min(_aware(a), _aware(b))
+    status = {i.advert_id: i.status for i in live}
+    try:  # свежие ставки — когда окно WB открыто, иначе по сохранённым; очередь общая с полным циклом
+        rows = parsing.adverts(await client.adverts(advert_batch(status, set(status), fresh=fresh_at)))
     except WBWait:
         pass
-    by_key = {(i.advert_id, i.nm_id, i.placement): i for i in items}
+    by_key = {(i.advert_id, i.nm_id, i.placement): i for i in live}
     _note_external(session, seller.id, {k: i.bid for k, i in by_key.items()}, rows)
     for r in rows:
         it = by_key.get((r["advert_id"], r["nm_id"], r["placement"]))
         if it:
-            it.bid, it.status = r["bid"], r["status"]
+            it.bid, it.status, it.bid_at = r["bid"], r["status"], now()
     today = msk_now().date().isoformat()
     # расход берём и по кампаниям на паузе: они тоже тратили сегодня и входят в дневной лимит
-    paused = (await session.scalars(select(Item).where(Item.seller_id == seller.id, Item.status == 11))).all()
     stat_ids = sorted(set(ids) | {i.advert_id for i in paused})
     stats = parsing.fullstats(await client.fullstats(stat_ids, today, today), today=today)
     stamp = now()
@@ -464,13 +523,17 @@ async def run_seller(sid: int):
                 await session.rollback()
                 await session.refresh(seller)
                 ads_error = f"Реклама: {e}"[:500]
+                await coverage.mark_error(session, seller.id, "ads", str(e))
+                await session.commit()
             try:
                 from . import sales_runner
                 await sales_runner.sync_sales(session, seller)
-            except Exception:
+            except Exception as e:
                 log.exception("sales, seller %s", sid)
                 await session.rollback()
                 await session.refresh(seller)  # rollback сбрасывает объект продавца
+                await coverage.mark_error(session, seller.id, "sales", str(e))
+                await session.commit()
             try:  # воронка по дням: лимит WB жёсткий, поэтому не чаще раза в 2 часа
                 from . import sales_runner
                 await sales_runner.sync_funnel(session, seller, min_interval_hours=2)
@@ -481,10 +544,12 @@ async def run_seller(sid: int):
             try:  # финансовый отчёт меняется раз в неделю — тянем не чаще раза в 6 часов
                 from . import finance_runner
                 await finance_runner.sync_finance(session, seller, min_interval_hours=6)
-            except Exception:
+            except Exception as e:
                 log.exception("finance, seller %s", sid)
                 await session.rollback()
                 await session.refresh(seller)  # rollback сбрасывает объект продавца
+                await coverage.mark_error(session, seller.id, "finance", str(e))
+                await session.commit()
             if ads_error:  # остальное собрали — ошибку рекламы показываем в панели
                 seller.last_error = ads_error
                 await session.commit()
@@ -511,16 +576,14 @@ CAP_MAX_ATTEMPTS = 3  # попыток паузы одной кампании з
 
 
 async def _advert_state(client, advert_id: int):
-    """Свежие статус и товары кампании из WB: (status, {nm_id}); (None, set()) — прочитать не удалось.
+    """Свежий статус кампании из WB или None — прочитать не удалось. Берём из счётчика кампаний: список кампаний
+    WB отдаёт раз в час, и после цикла ставок потолок расхода ждал бы паузы до часа.
     Статус не угадываем по успеху вызова: пауза подтверждена только тем, что WB показывает статус 11."""
     try:
-        rows = parsing.adverts(await client.adverts([int(advert_id)]))
+        count = await client.campaigns_count()
     except (WBError, WBNetworkError):
-        return None, set()
-    rows = [r for r in rows if int(r["advert_id"]) == int(advert_id)]
-    if not rows or rows[0]["status"] is None:
-        return None, set()
-    return int(rows[0]["status"]), {int(r["nm_id"]) for r in rows}
+        return None
+    return parsing.campaign_statuses(count, statuses=(4, 7, 8, 9, 11)).get(int(advert_id))
 
 
 async def _resume_capped(session, seller: Seller, client, today: str) -> str:
@@ -535,7 +598,9 @@ async def _resume_capped(session, seller: Seller, client, today: str) -> str:
         await session.refresh(cp)  # параллельный цикл мог уже обработать
         if cp.resumed or cp.state not in ("confirmed", "resuming"):
             continue
-        status, nms = await _advert_state(client, cp.advert_id)
+        status = await _advert_state(client, cp.advert_id)
+        nms = {n for n in (await session.scalars(select(Item.nm_id).where(
+            Item.seller_id == seller.id, Item.advert_id == cp.advert_id))).all()}
         if status is None:
             continue  # не знаем — не трогаем, повторим в следующем цикле
         if cp.state == "resuming" and status != 11:  # запуск начат до сбоя и уже сработал — повторять нельзя
@@ -611,7 +676,7 @@ async def enforce_cap(session, seller: Seller) -> str:
             if row.state == "attempt" and fresh:
                 continue  # попытку ведёт параллельный цикл
             # «attempt» без ответа (сбой/перезапуск) и «failed»: сначала сверяем состояние в WB
-            status, _ = await _advert_state(client, aid)
+            status = await _advert_state(client, aid)
             if status is None:
                 continue
             if status == 11:  # пауза есть, но кто её поставил — неизвестно: сами не возобновим
@@ -622,7 +687,7 @@ async def enforce_cap(session, seller: Seller) -> str:
             if status != 9 or (row.attempts or 0) >= CAP_MAX_ATTEMPTS:
                 continue
         else:
-            status, _ = await _advert_state(client, aid)
+            status = await _advert_state(client, aid)
             if status != 9:  # уже на паузе/не активна (в т. ч. поставили вручную) — не наша, не трогаем
                 continue
             row = CapPause(seller_id=seller.id, advert_id=aid, day=today, attempts=0)
@@ -637,13 +702,13 @@ async def enforce_cap(session, seller: Seller) -> str:
             await client.pause(int(aid))
         except (WBError, WBNetworkError) as e:
             row.error = str(e)[:500]
-            status, _ = await _advert_state(client, aid)
+            status = await _advert_state(client, aid)
             # ответ потерян, но пауза могла пройти — «ambiguous», а не «failed»
             row.state = "ambiguous" if status == 11 else "failed"
             row.updated_at = now()
             await session.commit()
             continue
-        status, _ = await _advert_state(client, aid)  # подтверждение — повторное чтение статуса
+        status = await _advert_state(client, aid)  # подтверждение — повторное чтение статуса
         if status == 11:
             row.state, row.error = "confirmed", None
             paused.append(aid)
@@ -657,10 +722,6 @@ async def enforce_cap(session, seller: Seller) -> str:
                 + ", ".join(map(str, paused)))
         await notify.send("⛔ " + msg, seller=seller)
     return msg
-
-
-def _aware(dt):
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 async def pace_all():

@@ -98,7 +98,7 @@ def _ensure_columns(conn):
         "stocks": {"wb_quantity": "INTEGER", "mp_quantity": "INTEGER", "balance_sum": "FLOAT", "title": "VARCHAR(300)"},
         "ad_days": {"views": "INTEGER DEFAULT 0", "clicks": "INTEGER DEFAULT 0", "orders": "INTEGER DEFAULT 0",
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
-        "items": {"spend_today": "FLOAT DEFAULT 0", "spend_day": "VARCHAR(10)", "spend_at": "DATETIME", "z_views": "INTEGER", "z_clicks": "INTEGER",
+        "items": {"bid_at": "DATETIME", "spend_today": "FLOAT DEFAULT 0", "spend_day": "VARCHAR(10)", "spend_at": "DATETIME", "z_views": "INTEGER", "z_clicks": "INTEGER",
                   "z_orders": "INTEGER", "z_spend": "FLOAT"},
         "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0",
                          "base": "FLOAT DEFAULT 0", "commission_rub": "FLOAT DEFAULT 0"},

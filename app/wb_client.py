@@ -29,6 +29,11 @@ _learned: dict[tuple, float] = {}
 # Список кампаний: X-Ratelimit-Limit 1, второй запрос в течение часа — запрет почти на час (12.2026)
 MIN_GAP = {"adverts": 3600}
 ADVERTS_BATCH = 50
+# «Статистика» отдаёт «примерно 80 000 строк» за ответ. Страницу короче этого числа считаем последней (с запасом:
+# лишний запрос стоит минуту ожидания), длиннее — обязательно спрашиваем следующую
+STAT_FULL_PAGE = 60_000
+STAT_MAX_PAGES = 20
+FIN_PAGE = 100_000
 limits_log = logging.getLogger("wbads.limits")  # журнал лимитов: пишется в logs/wb_limits.log (main)
 
 
@@ -165,6 +170,10 @@ class WBError(Exception):
 class WBWait(WBError):
     """Окно WB для метода ещё не открылось — запрос не отправлялся. Это не сбой кабинета: работаем по
     сохранённым данным и спросим, когда окно откроется."""
+
+
+class WBIncomplete(WBError):
+    """WB отдал не все страницы: импортировать такую выгрузку нельзя — недостающее выглядело бы нулём."""
 
 
 class WBNetworkError(WBError):
@@ -427,11 +436,28 @@ class WBClient:
 
     # ---- продажи и остатки (нужна категория «Статистика» в том же токене) ----
 
+    async def _stat_pages(self, name: str, date_from: str, uid: str) -> list[dict]:
+        """Все страницы «Статистики»: WB отдаёт до ~80 000 строк за раз, дальше — с lastChangeDate последней строки.
+        Граничные строки приходят дважды, поэтому собираем по ключу uid (последняя версия строки побеждает)."""
+        out: dict = {}
+        cursor = date_from
+        for _ in range(STAT_MAX_PAGES):
+            page = await self._call(name, params={"dateFrom": cursor, "flag": 0}) or []
+            for n, r in enumerate(page):
+                out[r.get(uid) or f"без номера {len(out)} {n}"] = r
+            if len(page) < STAT_FULL_PAGE:
+                return list(out.values())
+            last = max((str(r.get("lastChangeDate") or "") for r in page), default="")
+            if not last or last <= cursor:
+                raise WBIncomplete(f"{name}: WB повторяет ту же страницу (lastChangeDate {last or 'нет'}) — выгрузка неполная")
+            cursor = last
+        raise WBIncomplete(f"{name}: больше {STAT_MAX_PAGES} страниц — выгрузка неполная")
+
     async def stat_orders(self, date_from: str) -> list[dict]:
-        return await self._call("st_orders", params={"dateFrom": date_from, "flag": 0}) or []
+        return await self._stat_pages("st_orders", date_from, "srid")
 
     async def stat_sales(self, date_from: str) -> list[dict]:
-        return await self._call("st_sales", params={"dateFrom": date_from, "flag": 0}) or []
+        return await self._stat_pages("st_sales", date_from, "saleID")
 
     async def stat_stocks(self, page: int = 250000, max_pages: int = 20) -> list[dict]:
         """Текущие остатки на складах WB, офсетная пагинация (до 250 000 строк за запрос).
@@ -519,16 +545,20 @@ class WBClient:
         out, rrd_id = [], 0
         for _ in range(max_pages):
             page = await self._call("fin_detailed", json={
-                "dateFrom": date_from, "dateTo": date_to, "limit": 100000, "rrdId": rrd_id})
+                "dateFrom": date_from, "dateTo": date_to, "limit": FIN_PAGE, "rrdId": rrd_id})
             if isinstance(page, dict):  # на случай обёртки {"data": [...]}
                 page = page.get("data") or page.get("items") or []
             if not page:
                 break
             out += page
             last = page[-1].get("rrdId", page[-1].get("rrd_id"))
-            if last is None or last == rrd_id:
+            if len(page) < FIN_PAGE:
                 break
+            if last is None or last == rrd_id:
+                raise WBIncomplete("финотчёт: WB повторяет ту же страницу — отчёт неполный")
             rrd_id = last
+        else:
+            raise WBIncomplete(f"финотчёт: больше {max_pages} страниц — отчёт неполный")
         return out
 
     # ---- поисковые кластеры ----

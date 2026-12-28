@@ -224,6 +224,7 @@ class Item(Base):
     placement: Mapped[str] = mapped_column(String(20))
     bid: Mapped[float] = mapped_column(Float, default=0.0)
     min_bid: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    bid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # когда WB прислал ставку
     views: Mapped[int] = mapped_column(Integer, default=0)
     clicks: Mapped[int] = mapped_column(Integer, default=0)
     orders: Mapped[int] = mapped_column(Integer, default=0)
@@ -526,6 +527,27 @@ class AdDay(Base):
     orders: Mapped[int] = mapped_column(Integer, default=0)  # заказы с рекламы
     atbs: Mapped[int] = mapped_column(Integer, default=0)  # корзины с рекламы
     order_sum: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class DataDay(Base):
+    """Отметка полноты: источник (sales / ads) ответил по этому дню кабинета. Нет строки — день не загружен."""
+    __tablename__ = "data_days"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    source: Mapped[str] = mapped_column(String(10), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    complete: Mapped[bool] = mapped_column(Boolean, default=True)
+    note: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class SourceState(Base):
+    """Последний успешный ответ и последняя ошибка источника данных кабинета (sales, ads, stock, finance)."""
+    __tablename__ = "source_states"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    source: Mapped[str] = mapped_column(String(10), primary_key=True)
+    ok_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class AdCampaignDay(Base):

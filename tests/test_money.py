@@ -39,6 +39,14 @@ class FakeWB:
             raise self.fail_deposit
         return 100.0 + amount
 
+    async def campaigns_count(self):  # статус кампаний: сбой чтения — тот же флаг adverts_error
+        if FakeWB.adverts_error:
+            raise FakeWB.adverts_error
+        by: dict = {}
+        for i in {1, 2, 3} | set(FakeWB.status):
+            by.setdefault(FakeWB.status.get(i, 9), []).append({"advertId": i})
+        return {"adverts": [{"status": st, "advert_list": a} for st, a in by.items()]}
+
     async def adverts(self, ids):
         if FakeWB.adverts_error:
             raise FakeWB.adverts_error

@@ -25,6 +25,19 @@ def campaign_ids(payload: dict, statuses=(9, 11)) -> list[int]:
     return ids
 
 
+def finished_campaigns(payload: dict, since: str) -> list[int]:
+    """Завершённые кампании (статус 7), которые менялись не раньше since: их расход ещё в отчётном окне.
+    Если WB не прислал дату изменения, кампанию берём — лишний запрос лучше потерянных денег."""
+    ids = []
+    for group in (payload or {}).get("adverts") or []:
+        if group.get("status") == 7:
+            for a in group.get("advert_list") or []:
+                changed = str(a.get("changeTime") or "")[:10]
+                if "advertId" in a and (len(changed) != 10 or changed >= since):
+                    ids.append(a["advertId"])
+    return sorted(ids)
+
+
 def adverts(payload: Any) -> list[dict]:
     """Ответ /adv/v0/auction/adverts -> строки «кампания × товар × зона показа»."""
     rows = []

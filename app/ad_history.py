@@ -3,12 +3,48 @@
 AdDay = сумма по кампаниям + остаток старого агрегата, который ещё не объяснён кампаниями (кампании, ушедшие из
 списка активных, например 9 → 7, и дни до перехода). Остаток считается от снимка AdLegacyDay, поэтому повтор
 импорта не удваивает и не обнуляет: итог = max(старый агрегат, сумма по кампаниям) по каждому полю.
+Полнота по дням (какие дни WB отдал целиком) — в coverage.py: пропуск кампании в ответе помечает её дни.
 """
-from sqlalchemy import delete, inspect, select, text
+from datetime import date, timedelta
+from typing import Any, Iterable
 
+from sqlalchemy import func, inspect, select, text
+
+from . import coverage, parsing
 from .models import AdCampaignDay, AdDay, AdLegacyDay
 
 FIELDS = ("spend", "views", "clicks", "orders", "atbs", "order_sum")
+BACKFILL_DAYS = 180   # 90 дней периода и 90 дней сравнения
+WINDOW = 31           # больше WB за один запрос не отдаёт
+
+
+async def store(session, seller_id: int, raw: Any, asked: Iterable[int], active: Iterable[int],
+                begin: str, end: str, today: str, backfill: bool = False) -> dict[str, str]:
+    """Записать ответ fullstats за [begin, end] и отметить полноту дней. Возвращает неполные дни {день: причина}."""
+    await import_campaign_days(session, seller_id, {k: v for k, v in parsing.ad_campaign_days(raw).items() if begin <= k[2] <= end})
+    gaps: dict[str, str] = {}
+    if not backfill:
+        answered = {adv.get("advertId") for adv in raw or []}
+        last_known = dict((await session.execute(select(AdCampaignDay.advert_id, func.max(AdCampaignDay.day)).where(
+            AdCampaignDay.seller_id == seller_id, AdCampaignDay.day >= begin, AdCampaignDay.day <= end)
+            .group_by(AdCampaignDay.advert_id))).all())
+        for adv in sorted(set(asked) - answered):
+            # кампания, о расходе которой мы ничего не знаем и которая не активна, пробелом не считается
+            if adv not in last_known and adv not in set(active):
+                continue
+            for d in coverage.day_range(last_known.get(adv, begin), end):  # последний известный день мог быть неполным
+                gaps.setdefault(d, f"WB не прислал статистику кампании {adv}")
+    await coverage.mark_days(session, seller_id, "ads", coverage.day_range(begin, end), today, gaps)
+    return gaps
+
+
+def backfill_window(oldest: str, today: str):
+    """Следующее окно истории назад от самого раннего загруженного дня или None, если хватает."""
+    limit = date.fromisoformat(today) - timedelta(days=BACKFILL_DAYS)
+    end = date.fromisoformat(oldest) - timedelta(days=1)
+    if end < limit:
+        return None
+    return max(limit, end - timedelta(days=WINDOW - 1)).isoformat(), end.isoformat()
 
 
 async def import_campaign_days(session, seller_id: int, parsed: dict) -> int:
