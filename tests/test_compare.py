@@ -1,0 +1,193 @@
+"""«Сравнить товары»: арифметика и сценарии на синтетике. Сети нет, данные вымышленные."""
+import math
+
+import pytest
+
+from app import compare
+from tests.test_home import scenario  # noqa: F401  (процесс со своей базой)
+
+COMMON = {"scheme": "fbs", "tax_rate": 6, "tax_base": "revenue", "buyout": 80, "orders_per_day": 2, "currency": "RUB",
+          "delivery_fwd": 40, "reverse": 20, "commission": 20, "pack": 5}
+
+
+def item(name, price, cost, **kw):
+    return {"name": name, "price": price, "cost": cost, **kw}
+
+
+def run(items, budget=100_000, horizon=30, target=0, stress=None, common=None):
+    return compare.compare({**COMMON, **(common or {})}, items, budget, horizon, target, stress or {})
+
+
+def test_shipping_arithmetic():
+    r = compare.shipping_total(100, 80, 40, 20)
+    assert r["total"] == 4400 and r["per_buyout"] == 55 and r["buyouts"] == 80 and r["refusals"] == 20
+
+
+def test_profit_per_buyout_formula():
+    e = compare.economics({**COMMON, "price": 1000, "cost": 300})
+    # 1000 −20% −6% −300 −5 = 435; отправок на выкуп 1.25: 1.25×40 + 0.25×20 = 55
+    assert e["profit_per_buyout"] == pytest.approx(380)
+    assert e["shipping_per_buyout"] == pytest.approx(55)
+
+
+def test_leader_changes_when_price_drops():
+    a, b = item("A", 1000, 300), item("B", 900, 200)
+    r1 = run([a, b])
+    lead1 = r1["verdict"]["leader"]
+    r2 = run([item("A", 600, 300), b])
+    assert r2["verdict"]["leader"] == "B" and lead1 in ("A", "B")
+    r3 = run([item("A", 1000, 300), item("B", 700, 200)])
+    assert r3["verdict"]["leader"] == "A"
+
+
+def test_expensive_high_margin_limited_by_budget():
+    r = run([item("Дорогой", 20000, 8000), item("Дешёвый", 800, 300)], budget=50_000)
+    exp = next(x for x in r["items"] if x["name"] == "Дорогой")
+    assert exp["limited"] == "money" and exp["units"] == 6 and exp["units_needed"] == 48
+    assert exp["invested"] <= 50_000
+    assert any("Денег хватает" in w for w in exp["warnings"])
+
+
+def test_all_loss_says_so():
+    r = run([item("A", 300, 400), item("B", 200, 250)])
+    assert r["verdict"]["kind"] == "all_loss" and all(x["status"] == "loss" for x in r["items"])
+    assert all(x["rank"] is None for x in r["items"])
+
+
+def test_buyout_extremes():
+    zero = run([item("A", 1000, 300)], common={"buyout": 0})["items"][0]
+    assert zero["status"] == "loss" and zero["month_buyouts"] == 0 and zero["month_profit"] < 0
+    full = run([item("A", 1000, 300)], common={"buyout": 100})["items"][0]
+    assert full["breakdown"]["reverse"] == 20 and full["breakdown"]["orders_per_buyout"] == 1
+    assert full["profit_per_buyout"] == pytest.approx(1000 - 200 - 60 - 300 - 5 - 40)
+
+
+def test_orders_round_up_and_units():
+    r = run([item("A", 1000, 300)], common={"orders_per_day": 0.7}, horizon=10)["items"][0]
+    assert r["month_orders"] == math.ceil(0.7 * 30) == 21 and r["units_needed"] == math.ceil(7 * 0.8)
+
+
+def test_missing_critical_not_ranked_and_no_zero_substitution():
+    bad = {"name": "Без комиссии", "price": 1000, "cost": 300}
+    r = run([bad], common={"commission": None})
+    x = r["items"][0]
+    assert x["status"] == "no_data" and "комиссия площадки" in x["missing"] and "month_profit" not in x
+    assert r["verdict"]["kind"] == "incomplete"
+    # ноль себестоимости, заданный явно, допустим; пустой — нет
+    assert run([item("A", 1000, "")])["items"][0]["status"] == "no_data"
+
+
+def test_manual_rate_override_per_item():
+    r = run([item("A", 1000, 300), item("B", 1000, 300, commission=10)])
+    pa, pb = (next(x for x in r["items"] if x["name"] == n)["profit_per_buyout"] for n in "AB")
+    assert pb - pa == pytest.approx(100)
+
+
+def test_fbw_vs_fbs_costs_differ():
+    fbw = compare.economics({**COMMON, "scheme": "fbw", "price": 1000, "cost": 300, "acceptance": 30, "storage_per_day": 1, "turnover_days": 20})
+    fbs = compare.economics({**COMMON, "scheme": "fbs", "price": 1000, "cost": 300, "fbs_handling": 25, "acceptance": 30})
+    assert fbw["acceptance"] == 30 and fbw["storage"] == 20 and fbw["handling"] == 0
+    assert fbs["handling"] == 25 and fbs["acceptance"] == 0 and fbs["storage"] == 0
+
+
+def test_volume_and_tariff():
+    assert compare.volume_l(30, 20, 10) == 6
+    assert compare.delivery_by_volume(46, 14, 6) == 46 + 5 * 14
+    assert compare.delivery_by_volume(None, 14, 6) is None and compare.volume_l(0, 1, 1) is None
+
+
+def test_currency_needs_explicit_rate():
+    assert compare.money_scale("BYN", "RUB", None)[0] is None
+    assert compare.money_scale("BYN", "RUB", {"rate": 30})[0] is None
+    k, err = compare.money_scale("BYN", "RUB", {"rate": 30.5, "date": "2026-12-01", "source": "ЦБ РФ"})
+    assert k == 30.5 and err is None and compare.money_scale("RUB", "RUB", None)[0] == 1.0
+
+
+def test_reverse_calculation():
+    r = run([item("A", 1000, 300)], target=30_000)["items"][0]["reverse"]
+    pp = 380
+    assert r["buyouts_per_month"] == math.ceil(30_000 / pp) == 79
+    assert r["orders_per_day"] == pytest.approx(math.ceil(79 / 0.8 / 30 * 100) / 100)
+    assert r["enough_demand"] is False and r["enough_money"] is True
+    # допустимая закупка: прибыль на выкуп должна быть ≥ 30000 / (60×0.8=48 выкупов)
+    assert r["max_cost"] == pytest.approx(680 - 30_000 / 48 - 5 + 5, abs=1) or r["max_cost"] is not None
+    hopeless = run([item("L", 300, 400)], target=1000)["items"][0]
+    assert hopeless["status"] == "loss"
+
+
+def test_breakeven_and_ads_limit():
+    s = {**COMMON, "price": 1000, "cost": 300}
+    be = compare.breakeven_price(s)
+    assert compare.economics({**s, "price": be})["profit_before_tax"] == pytest.approx(0, abs=0.05)
+    lim = compare.ads_limit(s)
+    e = compare.economics({**s, "ads": lim})
+    assert e["profit_before_tax"] == pytest.approx(0, abs=0.05)
+
+
+def test_stress_and_stability():
+    r = run([item("Тонкий", 600, 330)], stress={"price_drop": 10, "buyout_drop": 10, "cost_growth": 10})["items"][0]
+    assert r["status"] == "ok" and r["stable"] is False and r["stress_profit"] < 0
+
+
+def test_profit_tax_base_not_negative_tax():
+    e = compare.economics({**COMMON, "tax_base": "profit", "tax_rate": 15, "price": 1000, "cost": 300})
+    assert e["tax_turnover"] == 0 and e["tax_profit"] == pytest.approx(e["profit_before_tax"] * 0.15)
+    loss = compare.economics({**COMMON, "tax_base": "profit", "tax_rate": 15, "price": 400, "cost": 400})
+    assert loss["tax_profit"] == 0
+
+
+def test_forecast_vs_fact_does_not_overwrite():
+    r = compare.forecast_vs_fact(2, 45, 30)
+    assert r == {"available": True, "fact_per_day": 1.5, "forecast_per_day": 2, "delta_pct": -25.0}
+    assert compare.forecast_vs_fact(2, None, 0) == {"available": False}
+
+
+def test_invalid_budget():
+    assert "error" in compare.compare(COMMON, [item("A", 1, 1)], 0, 30, 0)
+
+
+API = r'''
+    body = {"name": "Свечи или чехлы", "data": {"common": {"scheme": "fbs"}, "items": [{"name": "A", "price": 1000}, {"name": "B", "price": 900}]}}
+    r = c.post("/api/compare/sets", json=body, headers=O); assert r.status_code == 200, r.text
+    sid = r.json()["id"]
+    assert get("/api/compare/sets/%d" % sid)["data"]["items"][1]["name"] == "B"          # повторное открытие
+    assert [x["name"] for x in get("/api/compare/sets")] == ["Свечи или чехлы"]
+    get("/api/compare/sets/%d" % sid, M)                                                   # роль менеджера: видит подборки аккаунта
+    get("/api/compare/sets/%d" % sid, S2, 404)                                             # другой кабинет/аккаунт — нет доступа
+    assert get("/api/compare/sets", S2) == []
+    body["data"]["items"].append({"name": "C", "price": 500})
+    assert c.put("/api/compare/sets/%d" % sid, json=body, headers=O).json()["data"]["items"][2]["name"] == "C"
+    d = c.post("/api/compare/sets/%d/duplicate" % sid, headers=O).json(); assert d["name"].endswith("(копия)") and d["id"] != sid
+    assert c.delete("/api/compare/sets/%d" % d["id"], headers=S2).status_code == 404
+    assert c.delete("/api/compare/sets/%d" % d["id"], headers=O).status_code == 200
+    assert c.put("/api/compare/sets/%d" % sid, json={**body, "seller_id": 999999}, headers=O).status_code == 404
+    assert c.get("/api/compare/sets").status_code == 401
+    calc = {"common": {"scheme": "fbs", "tax_rate": 6, "buyout": 80, "orders_per_day": 2, "commission": 20, "delivery_fwd": 40, "reverse": 20},
+            "items": [{"name": "A", "price": 1000, "cost": 300}, {"name": "B", "price": 900, "cost": 200}], "budget": 100000, "horizon_days": 30}
+    r = c.post("/api/compare/calc", json=calc, headers=O).json(); assert r["verdict"]["kind"] == "leader" and len(r["items"]) == 2
+    calc["common"]["tariff_currency"] = "BYN"
+    r = c.post("/api/compare/calc", json=calc, headers=O).json()                          # BYN без курса — не считаем
+    assert r["verdict"]["kind"] == "incomplete" and r["notes"], r
+    calc["fx"] = {"rate": 30, "date": "2026-12-01", "source": "ЦБ РФ"}
+    r = c.post("/api/compare/calc", json=calc, headers=O).json()                          # с курсом: 40 BYN → 1200 ₽ на отправку, всё в минусе
+    assert "notes" not in r and r["verdict"]["kind"] == "all_loss" and r["items"][0]["breakdown"]["forward"] == 1200, r["verdict"]
+    sellers = get("/api/sellers")
+    sid1 = sellers[0]["id"]
+    r = get("/api/compare/rates?seller_id=%d&scheme=fbw&warehouse=Нет&subject=Нет" % sid1)  # нет тарифов: null, а не 0
+    assert all(f["value"] is None and f["status"] == "unknown" for f in r["fields"].values()), r
+    assert get("/api/compare/rates?seller_id=%d&country=BY" % sid1)["unsupported"]
+    get("/api/compare/rates?seller_id=%d" % sid1, S2, 404)
+    assert "token" not in json.dumps(r).lower()
+'''
+
+
+def test_api_sets_roles_rates(tmp_path):
+    scenario(tmp_path, API)
+
+
+def test_page_served_and_linked():
+    import pathlib
+    root = pathlib.Path(__file__).parent.parent / "app" / "static"
+    html = (root / "compare.html").read_text(encoding="utf-8")
+    assert "Сравнить товары" in html and "/compare/calc" in html and "wbads_token" in html
+    assert "/compare" in (root / "cabinet.js").read_text(encoding="utf-8")

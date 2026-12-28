@@ -68,6 +68,7 @@ function drawNav(active, shop) {
       return `<a href="${href}" class="${key === active ? "on" : ""}" ${key === active ? 'aria-current="page"' : ""}>${icon(key)}${label}</a>`;
     }).join("") + `</nav><div class="foot" style="margin-top:auto"><span>${esc(me ? `${me.login} · ${me.role_name}` : "")}</span>
       <span>${dryRun ? "Режим советов: на площадку ничего не отправляется" : "Боевой режим: изменения отправляются на площадку"}</span>
+      <a href="/compare" style="min-height:44px;padding:0">Сравнить товары</a>
       ${me && me.platform ? '<a href="#/focus" style="min-height:44px;padding:0">Фокус-группа</a>' : ""}
       <button class="small plain" data-action="logout">Выйти</button></div>`;
 }
@@ -146,7 +147,7 @@ function renderHome() {
   const period = wide || matchMedia("(min-width:641px)").matches
     ? `<div class="seg" role="group" aria-label="Период">${pr.periods.map((n) => `<button data-action="home-days" data-d="${n}" class="${n === s.days ? "on" : ""}" aria-pressed="${n === s.days}">${n} дн.</button>`).join("")}</div>`
     : `<label><span class="sr">Период</span><select data-change="home-days">${pr.periods.map((n) => `<option value="${n}" ${n === s.days ? "selected" : ""}>${n} дн.</option>`).join("")}</select></label>`;
-  const head = `<div class="home-head"><div><h1>Мой бизнес сегодня</h1><p class="sub">${span(pr.from, pr.to)} · полные сутки по Москве</p></div>
+  const head = `<div class="home-head"><div><h1>Мой бизнес сегодня</h1><p class="sub">${span(pr.from, pr.to)} · полные сутки по Москве · <a href="/compare">Сравнить товары до закупки</a></p></div>
     <div class="filters"><label style="display:contents"><span class="sr">Магазин</span><select data-change="home-shop">${shopOpts}</select></label>${period}
       <details class="pop"><summary aria-label="Сравнение и часовой пояс"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M5 6h14v14H5zM5 10h14M9 3v4M15 3v4"/></svg><span>Сравнение${s.compare ? ": свои даты" : ""}</span></summary><div>
         <p style="margin:0;font-size:14px">Сравниваем с ${span(pr.compare_from, pr.compare_to)} — столько же дней.</p>

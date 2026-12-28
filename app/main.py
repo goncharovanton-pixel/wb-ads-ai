@@ -327,6 +327,11 @@ async def index():
     return FileResponse(INDEX)
 
 
+@app.get("/compare")
+async def compare_page():
+    return FileResponse(INDEX.parent / "compare.html", headers={"Cache-Control": "no-cache"})
+
+
 STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
 
 
@@ -3260,3 +3265,5 @@ async def finance_report(seller_id: int, days: int = 30, session: AsyncSession =
 from . import home_api  # noqa: E402
 
 app.include_router(home_api.router)
+from . import compare_api  # noqa: E402
+app.include_router(compare_api.router)
