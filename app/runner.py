@@ -9,6 +9,7 @@ from sqlalchemy import delete, func, select, update
 
 from . import engine as eng
 from . import parsing
+from .bidcheck import check_bid
 from .config import settings
 from .crypto import decrypt
 from .db import Session
@@ -148,8 +149,30 @@ async def sync_seller(session, seller: Seller) -> int:
 
 
 async def apply_decision(session, seller: Seller, d: Decision, source: str = "user", user: str = None):
-    """Отправляет ставку в WB. Вызывать только при DRY_RUN=false.
+    """Отправляет ставку в WB. Единственный путь записи ставок: ручной, автоматический, повтор и откат
+    проходят финальную проверку bidcheck.check_bid по свежим данным из базы; при отказе в WB ничего не уходит.
     source: user — по кнопке, auto — автопилот (для истории ставок)."""
+    it = await session.scalar(select(Item).where(
+        Item.seller_id == seller.id, Item.advert_id == d.advert_id,
+        Item.nm_id == d.nm_id, Item.placement == d.placement))
+    row = await get_rule(session, seller.id)
+    prod = await session.scalar(select(Product).where(Product.seller_id == seller.id, Product.nm_id == d.nm_id))
+    allowed = True
+    if source == "auto":  # автопилот — только если владелец отдал управление и включил ИИ у товара
+        allowed = bool(seller.autopilot and prod is not None and prod.ai_enabled)
+    created = d.created_at
+    age = (now() - _aware(created)).total_seconds() / 60 if created is not None else 0.0
+    v = check_bid(payment_type=d.payment_type, current_bid=it.bid if it else None, advice_old_bid=d.old_bid,
+                  new_bid=d.new_bid, min_bid=it.min_bid if it else None, max_cpm=row.max_cpm, max_cpc=row.max_cpc,
+                  halted=bool(seller.halted), dry_run=settings.dry_run, allowed=allowed,
+                  status=d.status, advice_age_min=max(0.0, age))
+    if not v.ok:
+        if v.code == "repeat":  # уже обработанное решение не трогаем
+            return
+        if d.status in (None, "proposed"):
+            d.status = "rejected" if v.code in ("stale", "old", "noop") else "failed"
+        d.error = f"Отказ финальной проверки: {v.reason}"[:500]
+        return
     client = WBClient(decrypt(seller.token_enc), seller.id)
     try:
         await client.set_bid(d.advert_id, d.nm_id, d.placement, d.new_bid)

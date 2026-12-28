@@ -13,6 +13,8 @@
   `BID_CYCLE_MINUTES` (`runner.pace_all`: свежие ставки + расход за сегодня). Оба и кнопка «Обновить» —
   под `runner.LOCK`. Сутки — по Москве (`runner.msk_now`). История ставок — `BidChange`
   (auto / user / external — изменено вне сервиса, например XWAY).
+- `app/bidcheck.py` — единая финальная проверка ставки (`check_bid`) в `runner.apply_decision`: через неё идут ручное
+  применение, автопилот, повтор и откат. Отказ — в WB ничего не уходит, причина в `Decision.error`. Неизвестный минимум ≠ 0.
 - `app/runner.py`, `cluster_runner.py`, `sales_runner.py`, `finance_runner.py` — синхронизация и советы.
 - `app/cost_history.py` — история себестоимости (`CostPrice`: цена действует с `valid_from` до следующей записи;
   прошлые дни — по своей цене, в отчётах себестоимость продаж считается по дню продажи).
