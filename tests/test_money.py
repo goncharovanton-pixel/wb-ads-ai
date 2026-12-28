@@ -81,6 +81,9 @@ def _item(seller_id, **kw):
     d = dict(seller_id=seller_id, advert_id=1, nm_id=10, placement="combined", status=9, payment_type="cpm",
              bid=500.0, min_bid=100.0, views=5000, clicks=100, orders=0, spend=3000.0, revenue=0.0, spend_today=0.0)
     d.update(kw)
+    if d.get("spend_today") is not None:  # расход получен сегодня (МСК) — иначе он считается неизвестным
+        d.setdefault("spend_day", runner.msk_now().date().isoformat())
+        d.setdefault("spend_at", datetime.now(timezone.utc))
     return Item(**d)
 
 

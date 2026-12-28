@@ -230,6 +230,8 @@ class Item(Base):
     spend: Mapped[float] = mapped_column(Float, default=0.0)
     revenue: Mapped[float] = mapped_column(Float, default=0.0)
     spend_today: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # None — WB не прислал расход (не ноль!)
+    spend_day: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # сутки МСК, за которые получен spend_today
+    spend_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # когда получен
     # статистика именно этой зоны (поиск — по кластерам, рекомендации — остаток); None — не делится
     z_views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     z_clicks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)

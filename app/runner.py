@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, select, update
 
+from . import dayspend
 from . import engine as eng
 from . import parsing
 from .bidcheck import check_bid
@@ -141,7 +142,8 @@ async def sync_seller(session, seller: Seller) -> int:
                          orders=st.get("orders", 0), spend=st.get("spend", 0.0),
                          revenue=st.get("revenue", 0.0),
                          # WB не прислал статистику вовсе — расход неизвестен (None), а не ноль
-                         spend_today=st.get("spend_today", 0.0) if stats else None))
+                         spend_today=st.get("spend_today", 0.0) if stats else None,
+                         spend_day=end.isoformat() if stats else None, spend_at=now() if stats else None))
     seller.last_sync = now()
     seller.last_error = None
     await session.commit()
@@ -229,18 +231,13 @@ async def decide_seller(session, seller: Seller) -> int:
     await session.execute(delete(Decision).where(
         Decision.seller_id == seller.id, Decision.status == "proposed"))
 
-    # расход товара за сегодня: статистика общая для зон одной кампании, считаем кампанию один раз
-    spent_today: dict[int, float] = {}
-    unknown: set[int] = set()  # товары, по которым WB не прислал расход за сегодня
-    seen = set()
-    for it in items:
-        if (it.advert_id, it.nm_id) not in seen:
-            seen.add((it.advert_id, it.nm_id))
-            if it.spend_today is None:
-                unknown.add(it.nm_id)
-            spent_today[it.nm_id] = spent_today.get(it.nm_id, 0.0) + (it.spend_today or 0.0)
-    cabinet_spent = sum(spent_today.values())
-    over_cap = bool(seller.daily_cap) and cabinet_spent >= seller.daily_cap
+    # расход за сутки МСК: все статусы кампаний (пауза тоже тратила), одна запись на (кампания, товар),
+    # без свежего значения за эти сутки расход неизвестен
+    all_items = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
+    ds = dayspend.day_spend(all_items, msk_now().date().isoformat())
+    spent_today, unknown = ds.by_nm, ds.unknown_nm
+    cabinet_spent = ds.cabinet
+    over_cap = eng.over_limit(cabinet_spent, seller.daily_cap)
 
     zstats = await _zone_stats(session, seller.id, items)
     orders_by_zone: dict[tuple[int, str], int] = {}  # (товар, зона) -> заказы по всем кампаниям
@@ -272,15 +269,15 @@ async def decide_seller(session, seller: Seller) -> int:
             res = eng.Result(floor if it.bid > floor else None,
                              f"Потолок расхода кабинета: потрачено {cabinet_spent:.0f} из {seller.daily_cap:g} ₽ за сутки — ставка на минимум")
             urgent = True
-        elif budget and it.nm_id in unknown:
-            res = eng.Result(None, "WB не прислал расход за сегодня — темп бюджета не считаем, ставку не трогаем")
-        elif budget and spent_today.get(it.nm_id, 0.0) >= budget:
+        elif budget and eng.over_limit(spent_today.get(it.nm_id, 0.0), budget):  # жёсткий лимит: известной части достаточно
             urgent = True
             from . import notify
             name = (p.vendor_code or str(it.nm_id)) if p else str(it.nm_id)
             await notify.send(f"💸 Дневной бюджет товара {name} исчерпан: {spent_today[it.nm_id]:.0f} из {budget:g} ₽ — ставки на минимум до конца суток",
                               seller=seller, key=f"budget:{seller.id}:{it.nm_id}:{t.date()}", window=86400)
             res = eng.pace(it.payment_type, it.bid, it.min_bid, r, budget, spent_today[it.nm_id], share)
+        elif budget and it.nm_id in unknown:
+            res = eng.Result(None, "WB не прислал расход за эти сутки — темп и лимит бюджета не считаем, ставку не трогаем")
         elif low_stock:
             res = econ
         elif it.placement != "combined" and it.placement in ("search", "recommendations") \
@@ -298,6 +295,11 @@ async def decide_seller(session, seller: Seller) -> int:
             ceiling = econ.target if st.orders else None  # без заказов экономика ставку не ограничит
             res = eng.pace(it.payment_type, it.bid, it.min_bid, r, budget,
                            spent_today.get(it.nm_id, 0.0), share, ceiling)
+            if ds.lagging:  # статистика отстаёт: реальный расход может быть выше — не повышаем вслепую
+                if res.new_bid is not None and res.new_bid > it.bid:
+                    res = eng.Result(None, f"Ставку не повышаем: {ds.lag_note()}, фактический расход может быть выше", res.target)
+                else:
+                    res = dataclasses.replace(res, reason=f"{res.reason} ({ds.lag_note()})")
         else:
             res = econ
         if res.new_bid is None or res.new_bid == it.bid:
@@ -403,9 +405,14 @@ async def pace_seller(session, seller: Seller) -> int:
         if it:
             it.bid, it.status = r["bid"], r["status"]
     today = msk_now().date().isoformat()
-    stats = parsing.fullstats(await client.fullstats(ids, today, today), today=today)
-    for it in items:  # пустой ответ WB — расход неизвестен: темп по нему не считаем
+    # расход берём и по кампаниям на паузе: они тоже тратили сегодня и входят в дневной лимит
+    paused = (await session.scalars(select(Item).where(Item.seller_id == seller.id, Item.status == 11))).all()
+    stat_ids = sorted(set(ids) | {i.advert_id for i in paused})
+    stats = parsing.fullstats(await client.fullstats(stat_ids, today, today), today=today)
+    stamp = now()
+    for it in list(items) + list(paused):  # пустой ответ WB — расход неизвестен: темп по нему не считаем
         it.spend_today = stats.get((it.advert_id, it.nm_id), {}).get("spend_today", 0.0) if stats else None
+        it.spend_day, it.spend_at = (today, stamp) if stats else (None, None)
     await session.flush()
     return await decide_seller(session, seller)
 
@@ -486,16 +493,11 @@ async def run_seller(sid: int):
 
 
 async def cabinet_spend(session, seller_id: int):
-    """Расход кабинета на рекламу за сегодня, ₽ (по активным кампаниям); None — WB не прислал расход."""
-    total, seen = 0.0, set()
-    for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
-        if (it.advert_id, it.nm_id) in seen:
-            continue
-        seen.add((it.advert_id, it.nm_id))
-        if it.spend_today is None and it.status == 9:
-            return None
-        total += it.spend_today or 0.0
-    return total
+    """Расход кабинета на рекламу за сутки МСК, ₽ — по кампаниям во всех статусах;
+    None — по какой-то кампании нет свежего расхода (WB не прислал или данные прошлых суток)."""
+    items = (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all()
+    ds = dayspend.day_spend(items, msk_now().date().isoformat())
+    return None if ds.cabinet_unknown else ds.cabinet
 
 
 async def enforce_cap(session, seller: Seller) -> str:
