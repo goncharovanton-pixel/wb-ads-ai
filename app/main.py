@@ -107,6 +107,9 @@ def _ensure_columns(conn):
                     "perf_enc": "TEXT", "legal_name": "VARCHAR(300)", "scopes": "TEXT", "token_exp": "DATETIME",
                     "checked_at": "DATETIME"},
         "bid_changes": {"user": "VARCHAR(100)"},
+        # старые записи — это уже подтверждённые паузы (раньше «успех вызова» считался подтверждением)
+        "cap_pauses": {"state": "VARCHAR(12) DEFAULT 'confirmed'", "attempts": "INTEGER DEFAULT 1",
+                       "updated_at": "DATETIME"},
         "action_log": {"account_id": "INTEGER DEFAULT 1"},
         "tg_chats": {"account_id": "INTEGER DEFAULT 1"},
         "users": {"token_version": "INTEGER DEFAULT 0"},
@@ -117,6 +120,8 @@ def _ensure_columns(conn):
         for name, ddl in columns.items():
             if name not in have:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+    # одна запись паузы на кампанию и сутки — защита от параллельных циклов (в старых базах таблица без ограничения)
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_cap_pause_day ON cap_pauses (seller_id, advert_id, day)"))
 
 
 @asynccontextmanager

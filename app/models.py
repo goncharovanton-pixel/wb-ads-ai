@@ -262,12 +262,20 @@ class BidChange(Base):
 class CapPause(Base):
     """Кампании, которые сервис поставил на паузу из-за потолка расхода кабинета: в новые сутки запускает обратно."""
     __tablename__ = "cap_pauses"
+    __table_args__ = (UniqueConstraint("seller_id", "advert_id", "day", name="uq_cap_pause_day"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
     advert_id: Mapped[int] = mapped_column(BigInteger)
     day: Mapped[str] = mapped_column(String(10))  # сутки МСК, когда поставили на паузу
     resumed: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # attempt — запись сделана до вызова WB (попытка), confirmed — пауза подтверждена повторным чтением статуса,
+    # ambiguous — исход неясен (сбой/перезапуск, статус «пауза»): сервис САМ такую не возобновляет,
+    # failed — WB отказал/пауза не подтвердилась, resuming — запуск начат, resumed — запущена,
+    # released — сервис отпустил (ручное действие, ИИ выключен и т. п.), в WB ничего не отправлено
+    state: Mapped[str] = mapped_column(String(12), default="confirmed")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

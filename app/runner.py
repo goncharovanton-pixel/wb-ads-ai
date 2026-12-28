@@ -2,10 +2,11 @@
 import asyncio
 import dataclasses
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from . import dayspend
 from . import engine as eng
@@ -15,7 +16,7 @@ from .config import settings
 from .crypto import decrypt
 from .db import Session
 from .models import AdDay, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now
-from .wb_client import WBClient, WBError, WBWait
+from .wb_client import WBClient, WBError, WBNetworkError, WBWait
 
 log = logging.getLogger("runner")
 RULE_FIELDS = [f.name for f in dataclasses.fields(eng.Rule)]
@@ -507,24 +508,90 @@ async def cabinet_spend(session, seller_id: int):
     return None if ds.cabinet_unknown else ds.cabinet
 
 
+CAP_ATTEMPT_TTL = timedelta(minutes=10)  # «попытка» моложе — её ведёт параллельный цикл
+CAP_MAX_ATTEMPTS = 3  # попыток паузы одной кампании за сутки
+
+
+async def _advert_state(client, advert_id: int):
+    """Свежие статус и товары кампании из WB: (status, {nm_id}); (None, set()) — прочитать не удалось.
+    Статус не угадываем по успеху вызова: пауза подтверждена только тем, что WB показывает статус 11."""
+    try:
+        rows = parsing.adverts(await client.adverts([int(advert_id)]))
+    except (WBError, WBNetworkError):
+        return None, set()
+    rows = [r for r in rows if int(r["advert_id"]) == int(advert_id)]
+    if not rows or rows[0]["status"] is None:
+        return None, set()
+    return int(rows[0]["status"]), {int(r["nm_id"]) for r in rows}
+
+
+async def _resume_capped(session, seller: Seller, client, today: str) -> str:
+    """Возобновление: только подтверждённо остановленные САМИМ сервисом кампании прошлых суток и только после
+    повторной проверки: полномочия (ИИ товара включён), статус (всё ещё пауза — иначе кто-то уже менял),
+    стоп-кран (выше), бюджет и потолок на сегодня. Запись фиксируется до вызова: после сбоя запуск не дублируется."""
+    msg = ""
+    rows = (await session.scalars(select(CapPause).where(
+        CapPause.seller_id == seller.id, CapPause.resumed.is_(False), CapPause.day < today,
+        CapPause.state.in_(("confirmed", "resuming"))))).all()
+    for cp in rows:
+        await session.refresh(cp)  # параллельный цикл мог уже обработать
+        if cp.resumed or cp.state not in ("confirmed", "resuming"):
+            continue
+        status, nms = await _advert_state(client, cp.advert_id)
+        if status is None:
+            continue  # не знаем — не трогаем, повторим в следующем цикле
+        if cp.state == "resuming" and status != 11:  # запуск начат до сбоя и уже сработал — повторять нельзя
+            cp.state, cp.resumed, cp.error = "resumed", True, None
+            cp.updated_at = now()
+            await session.commit()
+            continue
+        if status != 11:  # запущена/изменена вручную или иначе — сервис не при чём, не вмешиваемся
+            cp.state, cp.error = "released", f"статус {status}: изменена не сервисом"
+            cp.updated_at = now()
+            await session.commit()
+            continue
+        ai = {p.nm_id for p in (await session.scalars(select(Product).where(
+            Product.seller_id == seller.id, Product.ai_enabled.is_(True), Product.nm_id.in_(nms or {0})))).all()}
+        if not ai:  # полномочия сняты: ИИ товара выключен — кампанию оставляем как есть
+            cp.state, cp.error = "released", "ИИ товара выключен: сервис не возобновляет"
+            cp.updated_at = now()
+            await session.commit()
+            continue
+        spent = await cabinet_spend(session, seller.id)
+        if seller.daily_cap and (spent is None or spent >= seller.daily_cap):
+            continue  # потолок на сегодня уже достигнут или расход неизвестен — ждём
+        try:
+            budget = (await client.budgets([int(cp.advert_id)])).get(int(cp.advert_id))
+        except (WBError, WBNetworkError):
+            continue
+        if budget is None or budget <= 0:
+            cp.error = "бюджет кампании не подтверждён или пуст — запуск отложен"
+            await session.commit()
+            continue
+        cp.state, cp.attempts, cp.updated_at = "resuming", (cp.attempts or 0) + 1, now()
+        await session.commit()  # намерение записано до вызова WB
+        try:
+            await client.start(int(cp.advert_id))
+        except (WBError, WBNetworkError) as e:
+            cp.error = str(e)[:500]
+            await session.commit()
+            continue  # остаётся «resuming»: следующий цикл сверит статус, а не запустит вслепую
+        cp.resumed, cp.state, cp.error = True, "resumed", None
+        await session.commit()
+        msg += f"Кампания {cp.advert_id} снова запущена (новые сутки после потолка расхода). "
+    return msg
+
+
 async def enforce_cap(session, seller: Seller) -> str:
     """Потолок расхода кабинета: при превышении — пауза кампаний с товарами под ИИ; в новые сутки — запуск
-    тех, что ставил на паузу сервис. Работает только при отданном управлении и без DRY_RUN/стоп-крана."""
+    тех, что ПОДТВЕРЖДЁННО поставил на паузу сервис. Попытка паузы и её подтверждение — разные состояния
+    (CapPause.state). Работает только при отданном управлении и без DRY_RUN/стоп-крана."""
     if settings.dry_run or seller.halted or not seller.autopilot:
         return ""
     client = WBClient(decrypt(seller.token_enc), seller.id)
     today = msk_now().date().isoformat()
     from . import notify
-    msg = ""
-    for cp in (await session.scalars(select(CapPause).where(
-            CapPause.seller_id == seller.id, CapPause.resumed.is_(False), CapPause.day < today))).all():
-        try:
-            await client.start(int(cp.advert_id))
-            cp.resumed, cp.error = True, None
-            msg += f"Кампания {cp.advert_id} снова запущена (новые сутки после потолка расхода). "
-        except WBError as e:
-            cp.error = str(e)[:500]
-        await session.commit()
+    msg = await _resume_capped(session, seller, client, today)
     if not seller.daily_cap:
         return msg
     spent = await cabinet_spend(session, seller.id)
@@ -532,25 +599,70 @@ async def enforce_cap(session, seller: Seller) -> str:
         return msg
     ai = {p.nm_id for p in (await session.scalars(select(Product).where(
         Product.seller_id == seller.id, Product.ai_enabled.is_(True)))).all()}
-    done_today = {c.advert_id for c in (await session.scalars(select(CapPause).where(
-        CapPause.seller_id == seller.id, CapPause.day == today))).all()}
     targets = sorted({it.advert_id for it in (await session.scalars(select(Item).where(
-        Item.seller_id == seller.id, Item.status == 9))).all() if it.nm_id in ai} - done_today)
+        Item.seller_id == seller.id, Item.status == 9))).all() if it.nm_id in ai})
     paused = []
     for aid in targets:
-        row = CapPause(seller_id=seller.id, advert_id=aid, day=today)
+        row = (await session.scalars(select(CapPause).where(
+            CapPause.seller_id == seller.id, CapPause.advert_id == aid, CapPause.day == today))).first()
+        if row is not None:
+            await session.refresh(row)
+            if row.state in ("confirmed", "ambiguous", "released", "resuming", "resumed"):
+                continue  # сегодня уже сделано (или неясно, кем) — не дублируем
+            fresh = row.updated_at is not None and now() - _aware(row.updated_at) < CAP_ATTEMPT_TTL
+            if row.state == "attempt" and fresh:
+                continue  # попытку ведёт параллельный цикл
+            # «attempt» без ответа (сбой/перезапуск) и «failed»: сначала сверяем состояние в WB
+            status, _ = await _advert_state(client, aid)
+            if status is None:
+                continue
+            if status == 11:  # пауза есть, но кто её поставил — неизвестно: сами не возобновим
+                row.state, row.updated_at = "ambiguous", now()
+                row.error = "пауза видна в WB, но исход попытки не подтверждён"
+                await session.commit()
+                continue
+            if status != 9 or (row.attempts or 0) >= CAP_MAX_ATTEMPTS:
+                continue
+        else:
+            status, _ = await _advert_state(client, aid)
+            if status != 9:  # уже на паузе/не активна (в т. ч. поставили вручную) — не наша, не трогаем
+                continue
+            row = CapPause(seller_id=seller.id, advert_id=aid, day=today, attempts=0)
+            session.add(row)
+        row.state, row.attempts, row.updated_at = "attempt", (row.attempts or 0) + 1, now()
+        try:
+            await session.commit()  # попытка записана ДО вызова WB
+        except IntegrityError:  # параллельный цикл успел раньше (уникальность кампания+сутки) — не дублируем
+            await session.rollback()
+            continue
         try:
             await client.pause(int(aid))
-            paused.append(aid)
-        except WBError as e:
+        except (WBError, WBNetworkError) as e:
             row.error = str(e)[:500]
-        session.add(row)
+            status, _ = await _advert_state(client, aid)
+            # ответ потерян, но пауза могла пройти — «ambiguous», а не «failed»
+            row.state = "ambiguous" if status == 11 else "failed"
+            row.updated_at = now()
+            await session.commit()
+            continue
+        status, _ = await _advert_state(client, aid)  # подтверждение — повторное чтение статуса
+        if status == 11:
+            row.state, row.error = "confirmed", None
+            paused.append(aid)
+        else:
+            row.state = "failed"
+            row.error = "пауза не подтверждена: статус не 11" if status is not None else "статус не прочитан"
+        row.updated_at = now()
         await session.commit()
     if paused:
         msg += (f"Потолок расхода кабинета: потрачено {spent:.0f} из {seller.daily_cap:g} ₽ — на паузу до завтра: "
                 + ", ".join(map(str, paused)))
         await notify.send("⛔ " + msg, seller=seller)
     return msg
+
+
+def _aware(dt):
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 async def pace_all():
