@@ -113,7 +113,8 @@ def test_all_eight_sections_open(browser, base, size):
     with Tab(browser, base, size) as t:
         p = t.go("#/?days=14", "#sumTotal")
         names = [x.strip() for x in p.locator("#side nav a").all_inner_texts()] if size[0] > 1100 else p.evaluate("[...document.querySelectorAll('#side nav a')].map(a => a.textContent.trim())")
-        assert names == ["Главная", "Товары", "Реклама", "Финансы", "Поставки", "Покупатели", "ИИ-менеджер", "Настройки"]
+        assert names == ["Главная", "Товары", "Реклама", "Финансы", "Поставки", "Покупатели", "ИИ-менеджер", "Настройки",
+                         "Этикетки"]  # отдельная страница /labels (agents-hq#316), не экран панели
         for i in range(8):
             if size[0] <= 1100:
                 p.click("#burger")
@@ -340,3 +341,41 @@ def test_ozon_shop_after_loading(browser, ozon, size):
             assert t.overflow() <= 0, hash_
             if shots:
                 p.screenshot(path=f"{shots}/{hash_.strip('#/').replace('/', '-').split('?')[0]}-{size[0]}.png", full_page=True)
+
+
+@pytest.mark.parametrize("size", [(390, 844), (1440, 900)])
+def test_labels_page(browser, base, size):
+    """Этикетки (agents-hq#316): ввод, ошибка по строке, предпросмотр, PDF, партия и QR."""
+    with Tab(browser, base, size=size, accept_downloads=True) as t:
+        p = t.go()
+        assert p.locator('#side a[href="/labels"]').count() == 1
+        p.goto(t.base + "labels")
+        p.wait_for_selector("#rows .item")
+        row = p.locator("#rows .item").first
+        row.locator('[data-k="code"]').fill("123")
+        p.click('[data-act="preview"]')
+        p.wait_for_selector(".item.bad .err")
+        assert "13 цифр" in text(p, ".item.bad .err")
+        row.locator('[data-k="code"]').fill("2000000000015")
+        row.locator('[data-k="name"]').fill('<img src=x onerror="throw 1"> Свеча')
+        p.click('[data-act="preview"]')
+        p.wait_for_function("document.querySelector('#preview').naturalWidth > 0")
+        with p.expect_download() as d:
+            p.click('[data-act="pdf"]')
+        assert d.value.suggested_filename == "labels.pdf"
+        p.click('[data-tab="batch"]')
+        p.click('[data-act="dup-last"]')
+        assert p.locator("#rows .item").count() == 2
+        with p.expect_download() as d:
+            p.click('[data-act="zip"]')
+        assert d.value.suggested_filename == "labels.zip"
+        assert t.overflow() <= 0
+        shot = os.environ.get("LABELS_SHOTS")
+        if shot:
+            p.click('[data-act="preview"]')
+            p.wait_for_function("document.querySelector('#preview').naturalWidth > 0")
+            p.screenshot(path=f"{shot}/labels-{size[0]}.png", full_page=True)
+        p.click('[data-tab="qr"]')
+        p.fill("#qrText", "https://example.invalid/")
+        p.click('[data-act="qr"]')
+        p.wait_for_function("document.querySelector('#qrimg').naturalWidth > 0")

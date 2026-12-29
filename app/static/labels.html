@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Этикетки — WB Ads AI</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#191919;--mute:#666;--line:#e7e8eb;--bad:#c0302f;--badbg:#fdecec;--acc:#4b3bd6}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:1280px;margin:0 auto;padding:12px}h1{font-size:22px;margin:6px 0}h2{font-size:17px;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0;min-width:0}
+label{display:grid;gap:3px;font-size:12.5px;color:var(--mute);align-content:start}
+input,select,textarea{font:inherit;color:var(--ink);padding:9px;border:1px solid #cfd2d8;border-radius:8px;min-height:44px;width:100%;background:#fff}
+input[type=checkbox]{width:20px;height:20px;min-height:0}label.check{display:flex;gap:8px;align-items:center;min-height:44px;color:var(--ink);font-size:14px}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+button{font:inherit;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}
+button.ghost{background:#fff;color:var(--acc)}button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.sub{color:var(--mute);font-size:13px;margin:0 0 8px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}.tabs button{background:#fff;color:var(--acc)}.tabs button[aria-selected=true]{background:var(--acc);color:#fff}
+.item{border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px}.item.bad{border-color:var(--bad);background:var(--badbg)}
+.err{color:var(--bad);font-weight:600;margin:6px 0 0}
+summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--acc)}
+#preview,#qrimg{max-width:100%;max-height:75vh;border:1px solid var(--line);background:#fff;display:block;margin:10px 0}
+a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
+</style></head><body><main>
+<div class="row" style="justify-content:space-between"><h1>Этикетки и штрихкоды</h1><a class="lk" href="/">← На главную</a></div>
+<p class="sub">Печатается только то, что вы ввели: коды не придумываются и не регистрируются, в магазин ничего не отправляется.
+Партия не сохраняется на сервере — после обновления страницы её нужно ввести заново.</p>
+<div id="login" hidden><section>Нужно войти в панель: <a href="/">открыть панель</a>, затем вернитесь сюда.</section></div>
+<div id="app" hidden>
+<div class="tabs" role="tablist"><button role="tab" data-tab="quick" aria-selected="true">Одна этикетка</button><button role="tab" data-tab="batch" aria-selected="false">Партия</button><button role="tab" data-tab="qr" aria-selected="false">QR-код</button></div>
+<div id="labels">
+<section><h2>Печать</h2><div class="g" id="settings"></div>
+<details><summary>Поля, шрифт и расположение</summary><div class="g" id="advanced"></div></details></section>
+<section><h2 id="rowsTitle">Этикетка</h2><div id="rows"></div>
+<div class="row" id="batchActions"><button class="ghost" data-act="add">+ Товар</button><button class="ghost" data-act="add-box">+ Короб/паллета</button><button class="ghost" data-act="add-care">+ Наклейка ухода</button><button class="ghost" data-act="dup-last">Дублировать последнюю</button><button class="ghost" data-act="clear">Очистить</button></div></section>
+<section><h2>Проверка и файлы</h2>
+<div class="row"><button data-act="preview">Предпросмотр</button><button data-act="pdf">Скачать PDF</button><button class="ghost" data-act="print">Печать</button><button class="ghost" data-act="zip">ZIP по строкам</button></div>
+<p class="sub" style="margin-top:8px">В окне печати выберите масштаб 100 % («Фактический размер»), отключите «По размеру страницы» и колонтитулы, задайте размер бумаги как у этикетки. Сначала напечатайте одну и проверьте сканером: печать на вашем принтере мы не проверяли.</p>
+<p id="msg" role="status"></p>
+<div class="row" id="pager" hidden><button class="ghost" data-act="prev">←</button><span id="pageNo"></span><button class="ghost" data-act="next">→</button></div>
+<img id="preview" alt="Предпросмотр страницы PDF" hidden></section>
+</div>
+<section id="qr" hidden><h2>Универсальный QR-код</h2><p class="sub">Текст или ссылка кодируются как есть; сервис их не открывает.</p>
+<label>Текст или ссылка<textarea id="qrText" rows="3" maxlength="1000"></textarea></label>
+<div class="g" style="margin-top:10px"><label>Формат<select id="qrFormat"><option value="png">PNG</option><option value="svg">SVG</option><option value="jpeg">JPEG</option></select></label>
+<label>Сторона, пикселей<input id="qrSize" type="number" value="600" min="100" max="2000"></label></div>
+<div class="row" style="margin-top:10px"><button data-act="qr">Создать</button><a class="lk" id="qrSave" hidden>Скачать</a></div><p id="qrMsg" role="status"></p><img id="qrimg" alt="QR-код" hidden></section>
+</div></main>
+<script src="/static/labels.js"></script>
+</body></html>

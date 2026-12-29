@@ -333,7 +333,12 @@ async def compare_page():
     return FileResponse(INDEX.parent / "compare.html", headers={"Cache-Control": "no-cache"})
 
 
-STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
+@app.get("/labels")
+async def labels_page():
+    return FileResponse(INDEX.parent / "labels.html", headers={"Cache-Control": "no-cache"})
+
+
+STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript", "labels.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
 
 
 @app.get("/static/{name}")
@@ -3354,3 +3359,5 @@ from . import home_api  # noqa: E402
 app.include_router(home_api.router)
 from . import compare_api  # noqa: E402
 app.include_router(compare_api.router)
+from .labels import api as labels_api  # noqa: E402
+app.include_router(labels_api.router)
