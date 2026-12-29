@@ -86,28 +86,42 @@
 
 ## Выкладка (только по решению Антона)
 
-1. **Сначала копия базы.** Приложение делает копию при запуске уже *после* миграций, поэтому она не годится
-   для отката. На сервере, в `/root/wb-ads-ai`, до обновления:
-   `docker compose exec app python -c "import sqlite3; s=sqlite3.connect('/srv/data/wbads.db'); d=sqlite3.connect('/srv/data/backups/before-335.db'); s.backup(d)"`
-2. На своём компьютере: `pip install -r requirements.txt` в `.venv` (новые зависимости), затем
-   `./deploy/deploy.sh`. Процедура не менялась.
-   Проверить копию до продолжения (ответ должен быть `ok`):
-   `docker compose exec app python -c "import sqlite3; print(sqlite3.connect('file:/srv/data/backups/before-335.db?mode=ro', uri=True).execute('PRAGMA integrity_check').fetchone()[0])"`
-   Флаги в `.env` выкладка не меняет: `LABEL_EDITOR` без значения — выключен, `DRY_RUN` оставить как есть на сервере.
-3. Проверка версии: `/api/health` отвечает `{"ok": true}`, `/labels` и `/terms` отдают 200 (на прежней версии — 404).
-   Номера версии `/api/health` не сообщает.
+**Записи в кабинеты после выкладки выключены**: `docker-compose.yml` задаёт `DRY_RUN=true`, что бы ни стояло в `.env`.
+Не отправляются ставки, пополнения, пауза и запуск по потолку расхода, кампании, минус-фразы, поставки и ответы на
+отзывы и чаты. Кампании в WB продолжают тратить по текущим ставкам и бюджетам — следите за ними в кабинете WB.
+Включать только после проверки на своём кабинете: `RELEASE_DRY_RUN=false` в `.env` (любое значение, кроме
+`1`, `true`, `yes`, `on`, приложение считает разрешением записи — опечатка тоже включит её), затем `docker compose up -d app`.
+Ручной `python -m app.supply_test` `DRY_RUN` не проверяет — не запускайте его.
+
+1. На сервере посмотреть кампании на паузе по потолку (новая версия сама их не запустит):
+   `docker compose exec app python -c "import sqlite3; print(sqlite3.connect('/srv/data/wbads.db').execute('SELECT seller_id, advert_id, day FROM cap_pauses WHERE resumed=0').fetchall())"`
+2. На своём компьютере, в папке проекта: `git checkout main && git pull`, `.venv/bin/pip install -r requirements.txt`,
+   затем `./deploy/deploy.sh`. Скрипт прогонит тесты, сделает копию базы `data/backups/before-deploy-*.db`
+   с `integrity_check` (не `ok` — выкладка остановится) и только потом обновит сервер.
+3. Проверка: скрипт печатает `DRY_RUN = True`; `/api/health` отвечает `{"ok": true}`, `/labels` и `/terms` отдают 200.
+4. Забрать копию базы к себе: `scp root@IP_СЕРВЕРА:/root/wb-ads-ai/data/backups/before-deploy-* .`
+
+Если контейнер `app` не работает, `deploy.sh` остановится на копии базы: сделайте копию вручную через
+`docker compose run --rm app python -c ...` и только потом обновляйте.
 
 Из сеанса разработки доступа к серверу нет; секреты не читались. Если сайт завис — `diagnose-hang.md`.
 
 ## Откат
 
-1. Если используются паузы по потолку расхода: старый код запустит **все** невозобновлённые паузы, в том числе
-   те, что новая версия намеренно оставляет. До запуска старой версии:
-   `docker compose exec app python -c "import sqlite3; c=sqlite3.connect('/srv/data/wbads.db'); c.execute(\"UPDATE cap_pauses SET resumed=1 WHERE resumed=0 AND state IN ('ambiguous','released','failed','attempt')\"); c.commit()"`
-2. Выложить прежний коммит тем же `deploy.sh` (на копии репозитория с `0b23a6f`). Новые таблицы и колонки старый
-   код не использует. `tar` не удаляет новые файлы из `app/` на сервере, но старый код их не подключает.
-3. Если нужно вернуть и данные: остановить `app`, заменить `data/wbads.db` копией `before-335.db` и убрать
-   рядом `wbads.db-wal` и `wbads.db-shm`. Изменения после выкладки при этом пропадут.
+Старый код по умолчанию берёт `DRY_RUN` из `.env` и запускает все невозобновлённые паузы. Поэтому строго по порядку,
+на сервере в `/root/wb-ads-ai`:
+
+1. В `.env` поставить `DRY_RUN=true`.
+2. `docker compose stop app`
+3. `docker compose run --rm app python -c "import sqlite3; c=sqlite3.connect('/srv/data/wbads.db'); c.execute('UPDATE cap_pauses SET resumed=1 WHERE resumed=0'); c.commit()"`
+4. Выложить прежний коммит `0b23a6f` тем же способом (`git archive` этого коммита на сервер, `docker compose build app && docker compose up -d`).
+   Новые таблицы и колонки старый код не использует. `tar` не удаляет новые файлы из `app/`, но старый код их не подключает.
+5. Если нужно вернуть и данные: остановить `app`, заменить `data/wbads.db` копией `before-deploy-*.db`, снятой
+   **перед первой** выкладкой этого выпуска (более поздние уже с новой схемой), убрать рядом `wbads.db-wal` и
+   `wbads.db-shm`, **повторить шаг 3** (в копии паузы снова невозобновлённые), затем `docker compose up -d`.
+   Изменения после выкладки при этом пропадут.
+
+После шага 3 все кампании, стоявшие на паузе по потолку расхода, придётся запускать вручную.
 
 Таблицу `ad_gaps` старый код не читает и при своей работе может пометить такой день полным; после повторной выкладки
 кандидата незакрытые пропуски из текущего окна снова делают дни неполными.

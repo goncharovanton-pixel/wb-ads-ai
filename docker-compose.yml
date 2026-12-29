@@ -11,6 +11,9 @@ services:
       # база SQLite в ./data на сервере: туда же копируется база с Mac, там же копии (backups)
       DATABASE_URL: sqlite+aiosqlite:////srv/data/wbads.db
       BACKUP_DIR: /srv/data/backups
+      # Записи в кабинеты выключены, пока владелец явно не включит: RELEASE_DRY_RUN=false в .env (agents-hq#335).
+      # Значение перекрывает DRY_RUN из .env.
+      DRY_RUN: ${RELEASE_DRY_RUN:-true}
     volumes:
       - ./data:/srv/data
     expose:
