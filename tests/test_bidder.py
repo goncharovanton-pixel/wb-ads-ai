@@ -98,3 +98,17 @@ def test_cluster_config_relative_validation():
         with pytest.raises(ValueError):
             cl.validate(bad)
     assert cl.validate({})["relative_cr_factor"] == 3.0  # старые конфигурации получают значение по умолчанию
+
+
+def test_pace_conflict_min_over_cap_does_not_raise():
+    from app import engine as eng
+    r = eng.pace("cpm", 400, 700, eng.Rule(max_cpm=600), 1500, 50, 0.7)
+    assert r.new_bid is None and "выше вашего потолка" in r.reason
+
+
+def test_economy_decrease_wins_over_budget_pace():
+    from app import engine as eng
+    st = eng.Stats(views=5000, clicks=60, orders=0)
+    rule = eng.Rule(max_cpm=600)
+    econ = eng.decide("cpm", 400, 100, st, rule, eng.Economics(margin=-50))
+    assert econ.new_bid == 340

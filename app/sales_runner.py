@@ -1,15 +1,16 @@
 """Продажи и остатки: сбор из API «Статистика» и сводка для пульта и менеджера."""
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from . import parsing, sales
+from . import coverage, dayspend, parsing, sales
 from .crypto import decrypt
 from .models import AppSetting, FunnelDay, Item, Product, RegionDay, SaleDay, Seller, Stock
+from .runner import msk_now
 from .wb_client import WBClient, WBError
 
-HISTORY_DAYS = 62  # 30 дней + прошлые 30 для сравнения в сводке
+HISTORY_DAYS = 90  # WB хранит заказы и выкупы 90 дней; что старше — копится в базе с первого подключения
 FULL_EVERY_H = 6   # полная загрузка истории не чаще, остальное — последние дни (лимиты «Статистики» WB)
 LIGHT_DAYS = 3
 BUYOUT_MIN_ORDERS = 10
@@ -21,14 +22,15 @@ _funnel_sync: dict[int, datetime] = {}
 async def sync_sales(session, seller: Seller) -> int:
     """Тянет заказы, выкупы и остатки. Возвращает число строк «товар × день»."""
     client = WBClient(decrypt(seller.token_enc), seller.id)
-    # Полная история (62 дня) — раз в FULL_EVERY_H часов, в остальные циклы — последние LIGHT_DAYS дней.
+    # Полная история (90 дней) — раз в FULL_EVERY_H часов, в остальные циклы — последние LIGHT_DAYS дней.
     # WB отдаёт строки, изменённые с dateFrom: все заказы и выкупы, созданные с этой даты, в ответе есть,
     # поэтому дни с dateFrom пересобираются целиком. Отмена старого заказа догонит при полной загрузке.
     mark_key = f"sales_full:{seller.id}"
     mark = await session.get(AppSetting, mark_key)
     full = mark is None or not mark.value or (
         datetime.now(timezone.utc) - datetime.fromisoformat(mark.value) >= timedelta(hours=FULL_EVERY_H))
-    date_from = (date.today() - timedelta(days=HISTORY_DAYS if full else LIGHT_DAYS)).isoformat()
+    msk_today = msk_now().date()
+    date_from = (msk_today - timedelta(days=HISTORY_DAYS if full else LIGHT_DAYS)).isoformat()
     orders = await client.stat_orders(date_from)
     rows = parsing.sales_days(orders, await client.stat_sales(date_from))
     rows = [r for r in rows if r["day"] >= date_from]
@@ -38,7 +40,7 @@ async def sync_sales(session, seller: Seller) -> int:
     except WBError:
         stock = None
     try:  # воронка за 7 дней: остатки и на складах WB, и на своём складе (FBS)
-        today = date.today()
+        today = msk_today
         funnel = parsing.funnel_products(await client.funnel_products(
             (today - timedelta(days=FUNNEL_DAYS - 1)).isoformat(), today.isoformat()))
     except WBError as e:
@@ -60,6 +62,10 @@ async def sync_sales(session, seller: Seller) -> int:
         await session.execute(delete(Stock).where(Stock.seller_id == seller.id))
         for nm_id, s in stock.items():
             session.add(Stock(seller_id=seller.id, nm_id=nm_id, **s))
+        await coverage.mark_ok(session, seller.id, "stock")
+    today_s = msk_today.isoformat()
+    await coverage.mark_days(session, seller.id, "sales", coverage.day_range(date_from, today_s), today_s)
+    await coverage.mark_ok(session, seller.id, "sales")
     await session.flush()
 
     # «на сколько дней хватит остатка» теперь считается само и попадает в движок ставок
@@ -107,7 +113,7 @@ async def sync_funnel(session, seller: Seller, min_interval_hours: float = 2) ->
     if min_interval_hours and last and datetime.now(timezone.utc) - last < timedelta(hours=min_interval_hours):
         return 0
     client = WBClient(decrypt(seller.token_enc), seller.id)
-    today = date.today()
+    today = msk_now().date()
     start = (today - timedelta(days=FUNNEL_DAYS - 1)).isoformat()
     nm_ids = sorted({s.nm_id for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller.id))).all()}
                     | {r.nm_id for r in (await session.scalars(select(SaleDay).where(
@@ -124,10 +130,11 @@ async def sync_funnel(session, seller: Seller, min_interval_hours: float = 2) ->
 
 
 async def get_digest(session, seller_id: int) -> dict:
+    rows = (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()
     days = [{"nm_id": r.nm_id, "day": r.day, "article": r.article, "orders_qty": r.orders_qty,
              "orders_sum": r.orders_sum, "cancels": r.cancels, "sales_qty": r.sales_qty,
-             "sales_sum": r.sales_sum, "returns_qty": r.returns_qty}
-            for r in (await session.scalars(select(SaleDay).where(SaleDay.seller_id == seller_id))).all()]
+             "sales_sum": r.sales_sum, "returns_qty": r.returns_qty} for r in rows]
+    platform = await session.scalar(select(Seller.platform).where(Seller.id == seller_id))
     stock = {s.nm_id: {"quantity": s.quantity, "in_way": s.in_way, "article": s.article, "subject": s.subject}
              for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all()}
     ads: dict[int, dict] = {}
@@ -140,4 +147,14 @@ async def get_digest(session, seller_id: int) -> dict:
         a["spend"] += it.spend
         a["orders"] += it.orders
         a["revenue"] += it.revenue
-    return sales.build_digest(days, stock, ads, date.today())
+    today = msk_now().date()
+    _, gaps = await coverage.known_days(session, seller_id, "sales", (today - timedelta(days=14)).isoformat(),
+                                        (today - timedelta(days=1)).isoformat())
+    out = sales.build_digest(days, stock, ads, today, complete=not gaps, buyouts=sales.buyouts_loaded(platform, rows))
+    # расход на рекламу в сводке подтверждён, только если источник отвечает и кампании пришли все
+    partial = await session.scalar(select(Item.id).where(Item.seller_id == seller_id, Item.stats_partial.is_(True)).limit(1))
+    failed = ((await coverage.states(session, seller_id)).get("ads") or {}).get("error")
+    stored = (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all()
+    doubt = dayspend.day_spend(stored, today.isoformat()).doubt  # неизвестен, просрочен или прошлых суток
+    out["ads_complete"] = platform != "ozon" and not (partial or failed or doubt)
+    return out

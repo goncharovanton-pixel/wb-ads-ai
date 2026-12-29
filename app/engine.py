@@ -179,6 +179,12 @@ def plan_share(hour: int, minute: int = 0) -> float:
     return done / sum(HOUR_WEIGHTS)
 
 
+def over_limit(spent: float, limit: Optional[float]) -> bool:
+    """Жёсткий лимит дневного расхода: достигнут или превышен. Это не целевой темп (`pace`):
+    темп — ориентир на день, лимит — граница, после которой ставку не поднимаем и не пополняем."""
+    return bool(limit) and spent >= limit
+
+
 def pace(payment_type: str, bid: float, min_bid: Optional[float], rule: Rule,
          budget: float, spent_today: float, share: float, ceiling: Optional[float] = None) -> Result:
     """Ставка по темпу расхода дневного бюджета товара.
@@ -187,6 +193,9 @@ def pace(payment_type: str, bid: float, min_bid: Optional[float], rule: Rule,
     """
     floor = min_bid or 0.0
     cap = rule.max_cpc if payment_type == "cpc" else rule.max_cpm
+    if floor > cap:  # конфликт минимума WB и потолка владельца: ничего не меняем, объясняем
+        return Result(None, f"Минимальная ставка WB {floor:g} ₽ выше вашего потолка {cap:g} ₽ — "
+                            f"ставку не меняем: поднимите потолок или остановите кампанию")
     by_economy = ceiling is not None and ceiling < cap
     top = max(floor, min(cap, ceiling) if ceiling is not None else cap)
     plan = budget * share

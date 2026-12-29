@@ -99,7 +99,7 @@ FORMAT = "wb-ads-ai-memory/1"
 def export_json(shop: str, notes: list[dict], logs: list[dict], changes: list[dict]) -> dict:
     return {"format": FORMAT, "shop": shop,
             "notes": [{k: n.get(k) for k in ("kind", "text", "nm_id", "source", "pinned")} |
-                      {"created_at": str(n.get("created_at") or "")} for n in notes],
+                      {"created_at": str(n.get("created_at") or ""), "from_talk": n.get("log_id") is not None} for n in notes],
             "ai_log": [{k: l.get(k) for k in ("kind", "user", "question", "answer", "model")} |
                        {"created_at": str(l.get("created_at") or "")} for l in logs],
             "wb_changes": changes}
@@ -139,7 +139,9 @@ def import_notes(data: dict, existing: list[str]) -> list[dict]:
         seen.add(_key(text))
         out.append({"kind": n.get("kind") if n.get("kind") in KINDS else "fact", "text": text[:1000],
                     "nm_id": n.get("nm_id") if isinstance(n.get("nm_id"), int) else None,
-                    "pinned": bool(n.get("pinned")), "source": "import"})
+                    "pinned": bool(n.get("pinned")), "source": "import",
+                    # запись из разговора остаётся скрытой от менеджера: номер 0 не совпадает ни с одним его разговором
+                    **({"log_id": 0} if n.get("from_talk") or n.get("source") == "ai" else {})})
     return out
 
 

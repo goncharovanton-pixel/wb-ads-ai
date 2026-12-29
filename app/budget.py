@@ -40,7 +40,9 @@ def plan_topup(rule: dict, budget: Optional[float], topped_today: float,
     if left < MIN_DEPOSIT:
         return 0, f"лимит пополнений за сутки исчерпан: уже {topped_today:.0f} из {float(rule.get('daily_cap') or 0):.0f} ₽"
     portion = min(portion, left)
-    if money is not None and money < portion:
+    if money is None:  # баланс неизвестен (WB не вернул поле): вслепую не пополняем
+        return 0, f"баланс источника «{SOURCES.get(int(rule.get('source', 1)), ('?',))[0]}» неизвестен — не пополняем"
+    if money < portion:
         return 0, f"на источнике «{SOURCES.get(int(rule.get('source', 1)), ('?',))[0]}» {money:.0f} ₽, нужно {portion} ₽"
     return portion, (f"бюджет {budget:.0f} ₽ ниже порога {threshold:.0f} ₽: пополнить на {portion} ₽ "
                      f"(за сутки будет {topped_today + portion:.0f} из {float(rule.get('daily_cap') or 0):.0f} ₽)")

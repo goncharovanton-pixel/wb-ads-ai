@@ -3,7 +3,7 @@
 усредняются. Объекты товаров получают shop_id и shop, чтобы ссылки вели в нужный магазин. Чистая логика."""
 from typing import Optional
 
-from .dashboard import METRICS, _pct, derived
+from .dashboard import FUNNEL, METRICS, _pct, derived
 
 PP = ("drr", "spp", "ctr", "cart_conv", "order_conv", "fbs_share")
 DELTA = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "ad_spend", "profit", "avg_check", "cpc",
@@ -21,8 +21,9 @@ def _rows(series: list[list[dict]]) -> list[dict]:
     for i in range(max((len(s) for s in series), default=0)):
         day = [s[i] for s in series if i < len(s)]
         row = {"day": day[0]["day"]}
-        for m in METRICS:
-            row[m] = _sum(r.get(m) for r in day)
+        for m in METRICS:  # неизвестный день одного магазина — неизвестный общий день, а не провал графика
+            vals = [r.get(m) for r in day]
+            row[m] = None if m not in FUNNEL and any(v is None for v in vals) else _sum(vals)
         row["ads_known"] = all(r.get("ads_known") for r in day)
         row["known"] = all(r.get("known") for r in day)
         row["funnel_known"] = all(r.get("funnel_known") for r in day)
@@ -37,6 +38,9 @@ def _rows(series: list[list[dict]]) -> list[dict]:
 
 def _totals(ts: list[dict]) -> dict:
     t = {m: _sum(x.get(m) for x in ts) for m in METRICS}
+    for m in ("sales_qty", "sales_sum", "returns_qty"):  # выкупы части магазинов неизвестны — общих нет
+        if any(x.get(m) is None for x in ts):
+            t[m] = None
     t["funnel_days"] = min((x.get("funnel_days") or 0 for x in ts), default=0)
     z = {m: t[m] if t[m] is not None else 0 for m in METRICS}
     t.update(derived(z, t["funnel_days"] > 0))
@@ -45,7 +49,22 @@ def _totals(ts: list[dict]) -> dict:
     t["ads_known"] = all(x.get("ads_known", True) for x in ts)
     t["known"] = all(x.get("known", True) for x in ts)
     t["funnel_partial"] = any(x.get("funnel_partial") for x in ts)
+    if not (t["ads_known"] and t["known"]):
+        t["drr"] = None
+    if any(x.get("profit") is None for x in ts):  # прибыль части магазинов неизвестна — общей нет
+        t["profit"] = None
     return t
+
+
+def usable(shop: dict, d: dict) -> Optional[str]:
+    """Почему магазин нельзя сложить с остальными (None — можно)."""
+    if shop.get("currency") not in (None, "RUB"):
+        return f"заказы в {shop['currency']}: с рублями не складываем"
+    if not d or not d.get("totals"):
+        return "сводка не собрана"
+    if d["totals"].get("orders_sum") is None:
+        return "заказы ещё не загружены"
+    return None
 
 
 def _finance(fs: list[dict]) -> dict:
@@ -79,9 +98,10 @@ def _finance(fs: list[dict]) -> dict:
 
 def merge(parts: list[tuple[dict, dict]]) -> dict:
     """parts: [(магазин {id, name}, сводка магазина)] -> общая сводка той же формы."""
-    parts = [(s, d) for s, d in parts if d and d.get("current")]
+    excluded = [{"id": s["id"], "name": s["name"], "reason": why} for s, d in parts if (why := usable(s, d))]
+    parts = [(s, d) for s, d in parts if not usable(s, d)]
     if not parts:
-        return {}
+        return {"excluded": excluded} if excluded else {}
     many = len(parts) > 1
     tag = (lambda s, x: f"[{s['name']}] {x}") if many else (lambda s, x: x)
     d0 = parts[0][1]
@@ -96,6 +116,13 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
             for k in ("ad_spend", "drr", "profit", "ctr", "cpc"):
                 out["prev_totals"][k] = None
     t, tp = out["totals"], out["prev_totals"]
+    out["excluded"] = excluded
+    if excluded or not t["known"]:  # охват неполный: динамика части магазинов выглядела бы общей
+        tp = out["prev_totals"] = {k: None for k in t}
+    elif not t["ads_known"]:
+        tp = out["prev_totals"] = {**tp, **{k: None for k in ("ad_spend", "drr", "profit", "ctr", "cpc")}}
+    out["profit_incomplete"] = bool(excluded) or any(d.get("profit_incomplete") for _, d in parts)
+    out["ad_spend_unknown_margin"] = round(sum(d.get("ad_spend_unknown_margin") or 0 for _, d in parts), 2)
     out["delta"] = {k: _pct(t.get(k), tp.get(k)) for k in DELTA}
     for k in PP:
         out["delta"][k] = round(t[k] - tp[k], 1) if t.get(k) is not None and tp.get(k) is not None else None
@@ -134,7 +161,8 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
                       "top_regions": [{"region": k, "orders_qty": v, "share": round(v / total_r * 100, 1) if total_r else None}
                                       for k, v in sorted(reg.items(), key=lambda kv: -kv[1])[:10]]}
     st = [d.get("stock") or {} for _, d in parts]
-    out["stock"] = {k: _sum(x.get(k) for x in st) or 0 for k in ("total", "wb", "mp", "retail_value")}
+    out["stock"] = {k: _sum(x.get(k) for x in st) or 0 for k in ("total", "wb", "mp")}
+    out["stock"]["retail_value"] = None if any(x.get("total") and x.get("retail_value") is None for x in st) else _sum(x.get("retail_value") for x in st) or 0
     cv = [x.get("cost_value") for x in st if x.get("cost_value") is not None]
     out["stock"]["cost_value"] = round(sum(cv), 2) if cv else None
     out["stock"]["cost_covered"] = sum(x.get("cost_covered") or 0 for x in st)

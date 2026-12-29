@@ -3,6 +3,7 @@
 Оценка прибыли по дням (оперативная, до финотчёта WB): выкупленные штуки × маржа единицы до рекламы
 (из себестоимости и финотчёта, economics.py) − реклама. Считается только по товарам, у которых маржа
 известна; доля таких товаров в выкупах показывается рядом, чтобы цифре не верили больше, чем она стоит.
+Реклама вычитается вся и ровно один раз: расход товара без маржи или без продаж — тоже расход.
 """
 from datetime import date, timedelta
 from typing import Optional
@@ -10,7 +11,10 @@ from typing import Optional
 METRICS = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "returns_qty", "ad_spend", "profit",
            "buyer_sum", "fbs_qty", "cancels", "ad_views", "ad_clicks", "ad_orders",
            "open_count", "cart_count", "funnel_orders")
+AD_METRICS = ("ad_spend", "ad_views", "ad_clicks", "ad_orders")
+PERIODS = (7, 14, 30, 90)  # какие периоды умеет сервер; заканчиваются вчера: сегодняшние сутки ещё идут
 FUNNEL = ("open_count", "cart_count", "funnel_orders")
+BUYOUTS = ("sales_qty", "sales_sum", "returns_qty", "buyout_pct", "profit")  # прибыль считается от выкупов
 
 
 def _ratio(a, b, k=100.0, digits=1):
@@ -43,15 +47,23 @@ def _pct(cur: Optional[float], prev: Optional[float]) -> Optional[float]:
 
 def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]], n: int, today: date,
           ad_history_from: Optional[str] = None, sales_history_from: Optional[str] = None,
-          funnel: Optional[list[dict]] = None, funnel_from: Optional[str] = None) -> dict:
+          funnel: Optional[list[dict]] = None, funnel_from: Optional[str] = None,
+          sales_known: Optional[set] = None, ads_known: Optional[set] = None, prev_from: Optional[date] = None) -> dict:
     """sales — строки SaleDay (nm_id, day, orders_qty, orders_sum, sales_qty, sales_sum, returns_qty);
     ads — строки AdDay (nm_id, day, spend); margins — маржа единицы до рекламы по товару: число или
     функция дня (себестоимость меняется со временем — прошлые дни считаются по своей цене).
-    ad_history_from, sales_history_from — с какого дня есть данные (раньше — неизвестно, а не ноль)."""
+    today — последний день периода. ad_history_from, sales_history_from — с какого дня есть данные (раньше —
+    неизвестно, а не ноль); sales_known, ads_known — точные множества полных дней (coverage.py), важнее первых.
+    prev_from — первый день периода сравнения (по умолчанию — сразу перед текущим, той же длины)."""
     cur_days = _days(today - timedelta(days=n - 1), n)
-    prev_days = _days(today - timedelta(days=2 * n - 1), n)
+    prev_days = _days(prev_from or today - timedelta(days=2 * n - 1), n)
+    sale_day = lambda day: day in sales_known if sales_known is not None else (  # noqa: E731
+        sales_history_from is None or day >= sales_history_from)
+    ads_day = lambda day: day in ads_known if ads_known is not None else (  # noqa: E731
+        ad_history_from is None or day >= ad_history_from)
     want = set(cur_days) | set(prev_days)
-    by_day = {d: {m: 0.0 for m in METRICS} | {"covered_sales": 0.0} for d in want}
+    by_day = {d: {m: 0.0 for m in METRICS} | {"covered_sales": 0.0, "ads_no_margin": 0.0, "uncovered_sales": 0.0}
+              for d in want}
     for r in sales:
         d = by_day.get(r["day"])
         if d is None:
@@ -64,6 +76,8 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         if m is not None:
             d["profit"] += ((r.get("sales_qty") or 0) - (r.get("returns_qty") or 0)) * m
             d["covered_sales"] += r.get("sales_sum") or 0
+        else:
+            d["uncovered_sales"] += r.get("sales_sum") or 0
     for a in ads:
         d = by_day.get(a["day"])
         if d is None:
@@ -72,8 +86,9 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         d["ad_views"] += a.get("views") or 0
         d["ad_clicks"] += a.get("clicks") or 0
         d["ad_orders"] += a.get("orders") or 0
-        if margins.get(a["nm_id"]) is not None:
-            d["profit"] -= a.get("spend") or 0
+        d["profit"] -= a.get("spend") or 0  # расход известен всегда: учитываем ровно один раз, даже без маржи товара
+        if margins.get(a["nm_id"]) is None:
+            d["ads_no_margin"] += a.get("spend") or 0  # доход этого товара неизвестен — итог неполный
     for f in funnel or []:
         d = by_day.get(f["day"])
         if d is None:
@@ -86,13 +101,19 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         out = []
         for day in days:
             d = by_day[day]
-            known = sales_history_from is None or day >= sales_history_from
+            known, a_known = sale_day(day), ads_day(day)
             f_known = funnel_from is not None and day >= funnel_from
             row = {"day": day, **{m: round(d[m], 2) if known else None for m in METRICS},
-                   "ads_known": ad_history_from is None or day >= ad_history_from, "known": known, "funnel_known": f_known}
+                   "ads_known": a_known, "known": known, "funnel_known": f_known}
+            for m in AD_METRICS:  # реклама и заказы — разные источники: пропуск одного не прячет другой
+                row[m] = round(d[m], 2) if a_known else None
+            if not a_known:
+                row["profit"] = None
             for m in FUNNEL:
                 row[m] = round(d[m]) if f_known else None
-            row.update(derived(row, f_known) if known else {k: None for k in derived({m: 0 for m in METRICS})})
+            row.update(derived({**row, **{m: row[m] or 0 for m in METRICS}}, f_known) if known else {k: None for k in derived({m: 0 for m in METRICS})})
+            if not a_known:
+                row["drr"] = row["ctr"] = row["cpc"] = None
             out.append(row)
         return out
 
@@ -108,6 +129,17 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         t["buyout_pct"] = round((sold - t["returns_qty"]) / sold * 100, 1) if sold else None
         t["ads_known"] = all(r["ads_known"] for r in rows)
         t["known"] = all(r["known"] for r in rows)
+        t["known_days"], t["ads_days"] = sum(r["known"] for r in rows), sum(r["ads_known"] for r in rows)
+        if not (t["ads_known"] and t["known"]):  # без части расхода доля занижена, без части заказов — завышена
+            t["drr"] = None
+        if not t["ads_days"]:
+            for m in (*AD_METRICS, "ctr", "cpc", "profit"):  # без расхода на рекламу прибыль не посчитать
+                t[m] = None
+        if not t["known_days"]:  # не загружено ни одного дня — это не нулевая выручка
+            for m in METRICS:
+                if m not in AD_METRICS and m not in FUNNEL:
+                    t[m] = None
+            t["drr"] = t["avg_check"] = t["buyout_pct"] = t["spp"] = t["fbs_share"] = None
         return t
 
     tc, tp = total(cur), total(prev)
@@ -115,20 +147,41 @@ def build(sales: list[dict], ads: list[dict], margins: dict[int, Optional[float]
         tp = {k: None for k in tp}
     elif not tp["ads_known"]:  # реклама прошлого периода неизвестна: сравнивать расход и прибыль нельзя
         tp["ad_spend"] = tp["drr"] = tp["profit"] = tp["ctr"] = tp["cpc"] = None
+    cmp = dict(tc)  # неполный текущий период тоже не сравниваем: провал был бы ложным
+    if not tc["known"]:
+        cmp = {k: None for k in tc}
+    elif not tc["ads_known"]:
+        for k in ("ad_spend", "drr", "profit", "ctr", "cpc"):
+            cmp[k] = None
     if tp.get("funnel_days") is not None and tp["funnel_days"] < n:  # воронка прошлого периода неполная
         for k in (*FUNNEL, "cart_conv", "order_conv"):
             tp[k] = None
     if tc["funnel_days"] < n:  # в текущем периоде воронка есть не за все дни — суммы не сравнимы
         tc["funnel_partial"] = True
     covered = sum(by_day[d]["covered_sales"] for d in cur_days)
-    delta = {k: _pct(tc.get(k), tp.get(k)) for k in
+    ads_no_margin = round(sum(by_day[d]["ads_no_margin"] for d in cur_days), 2)
+    delta = {k: _pct(cmp.get(k), tp.get(k)) for k in
              ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "ad_spend", "profit", "avg_check", "cpc",
               "open_count", "cart_count", "returns_qty", "cancels")}
     for k in ("drr", "spp", "ctr", "cart_conv", "order_conv", "fbs_share"):  # проценты — разница в п. п.
-        delta[k] = round(tc[k] - tp[k], 1) if tc.get(k) is not None and tp.get(k) is not None else None
+        delta[k] = round(cmp[k] - tp[k], 1) if cmp.get(k) is not None and tp.get(k) is not None else None
+    coverage_pct = round(covered / tc["sales_sum"] * 100, 0) if tc["sales_sum"] else (100 if tc["ad_spend"] else None)
     return {"days": n, "from": cur_days[0], "to": cur_days[-1], "current": cur, "previous": prev,
             "totals": tc, "prev_totals": tp, "delta": delta,
-            "profit_coverage_pct": round(covered / tc["sales_sum"] * 100, 0) if tc["sales_sum"] else None}
+            "profit_coverage_pct": coverage_pct,
+            # расход на товары с неизвестной маржой вычтен, но их доход неизвестен: прибыль — лишь известная часть.
+            # То же, если за период есть незагруженные дни заказов или рекламы
+            "profit_incomplete": bool(ads_no_margin) or covered < (tc["sales_sum"] or 0) or not (tc["known"] and tc["ads_known"]),
+            "ad_spend_unknown_margin": ads_no_margin}
+
+
+def hide_buyouts(d: dict) -> None:
+    """Площадка не отдаёт выкупы (Ozon): None вместо нулей в рядах, итогах и товарах сводки магазина."""
+    d["buyouts_known"] = False
+    for row in (*d["current"], *d["previous"], d["totals"], d["prev_totals"], d["delta"], *d["products"]):
+        row.update({k: None for k in BUYOUTS if k in row})
+    for p in d["products"]:  # воронки и расхода по товарам у площадки тоже нет
+        p.update(dict.fromkeys(("open_count",) if p["ad_spend"] else ("open_count", "ad_spend", "ad_orders", "drr")))
 
 
 def revenue_structure(totals: dict, shop_costs: dict) -> dict:
@@ -169,7 +222,8 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
         return rows.setdefault(nm, {"nm_id": nm, "orders_qty": 0, "orders_sum": 0.0, "prev_orders_sum": 0.0,
                                     "sales_qty": 0, "returns_qty": 0, "buyer_sum": 0.0, "price_sum": 0.0,
                                     "ad_spend": 0.0, "ad_orders": 0, "open_count": 0, "cart_count": 0,
-                                    "funnel_orders": 0, "profit": 0.0, "profit_known": False, "orders_30": 0})
+                                    "funnel_orders": 0, "profit": 0.0, "profit_known": False, "profit_partial": False,
+                                    "orders_30": 0})
     inside = lambda day, span: span[0] <= day <= span[1]
     for r in sales:
         if inside(r["day"], cur):
@@ -183,6 +237,8 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
             if m is not None:
                 x["profit"] += ((r.get("sales_qty") or 0) - (r.get("returns_qty") or 0)) * m
                 x["profit_known"] = True
+            elif (r.get("sales_qty") or 0) or (r.get("returns_qty") or 0):
+                x["profit_partial"] = True
         elif inside(r["day"], prev):
             row(r["nm_id"])["prev_orders_sum"] += r.get("orders_sum") or 0
     for a in ads:
@@ -190,8 +246,8 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
             x = row(a["nm_id"])
             x["ad_spend"] += a.get("spend") or 0
             x["ad_orders"] += a.get("orders") or 0
-            if margins.get(a["nm_id"]) is not None:
-                x["profit"] -= a.get("spend") or 0
+            x["profit"] -= a.get("spend") or 0  # как на общем экране: расход один раз, без зависимости от маржи
+            x["profit_partial"] = x["profit_partial"] or margins.get(a["nm_id"]) is None
     for f in funnel:
         if inside(f["day"], cur):
             x = row(f["nm_id"])
@@ -209,7 +265,7 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
         out.append({
             "nm_id": nm, "article": inf.get("article"), "abc": inf.get("abc"),
             "orders_qty": x["orders_qty"], "orders_sum": round(x["orders_sum"], 2),
-            "orders_delta": _pct(x["orders_sum"], x["prev_orders_sum"]),
+            "orders_delta": _pct(x["orders_sum"], x["prev_orders_sum"]), "prev_orders_sum": round(x["prev_orders_sum"], 2),
             "sales_qty": x["sales_qty"], "returns_qty": x["returns_qty"],
             "buyout_pct": inf.get("buyout_pct"),
             "spp": round(100 - x["buyer_sum"] / x["price_sum"] * 100, 1) if x["price_sum"] else None,
@@ -218,7 +274,9 @@ def products_table(sales: list[dict], ads: list[dict], funnel: list[dict], margi
             "order_conv": _ratio(x["funnel_orders"], x["cart_count"]),
             "ad_spend": round(x["ad_spend"], 2), "ad_orders": x["ad_orders"],
             "drr": _ratio(x["ad_spend"], x["orders_sum"]),
-            "profit": round(x["profit"], 2) if x["profit_known"] else None,
+            "profit": round(x["profit"], 2) if (x["profit_known"] or x["ad_spend"]) else None,
+            # доход неизвестен (нет маржи), известен только расход на рекламу: число — известная часть, не итог
+            "profit_partial": bool(x["profit_partial"] or (x["ad_spend"] and not x["profit_known"])),
             "stock": qty, "stock_wb": st.get("wb_quantity"), "stock_mp": st.get("mp_quantity"),
             "days_left": round(qty / per_day, 1) if qty is not None and per_day > 0 else None,
         })

@@ -14,6 +14,8 @@ SCRIPT = textwrap.dedent(r'''
     async def ok(self): return {"products": 3}
     async def perf_ok(self): return {"campaigns": 2}
     async def info(self): return {"name": "ООО Озон-Тест"}
+    async def no_net(self, path, body=None, method="POST"): raise ozon_client.OzonNetworkError(path + ": Ozon не ответил (заглушка)")
+    ozon_client.SellerAPI.call = no_net  # первая загрузка уходит в фон: в сеть она идти не должна
     ozon_client.SellerAPI.check, ozon_client.PerfAPI.check, ozon_client.SellerAPI.info = ok, perf_ok, info
     async def init():
         async with db.engine.begin() as conn:

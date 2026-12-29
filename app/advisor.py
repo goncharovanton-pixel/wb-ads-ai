@@ -194,10 +194,15 @@ async def pricing_advice(data: dict, memory: Optional[dict] = None) -> str:
     return await llm.chat(with_memory(PRICING_SYSTEM, memory), [{"role": "user", "content": payload}], max_tokens=5000)
 
 
+SPEND_DOUBT = ("Если у кампании spend_today_partial=true или stats_partial=true, расход за сегодня не подтверждён: "
+               "spend_today — только нижняя оценка (null — неизвестен, не ноль). Скажи об этом и не советуй по ней "
+               "повышать ставку, пополнять бюджет или запускать кампанию.")
+
+
 async def advise(items: list[dict], decisions: list[dict], rule: dict, memory: Optional[dict] = None) -> str:
     payload = json.dumps({"rule": _clean([rule])[0], "items": _clean(items[:150]), "decisions": _clean(decisions[:150])},
                          ensure_ascii=False, default=str)
-    return await llm.chat(with_memory(SYSTEM, memory), [{"role": "user", "content": payload}])
+    return await llm.chat(with_memory(f"{SYSTEM}\n{SPEND_DOUBT}", memory), [{"role": "user", "content": payload}])
 
 
 EVENTS_SYSTEM = (
