@@ -168,8 +168,10 @@ def test_every_link_and_button_on_home_leads_somewhere(browser, base):
         assert dead == []
         p.evaluate("document.querySelectorAll('#view details').forEach(d => d.open = true)")
         hrefs = p.evaluate("[...new Set([...document.querySelectorAll('#view a')].map(a => a.getAttribute('href')))]")
-        assert len(hrefs) > 10 and all(h.startswith("#/") for h in hrefs)
-        for h in hrefs:
+        pages = [h for h in hrefs if not h.startswith("#/")]
+        assert len(hrefs) > 10 and pages == ["/compare"]  # единственная отдельная страница, остальное — разделы панели
+        assert p.request.get(p.url.split("#")[0].rstrip("/") + "/compare").ok
+        for h in [h for h in hrefs if h.startswith("#/")]:
             t.go(h)
             assert "Не удалось загрузить" not in p.inner_text("#view") and "Здесь ничего нет" not in p.inner_text("#view"), h
             if "/shop/" in h and "days=" in h:
