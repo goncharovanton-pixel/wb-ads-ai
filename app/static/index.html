@@ -1147,7 +1147,8 @@ async function viewSupply(id) {
   const shipRows = rows.filter((r) => r.ship_to_wb), lackRows = rows.filter((r) => r.lack);
   const split = (r) => r.split.filter((s) => s.ship).map((s) => `<span title="${esc(s.okrug)}: доля спроса ${pct(s.share, 0)}${s.index ? ", индекс " + num(s.index, 2) : ""}">${esc(okr(s.okrug))}&nbsp;<b>${num(s.ship)}</b></span>`).join(" · ") || "—";
   const best = (r) => r.best_okrugs.map((b) => `<span title="${esc(b.okrug)}">${esc(okr(b.okrug))}</span> ×${num(b.index, 1)}`).join(", ") || "—";
-  view.innerHTML = shopHead(o, "supply", seg) + `<div class="kpis">
+  const gapNote = p.gaps ? `<p class="note">Заказы за 30 дней загружены не полностью — ${esc(p.gaps)}. Спрос и объёмы занижены, новые заявки не составляются. Нажмите «Обновить данные».</p>` : "";
+  view.innerHTML = shopHead(o, "supply", seg) + gapNote + `<div class="kpis">
       ${kpi("Заказы со своего склада", pct(p.fbs_share, 0), null, null, "за 30 дней")}
       ${kpi("Срочно (меньше 7 дней)", num(p.totals.urgent), null, null, "товаров")}
       ${kpi("Отгрузить на WB", num(p.totals.ship_to_wb) + " шт.", null, null, `чтобы на складах WB хватило на ${p.cover_days} дн.`)}

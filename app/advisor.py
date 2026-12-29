@@ -83,14 +83,18 @@ SUPPLY_SYSTEM = (
 )
 
 
+SUPPLY_GAPS = (" Если orders_incomplete не пусто, заказы загружены не за все дни: начни ответ с этого, назови дни, "
+               "не выдавай объёмы за точные и не советуй отгружать или закупать по ним до полной загрузки.")
+
+
 async def supply_advice(plan: dict, memory: Optional[dict] = None, requests: Optional[list] = None) -> str:
     keep = ("nm_id", "article", "abc", "orders_30", "per_day", "stock_wb", "stock_mp", "days_left", "need",
             "ship_to_wb", "lack", "split")
-    data = {"cover_days": plan["cover_days"], "fbs_share": plan.get("fbs_share"), "shop_okrugs": plan["shop_okrugs"],
+    data = {"orders_incomplete": plan.get("gaps"), "cover_days": plan["cover_days"], "fbs_share": plan.get("fbs_share"), "shop_okrugs": plan["shop_okrugs"],
             "products": [{k: r.get(k) for k in keep} for r in plan["products"][:80]]}
     if requests:
         data["requests"] = [{k: r.get(k) for k in ("okrug", "warehouse", "qty", "items")} for r in requests]
-    return await llm.chat(with_memory(SUPPLY_SYSTEM, memory), [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
+    return await llm.chat(with_memory(SUPPLY_SYSTEM + SUPPLY_GAPS, memory), [{"role": "user", "content": json.dumps(data, ensure_ascii=False, default=str)}],
                           max_tokens=6000)
 
 

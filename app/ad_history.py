@@ -23,8 +23,14 @@ async def store(session, seller_id: int, raw: Any, asked: Iterable[int], active:
     """Записать ответ fullstats за [begin, end] и отметить полноту дней. Возвращает неполные дни {день: причина}."""
     await import_campaign_days(session, seller_id, {k: v for k, v in parsing.ad_campaign_days(raw).items() if begin <= k[2] <= end})
     gaps: dict[str, str] = {}
-    if not backfill:
-        answered = {adv.get("advertId") for adv in raw or []}
+    answered = {adv.get("advertId") for adv in raw or []}
+    if backfill:
+        # По прошлому окну пропуск кампании не отличить от «расхода не было»: дни не считаем полными.
+        missing = set(asked) - answered
+        if missing:
+            note = f"WB не прислал статистику части кампаний ({len(missing)})"
+            gaps = {d: note for d in coverage.day_range(begin, end)}
+    else:
         last_known = dict((await session.execute(select(AdCampaignDay.advert_id, func.max(AdCampaignDay.day)).where(
             AdCampaignDay.seller_id == seller_id, AdCampaignDay.day >= begin, AdCampaignDay.day <= end)
             .group_by(AdCampaignDay.advert_id))).all())

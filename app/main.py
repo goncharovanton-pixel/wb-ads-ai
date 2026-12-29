@@ -2131,6 +2131,10 @@ async def _supply_plan(session, seller_id: int, cover_days: int) -> dict:
     recent = [r for r in sale_rows if r.day >= since]
     orders, fbs = sum(r.orders_qty for r in recent), sum(r.fbs_qty or 0 for r in recent)
     out["fbs_share"] = round(fbs / orders * 100, 1) if orders else None
+    # незагруженный день — не день без заказов: спрос по такому плану занижен. Сегодняшние сутки ещё идут.
+    yesterday = (runner.msk_now().date() - timedelta(days=1)).isoformat()
+    _, gaps = await coverage.known_days(session, seller_id, "sales", since, yesterday)
+    out["gaps"] = coverage.gap_text(gaps) or None
     return out
 
 
@@ -2228,7 +2232,7 @@ async def _brief_data(session, seller_id: int) -> dict:
     return {"costs_30d": {**dashboard.revenue_structure(t, fin["shop_costs"]), "ads": t.get("ads"), "ads_gaps": fin["ads_gaps"],
                           "missing_cost_products": len(fin["missing_cost"]), "tax_label": t.get("tax_label")},
             "fulfillment": _fulfillment_compact(await _fulfillment(session, seller_id)),
-            "supply": {"totals": plan["totals"], "fbs_share": plan.get("fbs_share"),
+            "supply": {"orders_incomplete": plan["gaps"], "totals": plan["totals"], "fbs_share": plan.get("fbs_share"),
                        "soon_out": [{k: r[k] for k in ("nm_id", "article", "per_day", "stock_wb", "stock_mp", "days_left",
                                                        "ship_to_wb", "lack")}
                                     for r in plan["products"] if r["days_left"] is not None and r["days_left"] < 14][:20]},
@@ -2325,6 +2329,8 @@ async def _propose_supply(session, seller_id: int) -> list[dict]:
     """Новые заявки по плану поставок (запас на wb_cover_days дней) вместо прежних неподтверждённых."""
     rule = await runner.get_rule(session, seller_id)
     plan = await _supply_plan(session, seller_id, rule.wb_cover_days or 30)
+    if plan["gaps"]:  # по неполным заказам новые заявки не составляем; прежние не трогаем
+        return []
     ful = await _fulfillment(session, seller_id, with_finance=False)
     day = await session.scalar(select(func.max(TariffWarehouse.day)).where(
         TariffWarehouse.seller_id == seller_id, TariffWarehouse.day <= runner.msk_now().date().isoformat()))
@@ -3242,7 +3248,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
     plan = await _supply_plan(session, seller_id, 30)
     spp_map, _ = await _spp_now(session, seller_id)
     digest["spp_by_category_7d"] = spp_map
-    digest["supply_30d"] = {"fbs_share": plan["fbs_share"], "shop_okrugs": plan["shop_okrugs"], "totals": plan["totals"],
+    digest["supply_30d"] = {"orders_incomplete": plan["gaps"], "fbs_share": plan["fbs_share"], "shop_okrugs": plan["shop_okrugs"], "totals": plan["totals"],
                             "products": [{k: r[k] for k in ("nm_id", "article", "abc", "per_day", "stock_wb", "stock_mp",
                                                             "days_left", "ship_to_wb", "lack", "split")}
                                          for r in plan["products"][:60]]}

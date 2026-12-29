@@ -163,7 +163,7 @@ async def sync_seller(session, seller: Seller) -> int:
         await ad_history.store(session, seller.id, raw, advert_ids, [a for a, st in statuses.items() if st == 9],
                               min(begin, history_begin).isoformat(), end.isoformat(), end.isoformat())
         if past:
-            await ad_history.store(session, seller.id, past[0], [], [], past[1], past[2], end.isoformat(), backfill=True)
+            await ad_history.store(session, seller.id, past[0], past[3], [], past[1], past[2], end.isoformat(), backfill=True)
     else:  # рекламы нет вовсе — это подтверждённый ноль, а не пропуск
         await coverage.mark_days(session, seller.id, "ads", coverage.day_range(history_from, end.isoformat()), end.isoformat())
     await coverage.mark_ok(session, seller.id, "ads")
@@ -220,7 +220,7 @@ async def _older_stats(session, seller_id: int, client, count: dict, statuses: d
         mark = AppSetting(key=key)
         session.add(mark)
     mark.value = win[0]
-    return raw, win[0], win[1]
+    return raw, win[0], win[1], ids
 
 
 async def apply_decision(session, seller: Seller, d: Decision, source: str = "user", user: str = None):
