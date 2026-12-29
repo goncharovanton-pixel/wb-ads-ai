@@ -7,6 +7,9 @@
 ## Устройство
 - `app/main.py` — FastAPI: API, роли, раздача панели `app/static/index.html` (одна страница, без сборки).
 - `app/wb_client.py` — все запросы к WB, таблица ENDPOINTS с лимитами. `app/parsing.py`, `app/finance.py` — разбор ответов.
+- Замена токена WB (`replace_token`): только тот же магазин — `sid` из seller-info нового токена равен `Seller.wb_sid`
+  (у старой записи — `sid` из сохранённого токена или ответ WB по нему). Не доказано — отказ, ничего не меняется.
+  `wb_sid` не переписывается. Тест: `tests/test_token_replace.py`.
 - `app/engine.py` — расчёт ставок (формула, не LLM): `decide` — по экономике, `pace` — по темпу дневного
   бюджета (как XWAY), `split_zones` — поиск/рекомендации. `app/clusters.py` — правила исключения кластеров.
 - Два цикла (`main._loop`): полный раз в `CYCLE_MINUTES` (`runner.run_all`) и быстрый ставок раз в

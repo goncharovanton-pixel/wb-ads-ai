@@ -1980,7 +1980,7 @@ function connectionSettings(id, conns) {
     ${st.issues.length ? `<ul style="margin:0 0 10px;padding-left:18px;font-size:13.5px">${st.issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}
     ${owner && c.platform === "wb" ? `<details><summary style="cursor:pointer">Заменить токен WB</summary>
       <p class="mute" style="font-size:13px">Новый токен выпускается в кабинете WB: название организации → «Интеграции по API» → «+ Создать токен». Обязательные категории: «Продвижение», «Статистика», «Аналитика», «Финансы»;
-        желательно «Контент», «Цены и скидки», «Вопросы и отзывы», «Чат с покупателями». Перед сохранением сервис проверит доступы. Старый токен хранится зашифрованным и обратно не показывается.</p>
+        желательно «Контент», «Цены и скидки», «Вопросы и отзывы», «Чат с покупателями». Перед сохранением сервис проверит доступы и то, что токен того же магазина: токен другого кабинета добавляется через «Добавить магазин». Старый токен хранится зашифрованным и обратно не показывается.</p>
       <div class="row"><label style="flex:1;min-width:260px">Новый токен WB<input id="newTok" type="password" autocomplete="off"></label>
         <button data-action="save-token" data-id="${id}">Проверить и сохранить</button></div></details>` : ""}</section>${owner && c.platform === "ozon" ? ozonKeys(c) : ""}
   <section><div class="between"><h2 style="margin:0">Подключённые магазины: ${conns.length}</h2>

@@ -107,7 +107,7 @@ def _ensure_columns(conn):
                     "chat_next": "BIGINT", "daily_cap": "FLOAT", "halted": f"BOOLEAN DEFAULT {false}",
                     "currency": "VARCHAR(3)", "platform": "VARCHAR(10) DEFAULT 'wb'", "ext_id": "VARCHAR(64)",
                     "perf_enc": "TEXT", "legal_name": "VARCHAR(300)", "scopes": "TEXT", "token_exp": "DATETIME",
-                    "checked_at": "DATETIME"},
+                    "checked_at": "DATETIME", "wb_sid": "VARCHAR(64)"},
         "bid_changes": {"user": "VARCHAR(100)"},
         "action_log": {"account_id": "INTEGER DEFAULT 1"},
         "tg_chats": {"account_id": "INTEGER DEFAULT 1"},
@@ -1077,7 +1077,8 @@ def _scopes_out(res: dict) -> list[dict]:
 
 # ---------- подключения: видно, какие кабинеты подключены и что с каждым ----------
 
-async def refresh_connection(seller: Seller, token: Optional[str] = None, scopes: Optional[dict] = None) -> None:
+async def refresh_connection(seller: Seller, token: Optional[str] = None, scopes: Optional[dict] = None,
+                             info: Optional[dict] = None) -> None:
     """Проверить доступ кабинета у площадки и запомнить: название продавца, доступы ключа, срок токена."""
     import json as _json
     if seller.platform == "ozon":
@@ -1109,7 +1110,9 @@ async def refresh_connection(seller: Seller, token: Optional[str] = None, scopes
     else:
         tok = token or decrypt(seller.token_enc)
         res = scopes if scopes is not None else await wb_client.check_scopes(tok)
-        info = await wb_client.seller_info(tok)
+        info = info or await wb_client.seller_info(tok)
+        if info and info.get("sid") and not seller.wb_sid:  # запомненный магазин кабинета не переписываем
+            seller.wb_sid = str(info["sid"]).lower()
         if info and (info.get("name") or info.get("trade_mark")):
             seller.legal_name = " · ".join(x for x in (info.get("trade_mark"), info.get("name")) if x)
         seller.token_exp = wb_client.token_expires(tok)
@@ -1238,9 +1241,23 @@ async def token_scopes(seller_id: int, session: AsyncSession = Depends(get_sessi
     return {"scopes": _scopes_out(await wb_client.check_scopes(decrypt(seller.token_enc)))}
 
 
+async def _cabinet_sid(seller: Seller) -> Optional[str]:
+    """sid магазина, которому принадлежит кабинет. Старая запись без sid: берём из сохранённого токена (его уже
+    принимал WB, работает и после отзыва или истечения срока), иначе спрашиваем WB по нему. None — доказать нечем."""
+    if seller.wb_sid:
+        return seller.wb_sid
+    try:
+        old = decrypt(seller.token_enc)
+    except Exception:
+        return None
+    sid = wb_client.token_sid(old) or (await wb_client.seller_info(old) or {}).get("sid")
+    return str(sid).lower() if sid else None
+
+
 @app.put("/api/sellers/{seller_id}/token")
 async def replace_token(seller_id: int, body: TokenIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
-    """Заменить токен WB. Сначала проверяем доступы нового: без обязательных категорий не сохраняем."""
+    """Заменить токен WB. Сначала проверяем доступы нового и что он того же магазина: без обязательных категорий
+    или без подтверждения от WB ничего не меняем — иначе история и расходы разных магазинов смешаются."""
     seller = wb_only(await seller_or_404(seller_id, session))
     tok = body.token.strip()
     res = await wb_client.check_scopes(tok)
@@ -1249,8 +1266,21 @@ async def replace_token(seller_id: int, body: TokenIn, user: Principal = Depends
         raise HTTPException(422, "WB не принял токен ни для одной категории — проверьте, что скопирован весь токен")
     if missing:
         raise HTTPException(422, "В новом токене нет обязательных категорий: " + ", ".join(missing) + ". Токен не сохранён.")
+    info = await wb_client.seller_info(tok)
+    new_sid = str((info or {}).get("sid") or "").lower()
+    if not new_sid:
+        raise HTTPException(503, "WB не подтвердил, какому магазину принадлежит новый токен. Токен не сохранён — "
+                                 "повторите через несколько минут.")
+    old_sid = await _cabinet_sid(seller)
+    add_new = ("Чтобы не смешать данные, добавьте этот токен через «Добавить магазин» как новый кабинет — "
+               "этот кабинет и его история останутся без изменений.")
+    if old_sid is None:
+        raise HTTPException(409, "Не получается проверить, того же ли магазина новый токен. Токен не сохранён. " + add_new)
+    if new_sid != old_sid:
+        raise HTTPException(409, "Это токен другого магазина. Токен не сохранён. " + add_new)
     seller.token_enc = encrypt(tok)
-    await refresh_connection(seller, tok, res)
+    seller.wb_sid = old_sid
+    await refresh_connection(seller, tok, res, info)
     seller.last_error = None
     await audit(session, user, "Токен WB заменён", "", seller_id)
     await session.commit()

@@ -23,6 +23,8 @@ class Seller(Base):
     platform: Mapped[str] = mapped_column(String(10), default="wb")  # wb | ozon
     ext_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # Ozon: Client-Id
     token_enc: Mapped[str] = mapped_column(Text)  # WB: токен API; Ozon: Api-Key (зашифрованы)
+    # WB: ID продавца (sid из seller-info) — по нему видно, что новый токен того же магазина. None — ещё не получен
+    wb_sid: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     perf_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # Ozon Performance: client_id/secret (JSON, зашифрован)
     # подключение: название продавца с площадки (ИП/ООО, торговая марка), доступы ключа, срок токена, когда проверяли
     legal_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)

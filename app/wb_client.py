@@ -619,14 +619,29 @@ async def check_scopes(token: str) -> dict:
     return dict(zip(keys, res))
 
 
-def token_expires(token: str):
-    """Срок действия токена WB (JWT, поле exp) — datetime UTC или None, если не прочитать."""
+def _token_payload(token: str) -> dict:
+    """Поля токена WB (JWT) без проверки подписи; {} — прочитать не получилось."""
     import base64
     import json as _json
-    from datetime import datetime, timezone
     try:
         part = token.split(".")[1]
-        exp = _json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("exp")
+        data = _json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def token_sid(token: str) -> Optional[str]:
+    """ID продавца из токена WB (поле sid). Подписи нет — годится только для токена, который уже принимал WB."""
+    sid = _token_payload(token).get("sid")
+    return sid if isinstance(sid, str) and sid else None
+
+
+def token_expires(token: str):
+    """Срок действия токена WB (JWT, поле exp) — datetime UTC или None, если не прочитать."""
+    from datetime import datetime, timezone
+    try:
+        exp = _token_payload(token).get("exp")
         return datetime.fromtimestamp(int(exp), timezone.utc) if exp else None
     except Exception:
         return None
