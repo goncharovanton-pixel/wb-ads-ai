@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Этикетки — WB Ads AI</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#191919;--mute:#666;--line:#e7e8eb;--bad:#c0302f;--badbg:#fdecec;--acc:#4b3bd6}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:1280px;margin:0 auto;padding:12px}h1{font-size:22px;margin:6px 0}h2{font-size:17px;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0;min-width:0}
+label{display:grid;gap:3px;font-size:12.5px;color:var(--mute);align-content:start}
+input,select,textarea{font:inherit;color:var(--ink);padding:9px;border:1px solid #cfd2d8;border-radius:8px;min-height:44px;width:100%;background:#fff}
+input[type=checkbox]{width:20px;height:20px;min-height:0}label.check{display:flex;gap:8px;align-items:center;min-height:44px;color:var(--ink);font-size:14px}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+button{font:inherit;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}
+button.ghost{background:#fff;color:var(--acc)}button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.sub{color:var(--mute);font-size:13px;margin:0 0 8px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}.tabs button{background:#fff;color:var(--acc)}.tabs button[aria-selected=true]{background:var(--acc);color:#fff}
+.item{border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px}.item.bad{border-color:var(--bad);background:var(--badbg)}
+.err{color:var(--bad);font-weight:600;margin:6px 0 0}
+.line{display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--line);padding:6px 0;overflow-wrap:anywhere}
+.line>span,.line>label.check{flex:1 1 180px;min-width:0}.line input[type=number]{width:90px}
+summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--acc)}
+#preview,#qrimg{max-width:100%;max-height:75vh;border:1px solid var(--line);background:#fff;display:block;margin:10px 0}
+a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
+#canvasWrap{overflow:auto;max-width:100%;padding:2px}#canvas{position:relative;background:#fff;outline:1px solid var(--ink);margin:8px 0;overflow:hidden}
+.blk{position:absolute;box-sizing:border-box;border:1px dashed var(--acc);background:rgba(75,59,214,.08);font-size:11px;line-height:1.15;overflow:hidden;cursor:move;touch-action:none;user-select:none}
+.blk.sel{border:2px solid var(--acc)}.blk.bad{border-color:var(--bad);background:rgba(192,48,47,.15)}
+.blk.barcode>span{display:block;height:70%;background:repeating-linear-gradient(90deg,#222 0 2px,#fff 2px 4px,#222 4px 5px,#fff 5px 8px)}
+.blk>i{position:absolute;right:0;bottom:0;width:14px;height:14px;background:var(--acc);cursor:nwse-resize}
+</style></head><body><main>
+<div class="row" style="justify-content:space-between"><h1>Этикетки и штрихкоды</h1><a class="lk" href="/">← На главную</a></div>
+<p class="sub">Печатается только то, что вы ввели: коды не придумываются и не регистрируются, в магазин ничего не отправляется.
+Партия остаётся на сервере только после «Сохранить» — в ваших личных макетах.</p>
+<div id="login" hidden><section>Нужно войти в панель: <a href="/">открыть панель</a>, затем вернитесь сюда.</section></div>
+<div id="app" hidden>
+<div class="tabs" role="tablist"><button role="tab" data-tab="quick" aria-selected="true">Одна этикетка</button><button role="tab" data-tab="batch" aria-selected="false">Партия</button><button role="tab" data-tab="qr" aria-selected="false">QR-код</button></div>
+<div id="labels">
+<section id="designBox" hidden><details id="designDetails"><summary>Свой дизайн наклейки</summary>
+<p class="sub">Блоки двигаются мышью или пальцем, за уголок меняется размер. С клавиатуры: стрелки — 1 мм, с Shift — 5 мм, с Alt — размер. Сетка — 1 мм.
+Холст показывает расположение; точный вид — в «Предпросмотре». Шаблон сохраняется вместе с макетом и применяется ко всей партии.</p>
+<p id="designOff" class="err" hidden>Свой дизайн выключен на этом сервере: чтобы печатать, уберите его.</p>
+<div class="row"><button class="ghost" data-act="design-start" id="designStart">Начать с заготовки</button><button class="ghost" data-act="design-clear" id="designClear" hidden>Убрать свой дизайн</button></div>
+<div id="designTools" hidden><div class="row" style="margin-top:8px"><label>Новый блок<select id="designNew"></select></label><button class="ghost" data-act="design-add">Добавить блок</button></div>
+<div id="canvasWrap"><div id="canvas" aria-label="Холст этикетки"></div></div>
+<div id="designProps" class="g"></div></div></details></section>
+<section><details id="layoutsBox"><summary>Мои макеты</summary>
+<div class="g"><label>Название макета<input id="layoutName" maxlength="120"></label>
+<label>Поиск по названию<input id="layoutQ" type="search"></label>
+<label>Тип<select id="layoutKind"><option value="">Все</option><option value="product">Товары</option><option value="box">Короба</option><option value="care">Уход</option><option value="mixed">Разные</option></select></label></div>
+<div class="row" style="margin-top:8px"><button data-act="save">Сохранить</button><button class="ghost" data-act="save-new">Сохранить как новый</button></div>
+<div id="layoutList"></div></details>
+<p id="layoutMsg" role="status"></p></section>
+<section><details id="fileBox"><summary>Excel / CSV</summary>
+<p class="sub">Файл .xlsx или .csv до 2 МБ и 200 строк. Коды храните в текстовых ячейках, чтобы не пропали ведущие нули. Формулы и макросы не выполняются.</p>
+<div class="row"><button class="ghost" data-act="template">Скачать шаблон</button><button class="ghost" data-act="export">Выгрузить партию в XLSX</button></div>
+<label style="margin-top:8px">Файл для загрузки<input id="importFile" type="file" accept=".xlsx,.csv"></label>
+<div id="importPreview"></div></details></section>
+<section id="a4Box" hidden><details><summary>Лист А4 → термопринтер</summary>
+<p class="sub">Ваш PDF с наклейками на А4 раскладывается по одной на страницу без перерисовки и изменения пропорций. Пустые ячейки пропускаются. Файл до 5 МБ, он не сохраняется.</p>
+<div class="g"><label>PDF<input id="a4File" type="file" accept=".pdf,application/pdf"></label>
+<label>Колонок на листе<input id="a4Cols" type="number" min="1" max="4" value="2"></label><label>Рядов на листе<input id="a4Rows" type="number" min="1" max="8" value="2"></label>
+<label>Этикетка: ширина, мм<input id="a4W" type="number" min="20" max="210" value="100"></label><label>Этикетка: высота, мм<input id="a4H" type="number" min="20" max="297" value="150"></label>
+<label>Поле слева и справа, мм<input id="a4Mx" type="number" min="0" max="40" value="0"></label><label>Поле сверху и снизу, мм<input id="a4My" type="number" min="0" max="40" value="0"></label>
+<label>Зазор между колонками, мм<input id="a4Gx" type="number" min="0" max="20" value="0"></label><label>Зазор между рядами, мм<input id="a4Gy" type="number" min="0" max="20" value="0"></label></div>
+<div class="row" style="margin-top:8px"><button data-act="a4">Перевести и скачать</button></div>
+<p id="a4Msg" role="status"></p></details></section>
+<section><details id="catalogBox"><summary>Из каталога WB / Ozon</summary>
+<p class="sub">Только то, что уже загружено в сервис: запросов к площадкам отсюда нет. Штрихкоды есть у товаров WB; для Ozon код нужно ввести вручную.</p>
+<div class="g"><label>Магазин<select id="shop"></select></label><label>Артикул, название или штрихкод<input id="catalogQ" type="search"></label></div>
+<div id="catalogList"></div>
+<div class="row"><button data-act="catalog-add">Добавить выбранные</button><button class="ghost" data-act="catalog-more" hidden>Показать ещё</button></div>
+<label style="margin-top:10px">Быстрый список: по строке «артикул» или «артикул;копий»<textarea id="lookup" rows="3"></textarea></label>
+<div class="g"><label>…или из файла .txt / .csv<input id="lookupFile" type="file" accept=".txt,.csv"></label></div>
+<div class="row" style="margin-top:8px"><button class="ghost" data-act="lookup">Найти и добавить</button></div>
+<p id="catalogMsg" role="status" style="white-space:pre-line"></p></details></section>
+<section><h2>Печать</h2><div class="g" id="settings"></div>
+<details><summary>Поля, шрифт и расположение</summary><div class="g" id="advanced"></div></details></section>
+<section><h2 id="rowsTitle">Этикетка</h2><div id="rows"></div>
+<div class="row" id="batchActions"><button class="ghost" data-act="add">+ Товар</button><button class="ghost" data-act="add-box">+ Короб/паллета</button><button class="ghost" data-act="add-care">+ Наклейка ухода</button><button class="ghost" data-act="dup-last">Дублировать последнюю</button><button class="ghost" data-act="clear">Очистить</button></div></section>
+<section><h2>Проверка и файлы</h2>
+<div class="row"><button data-act="preview">Предпросмотр</button><button data-act="pdf">Скачать PDF</button><button class="ghost" data-act="print">Печать</button><button class="ghost" data-act="zip">ZIP по строкам</button></div>
+<p class="sub" style="margin-top:8px">В окне печати выберите масштаб 100 % («Фактический размер»), отключите «По размеру страницы» и колонтитулы, задайте размер бумаги как у этикетки. Сначала напечатайте одну и проверьте сканером: печать на вашем принтере мы не проверяли.</p>
+<p id="msg" role="status"></p>
+<div class="row" id="pager" hidden><button class="ghost" data-act="prev">←</button><span id="pageNo"></span><button class="ghost" data-act="next">→</button></div>
+<img id="preview" alt="Предпросмотр страницы PDF" hidden></section>
+</div>
+<section id="qr" hidden><h2>Универсальный QR-код</h2><p class="sub">Текст или ссылка кодируются как есть; сервис их не открывает.</p>
+<label>Текст или ссылка<textarea id="qrText" rows="3" maxlength="1000"></textarea></label>
+<div class="g" style="margin-top:10px"><label>Формат<select id="qrFormat"><option value="png">PNG</option><option value="svg">SVG</option><option value="jpeg">JPEG</option></select></label>
+<label>Сторона, пикселей<input id="qrSize" type="number" value="600" min="100" max="2000"></label></div>
+<div class="row" style="margin-top:10px"><button data-act="qr">Создать</button><a class="lk" id="qrSave" hidden>Скачать</a></div><p id="qrMsg" role="status"></p><img id="qrimg" alt="QR-код" hidden></section>
+</div></main>
+<script src="/static/labels.js"></script>
+</body></html>
