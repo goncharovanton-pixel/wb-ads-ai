@@ -10,6 +10,7 @@
 Прогноз — это допущение продавца, а не факт: в ответе он так и называется.
 """
 import math
+from decimal import Decimal
 from typing import Any, Optional
 
 DAYS_MONTH = 30
@@ -57,6 +58,21 @@ def money_scale(item_cur: str, calc_cur: str, fx: Optional[dict]) -> tuple[Optio
     if not r or r <= 0 or not (fx or {}).get("date") or not (fx or {}).get("source"):
         return None, f"{item_cur} и {calc_cur} не смешиваем без курса: укажите курс, дату и источник"
     return r, None
+
+
+def _dec(v) -> Decimal:
+    """Число из ввода как есть: 100.15 — ровно 100,15, а не ближайшая двоичная дробь."""
+    return Decimal(str(num(v) or 0))
+
+
+def unit_money(s: dict) -> Decimal:
+    """Сколько денег нужно на одну штуку: закупка и упаковка, без погрешности."""
+    return _dec(s.get("cost")) + _dec(s.get("pack"))
+
+
+def affordable(budget: float, unit: Decimal, need: int) -> int:
+    """Сколько целых штук хватает по бюджету. Единый расчёт для сравнения и поиска предельной закупки."""
+    return int(_dec(budget) // unit) if unit > 0 else need
 
 
 def _settings(common: dict, item: dict) -> dict:
@@ -195,8 +211,8 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
     orders_h = math.ceil(q * horizon_days)                  # заказы округляем вверх
     buyouts_h = orders_h * b
     units_need = math.ceil(buyouts_h)                       # закупать нужно целыми штуками
-    inv_unit = base["invest_per_unit"]
-    afford = math.floor(budget / inv_unit) if inv_unit > 0 else units_need
+    unit = unit_money(s)
+    afford = affordable(budget, unit, units_need)
     units = min(units_need, afford)
     limited = "money" if afford < units_need else None
     # доля спроса: units_need округлён вверх, поэтому units/buyouts_h может быть >1 — ограничиваем 0..1
@@ -204,7 +220,7 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
     month_orders = math.ceil(q * DAYS_MONTH)
     month_buyouts = min(month_orders * b, units * DAYS_MONTH / horizon_days) if horizon_days else 0
     month_profit = p * month_buyouts
-    invested = units * inv_unit
+    invested = float(units * unit)
     per_day = month_profit / DAYS_MONTH
     out.update(
         profit_per_buyout=p, margin=base["margin"], month_orders=month_orders, month_buyouts=month_buyouts,
@@ -280,8 +296,7 @@ def _plan_profit(s: dict, cost: float, budget: Optional[float], horizon_days: in
     q, b = num(s["orders_per_day"]), e["buyout"]
     buyouts_h = math.ceil(q * horizon_days) * b
     need = math.ceil(buyouts_h)
-    inv = e["invest_per_unit"]
-    afford = need if (budget is None or inv <= 0) else math.floor(budget / inv)
+    afford = need if budget is None else affordable(budget, unit_money({**s, "cost": cost}), need)
     units = min(need, afford)
     mb = min(math.ceil(q * DAYS_MONTH) * b, units * DAYS_MONTH / horizon_days)
     return e["profit_per_buyout"] * mb, units, need, afford
@@ -346,9 +361,10 @@ def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
         buyouts_needed = target / e["profit_per_buyout"]
         res["buyouts_per_month"] = math.ceil(buyouts_needed)
         res["orders_per_day"] = math.ceil(math.ceil(buyouts_needed) / b / DAYS_MONTH * 100) / 100
-        need_money = math.ceil(buyouts_needed * horizon_days / DAYS_MONTH) * e["invest_per_unit"]
-        res["money_needed"] = round(need_money, 2)
-        res["enough_money"] = need_money <= budget
+        # round убирает двоичный хвост: 30,000000000000004 шт. — это 30, а не 31
+        need_money = math.ceil(round(buyouts_needed * horizon_days / DAYS_MONTH, 9)) * unit_money(s)
+        res["money_needed"] = round(float(need_money), 2)
+        res["enough_money"] = need_money <= _dec(budget)
         res["enough_demand"] = res["orders_per_day"] <= q
     else:
         res["orders_per_day"] = None

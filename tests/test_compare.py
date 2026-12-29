@@ -329,3 +329,64 @@ def test_demand_share_never_above_one_for_many_items():
     for x in r["items"] if "items" in r else r.get("results", []):
         if x.get("demand_share_covered") is not None:
             assert 0 <= x["demand_share_covered"] <= 1
+
+
+# --- точные деньги на границе бюджета и предел с копейками (agents-hq#274) ---
+EXACT = {"scheme": "fbs", "tax_rate": 0, "tax_base": "revenue", "buyout": 100, "orders_per_day": 10, "delivery_fwd": 0,
+         "reverse": 0, "commission": 0, "price": 1000, "currency": "RUB"}
+
+
+def _exact(cost, budget, pack=0, target=0):
+    return compare.evaluate({**EXACT, "pack": pack}, {"name": "x", "cost": cost}, budget, 30, target, {})
+
+
+@pytest.mark.parametrize("budget,units", [(3685.19, 29), (3685.20, 30), (3685.21, 30)])
+def test_budget_boundary_is_exact(budget, units):
+    r = _exact(100.15, budget, 22.69)
+    assert r["units"] == r["affordable_units"] == units and r["invested"] <= budget
+
+
+def test_budget_boundary_exact_for_many_prices():
+    for k in range(1, 3000):
+        cost, pack, n = k * 7 % 49999 + 1, k * 13 % 4999, k % 200 + 1        # в копейках
+        total = (cost + pack) * n
+        unit = compare.unit_money({"cost": cost / 100, "pack": pack / 100})
+        assert compare.affordable(total / 100, unit, 0) == n
+        assert compare.affordable((total - 1) / 100, unit, 0) == n - 1
+
+
+def test_max_cost_and_enough_money_use_same_boundary():
+    target = _exact(100.15, 3685.20, 22.69)["month_profit"]
+    for budget, enough in ((3685.20, True), (3685.19, False)):
+        s = {**EXACT, "pack": 22.69, "cost": 100.15}
+        r = compare.reverse(s, budget, 30, target)
+        assert r["enough_money"] is enough and r["money_needed"] == 3685.20
+        if enough:
+            assert r["max_cost"] == 100.15
+        else:
+            assert r["max_cost"] is None or r["max_cost"] < 100.15
+    assert _exact(100.16, 3685.20, 22.69)["units"] == 29
+
+
+def test_limit_price_keeps_cents_on_screen():
+    r = _exact(50, 1000, target=10_000)["reverse"]
+    assert r["max_cost"] == 90.90
+    assert _exact(90.90, 1000)["units"] == 11 and _exact(90.90, 1000)["month_profit"] >= 10_000
+    assert _exact(90.91, 1000)["units"] == 10 and _exact(90.91, 1000)["month_profit"] < 10_000
+    assert _shown(r["max_cost"]) == "90,90"
+
+
+def _shown(value):
+    """То, что карточка показывает в строке «Допустимая закупка»: настоящий код страницы в node."""
+    import json
+    import pathlib
+    import re
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("нет node")
+    page = (pathlib.Path(compare.__file__).parent / "static" / "compare.html").read_text(encoding="utf-8")
+    fmt = "\n".join(re.findall(r"^const m2?=.*$", page, re.M))
+    cell = re.search(r"Допустимая закупка \(с бюджетом\)</span><b>\$\{(.+?)\}</b>", page).group(1)
+    code = f"{fmt}\nconst x={json.dumps({'reverse': {'max_cost': value}})};console.log({cell})"
+    return subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True).stdout.strip()
