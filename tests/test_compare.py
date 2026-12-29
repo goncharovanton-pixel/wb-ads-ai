@@ -422,3 +422,46 @@ def test_breakeven_and_ads_limit_hold_to_a_kopeck():
 def test_breakeven_and_ads_limit_show_cents():
     assert _shown(409.4, "Безубыточная цена", "breakeven_price") == "409,40"
     assert _shown(90.9, "Предел рекламы, ₽/отпр.", "ads_limit") == "90,90"
+
+
+# --- #280: граница цели в обратном расчёте считается точно, без округления до 9 знаков ---
+ZERO = {"scheme": "fbs", "currency": "RUB", "delivery_fwd": 0, "reverse": 0, "commission": 0, "tax_rate": 0,
+        "tax_base": "revenue", "pack": 0}
+
+
+def rev(target, buyout=100, orders=2, budget=100_000, horizon=1, price=1_000_000, cost=100_000):
+    e = compare.evaluate({**ZERO, "buyout": buyout, "orders_per_day": orders}, item("X", price, cost),
+                         budget, horizon, target, {})
+    return e["reverse"]
+
+
+@pytest.mark.parametrize("target,money,enough", [
+    (27_000_000, 100_000, True),            # ровно на границе: одна штука
+    (26_999_999.99, 100_000, True),         # на копейку ниже
+    (27_000_000.01, 200_000, False),        # на копейку выше: нужны две штуки
+])
+def test_target_boundary_matches_forward_calc(target, money, enough):
+    r = rev(target)
+    assert r["money_needed"] == money and r["enough_money"] is enough
+
+
+@pytest.mark.parametrize("buyout", [7, 33.3, 62.5, 87.25])
+@pytest.mark.parametrize("horizon", [1, 7, 30])
+def test_target_boundary_fractional_buyout_and_horizon(buyout, horizon):
+    e = compare.evaluate({**ZERO, "buyout": buyout, "orders_per_day": 100}, item("X", 1000, 100), 10**9, 30, 0, {})
+    p = e["profit_per_buyout"]
+    from decimal import Decimal
+    exact = Decimal(str(round(p, 9)))
+    for n in (5, 40):
+        t = exact * n
+        low = rev(float(t), buyout, 100, 10**9, horizon, 1000, 100)
+        high = rev(float(t + Decimal("0.01")), buyout, 100, 10**9, horizon, 1000, 100)
+        assert low["buyouts_per_month"] == n and high["buyouts_per_month"] == n + 1
+        assert high["money_needed"] >= low["money_needed"]
+
+
+def test_target_over_budget_warns_not_enough_and_demand():
+    r = rev(27_000_000.01, orders=1)       # спрос 1 заказ/день: две штуки в месяц не нужны, но денег на 2 нет
+    assert r["enough_money"] is False
+    r2 = rev(60_000_000, orders=1)
+    assert r2["enough_demand"] is False

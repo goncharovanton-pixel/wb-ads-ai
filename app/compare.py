@@ -80,6 +80,16 @@ def ceil_units(x: float) -> int:
     return math.ceil(round(x, 9))
 
 
+def _dec9(v) -> Decimal:
+    """Расчётное число (прибыль, доля выкупа) без двоичного хвоста: 9 знаков отсекают шум float, не граничные копейки."""
+    return Decimal(str(round(float(v), 9)))
+
+
+def ceil_dec(x: Decimal) -> int:
+    """Вверх до целого по точной десятичной арифметике: без компенсации хвоста, граница цели не размывается."""
+    return int(x.to_integral_value(rounding="ROUND_CEILING"))
+
+
 def _settings(common: dict, item: dict) -> dict:
     """Общие настройки + переопределения по товару (пустое значение не переопределяет)."""
     s = {k: v for k, v in (common or {}).items() if v not in (None, "")}
@@ -364,10 +374,12 @@ def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
     res["max_cost_no_budget_note"] = "Теоретический предел без ограничения бюджетом: сколько можно платить, если денег хватает на весь спрос."
     # сколько заказов в день нужно при текущей закупке
     if e.get("profit_per_buyout") and e["profit_per_buyout"] > 0 and b > 0:
-        buyouts_needed = target / e["profit_per_buyout"]
-        res["buyouts_per_month"] = ceil_units(buyouts_needed)
-        res["orders_per_day"] = ceil_units(ceil_units(buyouts_needed) / b / DAYS_MONTH * 100) / 100
-        need_money = ceil_units(buyouts_needed * horizon_days / DAYS_MONTH) * unit_money(s)
+        # всё на Decimal: цель ровно на границе даёт N штук, цель + 0,01 ₽ — уже N + 1
+        bn = ceil_dec(_dec(target) / _dec9(e["profit_per_buyout"]))
+        res["buyouts_per_month"] = bn
+        res["orders_per_day"] = ceil_dec(Decimal(bn) / _dec9(b) / DAYS_MONTH * 100) / 100
+        need_units = ceil_dec(Decimal(bn) * horizon_days / DAYS_MONTH)
+        need_money = need_units * unit_money(s)
         res["money_needed"] = round(float(need_money), 2)
         res["enough_money"] = need_money <= _dec(budget)
         res["enough_demand"] = res["orders_per_day"] <= q
