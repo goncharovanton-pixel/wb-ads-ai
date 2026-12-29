@@ -15,7 +15,7 @@ from .bidcheck import check_bid
 from .config import settings
 from .crypto import decrypt
 from .db import Session
-from .models import AppSetting, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now
+from .models import AppSetting, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now, served
 from .wb_client import ADVERTS_BATCH, WBClient, WBError, WBNetworkError, WBWait
 
 log = logging.getLogger("runner")
@@ -90,7 +90,7 @@ async def get_rule(session, seller_id: int) -> RuleRow:
     if rule is None:
         rule = RuleRow(seller_id=seller_id)
         session.add(rule)
-        await session.flush()
+        await session.commit()  # не flush: незакрытая запись заперла бы SQLite на всё время ответа ИИ
     return rule
 
 
@@ -485,7 +485,7 @@ async def pace_seller(session, seller: Seller) -> int:
 async def run_all():
     """Плановый проход по всем кабинетам (WB и Ozon). Ошибка одного кабинета не роняет остальные."""
     async with Session() as session:
-        seller_ids = (await session.scalars(select(Seller.id))).all()
+        seller_ids = (await session.scalars(select(Seller.id).where(served()))).all()
     for sid in seller_ids:
         await run_seller(sid)
 
@@ -732,7 +732,7 @@ async def enforce_cap(session, seller: Seller) -> str:
 async def pace_all():
     """Быстрый цикл ставок по всем кабинетам. Ошибка одного кабинета не роняет остальные."""
     async with Session() as session:
-        seller_ids = (await session.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
+        seller_ids = (await session.scalars(select(Seller.id).where(Seller.platform == "wb", served()))).all()
     for sid in seller_ids:
         async with LOCK, Session() as session:
             seller = await session.get(Seller, sid)

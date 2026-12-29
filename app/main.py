@@ -1,5 +1,6 @@
 """Веб-приложение: API и панель управления."""
 import json
+import re
 import asyncio
 import hmac
 import time
@@ -13,7 +14,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, inspect, select, text
+from sqlalchemy import delete, func, inspect, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import notify, reports
@@ -27,7 +28,7 @@ from .config import settings
 from .crypto import decrypt, encrypt
 from .db import Session as SessionMaker, engine, get_session
 from .models import (Account, Invite, ActionLog, AppSetting, CapPause, TgChat, Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
-                     Product, SaleDay, Seller, Stock, User, now)
+                     Product, SaleDay, Seller, Stock, User, now, served)
 
 from . import logs as _logs
 _logs.setup()
@@ -573,6 +574,8 @@ async def delete_user(user_id: int, user: Principal = Depends(owner), session: A
     if u.id == user.user_id:
         raise HTTPException(409, "Нельзя удалить самого себя")
     await audit(session, user, "Пользователь удалён", u.login)
+    # история ИИ привязана к логину: новый пользователь с тем же логином не должен получить чужие разговоры
+    await session.execute(update(AiLog).where(AiLog.user == u.login).values(user=f"{u.login} (удалён, №{u.id})"[:100]))
     await session.delete(u)
     await session.commit()
     return {"ok": True}
@@ -2205,7 +2208,7 @@ async def _daily_briefs():
         return
     start = datetime(now.year, now.month, now.day, tzinfo=runner.MSK).astimezone(timezone.utc)
     async with SessionMaker() as s:
-        seller_ids = (await s.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
+        seller_ids = (await s.scalars(select(Seller.id).where(Seller.platform == "wb", served()))).all()
         done = set((await s.scalars(select(AiLog.seller_id).where(AiLog.kind == "brief", AiLog.created_at >= start))).all())
     for sid in seller_ids:
         if sid not in done:
@@ -2228,6 +2231,8 @@ async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depen
     await seller_or_404(seller_id, session)
     cover = max(7, min(90, cover))
     reqs = await _propose_supply(session, seller_id)  # менеджер сразу готовит заявки — на подтверждение
+    if not user.is_owner:
+        reqs = [{**r, "items": _no_saving(r["items"])} for r in reqs]
     try:
         text = await advisor.supply_advice(await _supply_plan(session, seller_id, cover),
                                            memory=await _memory_ctx(session, seller_id, user), requests=reqs)
@@ -2239,9 +2244,17 @@ async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depen
 
 # ---------- заявки на поставку на склады WB (supply_requests.py) ----------
 
-def _supply_req(r: SupplyRequest) -> dict:
+def _no_saving(items: list[dict]) -> list[dict]:
+    """Объяснения заявок без сумм экономии: заявки видит менеджер, деньги — только руководитель."""
+    return [{**i, "why": re.sub(r"(склад WB выгоднее своего) на [\d\s]+₽ в месяц", r"\1", i["why"])} if i.get("why") else i
+            for i in items]
+
+
+def _supply_req(r: SupplyRequest, money: bool = True) -> dict:
     d = as_dict(r)
     d["items"] = json.loads(r.items or "[]")
+    if not money:
+        d["items"] = _no_saving(d["items"])
     d["alternatives"] = json.loads(r.alternatives or "[]")
     d["qty"] = sum(int(i.get("qty") or 0) for i in d["items"])
     return d
@@ -2268,11 +2281,11 @@ async def _propose_supply(session, seller_id: int) -> list[dict]:
 
 
 @app.get("/api/sellers/{seller_id}/supply-requests", dependencies=[Depends(auth)])
-async def supply_requests_list(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def supply_requests_list(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     rows = (await session.scalars(select(SupplyRequest).where(SupplyRequest.seller_id == seller_id)
                                   .order_by(SupplyRequest.id.desc()).limit(50))).all()
-    return {"requests": [_supply_req(r) for r in rows], "dry_run": settings.dry_run}
+    return {"requests": [_supply_req(r, user.is_owner) for r in rows], "dry_run": settings.dry_run}
 
 
 @app.post("/api/sellers/{seller_id}/supply-requests/propose", dependencies=[Depends(auth)])
@@ -2566,7 +2579,7 @@ async def comms_view(seller_id: int, status: str = "draft", session: AsyncSessio
 
 @app.post("/api/sellers/{seller_id}/comms/sync", dependencies=[Depends(auth)])
 async def comms_sync(seller_id: int, session: AsyncSession = Depends(get_session)):
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     if comms_runner.LOCK.locked():
         raise HTTPException(409, "Обработка отзывов и чатов уже идёт — подождите пару минут")
     async with comms_runner.LOCK:
@@ -2762,7 +2775,7 @@ class NmIn(BaseModel):
 @app.post("/api/sellers/{seller_id}/competitor-queries", dependencies=[Depends(auth)])
 async def competitor_queries(seller_id: int, body: NmIn, session: AsyncSession = Depends(get_session)):
     """ИИ составляет поисковые запросы WB и признаки аналога; ссылки открывает владелец у себя в браузере."""
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     our = await _our_card(session, seller, body.nm_id)
     try:
         r = await advisor.competitor_queries(our)
@@ -2785,7 +2798,7 @@ async def market_capture(seller_id: int, body: CaptureIn, session: AsyncSession 
     """Снимок страницы WB, который владелец отправил закладкой из своего браузера.
     1) Обновляет цены уже добавленных конкурентов, если они есть на странице.
     2) Для выбранного товара ИИ отбирает аналоги среди остальных карточек; цены и цену за штуку считает код."""
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     items = market.clean_items(body.items)
     if not items:
         raise HTTPException(422, "На странице не нашлось карточек WB")
@@ -2851,8 +2864,8 @@ async def pricing_advice(seller_id: int, user: Principal = Depends(auth), sessio
     return {"text": text}
 
 
-@app.post("/api/sellers/{seller_id}/drr-advice", dependencies=[Depends(owner)])
-async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session)):
+@app.post("/api/sellers/{seller_id}/drr-advice")
+async def drr_advice(seller_id: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """ИИ-менеджер предлагает цели ДРР по товарам на основе посчитанной юнит-экономики."""
     await seller_or_404(seller_id, session)
     meta, rows = await finance_runner.economics_rows(session, seller_id)
@@ -2864,7 +2877,7 @@ async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session
         text = await advisor.drr_advice(rows, meta["profit_share"], memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
-    await _remember(seller_id, "drr", "owner", "Цели ДРР по товарам", text)
+    await _remember(seller_id, "drr", user.login, "Цели ДРР по товарам", text)
     return {"text": text}
 
 
@@ -3188,6 +3201,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
                                  "missing_cost": fin["missing_cost"],
                                  "products": [{k: p[k] for k in keep} for p in fin["products"][:150]]}
     digest["memory"] = await _memory_ctx(session, seller_id, user)
+    await session.commit()  # пока ждём ИИ, база не заперта для других аккаунтов
     try:
         text = await manager.reply(digest, body.messages)
     except Exception as e:
@@ -3226,7 +3240,7 @@ _wb_sync_tasks: dict[int, asyncio.Task] = {}
 @app.post("/api/sellers/{seller_id}/wb-events/sync", dependencies=[Depends(owner)])
 async def wb_events_sync(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Собрать изменения WB сейчас, в фоне: у WB лимит 1 запрос в минуту на источник, это несколько минут."""
-    await seller_or_404(seller_id, session)
+    wb_only(await seller_or_404(seller_id, session))
     task = _wb_sync_tasks.get(seller_id)
     if task and not task.done():
         return {"started": False, "text": "Сбор уже идёт — обновите страницу через пару минут"}
@@ -3243,15 +3257,17 @@ async def wb_events_sync(seller_id: int, session: AsyncSession = Depends(get_ses
 
 
 @app.get("/api/sellers/{seller_id}/factors", dependencies=[Depends(auth)])
-async def factors_view(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def factors_view(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     """Что влияет на продажи: факторы внутри товаров, связь между товарами, проблемы товаров, выводы ИИ."""
     await seller_or_404(seller_id, session)
     rep = await factors_runner.build(session, seller_id)
     st = news_runner.status.get(seller_id, {})
     rep["errors"] = {news_runner.SOURCE_NAMES[k]: v for k, v in st.items() if k in ("ratings", "search", "learn")}
     rep["ai"] = bool(settings.llm_api_key)
-    rep["lessons"] = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(
-        MemoryNote.seller_id == seller_id, MemoryNote.kind == "lesson").order_by(MemoryNote.id.desc()))).all()]
+    notes, _ = await _memory_rows(session, seller_id, user, 0)  # менеджеру — без выводов из разговоров владельца
+    rep["lessons"] = [as_dict(n) for n in sorted(notes, key=lambda n: -n.id) if n.kind == "lesson"]
+    if not user.is_owner:
+        rep["learned"] = None  # текст выводов составлен по всей памяти, включая деньги
     return rep
 
 

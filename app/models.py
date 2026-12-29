@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, event, func, insert, select, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -819,3 +819,35 @@ class CompareSet(Base):
     updated_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+def served():
+    """Фильтр кабинетов для фоновых задач и отчётов: закрытый аккаунт не обслуживается."""
+    return Seller.account_id.not_in(select(Account.id).where(Account.active.is_(False)))
+
+
+@event.listens_for(Seller, "before_insert")
+def _new_seller_number(mapper, conn, seller):
+    """Номер удалённого кабинета не выдаётся снова (SQLite без AUTOINCREMENT выдал бы): идущая загрузка или чат
+    прежнего владельца дописали бы свои данные в новый кабинет. Последний выданный номер — в app_settings."""
+    if conn.dialect.name != "sqlite":  # в PostgreSQL номера из последовательности и так не повторяются
+        return
+    t = AppSetting.__table__
+    row = conn.execute(select(t.c.value).where(t.c.key == "seller_seq")).first()
+    last = max(int(row[0]) if row else 0, conn.execute(select(func.max(Seller.__table__.c.id))).scalar() or 0)
+    seller.id = seller.id or last + 1
+    value = str(max(last, seller.id))
+    conn.execute(update(t).where(t.c.key == "seller_seq").values(value=value) if row
+                 else insert(t).values(key="seller_seq", value=value))
+
+
+@event.listens_for(Seller, "before_delete")
+def _keep_seller_number(mapper, conn, seller):
+    if conn.dialect.name != "sqlite":
+        return
+    t = AppSetting.__table__
+    row = conn.execute(select(t.c.value).where(t.c.key == "seller_seq")).first()
+    if row is None:
+        conn.execute(insert(t).values(key="seller_seq", value=str(seller.id)))
+    elif int(row[0]) < seller.id:
+        conn.execute(update(t).where(t.c.key == "seller_seq").values(value=str(seller.id)))
