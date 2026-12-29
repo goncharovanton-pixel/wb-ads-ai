@@ -13,6 +13,7 @@ import segno
 from fastapi import APIRouter, Depends, File, UploadFile
 from fastapi.responses import JSONResponse, Response
 
+from .. import config
 from ..auth import Principal
 from ..main import auth
 from . import files, layout, symbols
@@ -40,6 +41,15 @@ async def _work(fn, *args):
 def _file(data: bytes, media: str, name: str) -> Response:
     return Response(data, media_type=media,
                     headers={**NO_STORE, "Content-Disposition": f'attachment; filename="{name}"'})
+
+
+EDITOR_OFF = "Свой дизайн выключен на этом сервере: уберите его или попросите включить LABEL_EDITOR"
+
+
+async def _batch(fn, b: Batch):
+    if b.settings.design and not config.settings.label_editor:
+        return JSONResponse({"detail": EDITOR_OFF, "rows": []}, status_code=422)
+    return await _work(fn, b)
 
 
 def _summary(b: Batch) -> dict:
@@ -116,27 +126,28 @@ async def import_file(file: UploadFile = File(...), user: Principal = Depends(au
 
 @router.get("/options")
 async def options(user: Principal = Depends(auth)):
-    return {"pictograms": symbols.PICTOGRAMS, "max_rows": MAX_ROWS, "max_copies": MAX_COPIES, "max_labels": MAX_LABELS}
+    return {"pictograms": symbols.PICTOGRAMS, "max_rows": MAX_ROWS, "max_copies": MAX_COPIES, "max_labels": MAX_LABELS,
+            "editor": config.settings.label_editor}
 
 
 @router.post("/check")
 async def check(body: Batch, user: Principal = Depends(auth)):
-    return await _work(_summary, body)
+    return await _batch(_summary, body)
 
 
 @router.post("/pdf")
 async def pdf(body: Batch, user: Principal = Depends(auth)):
-    return await _work(_pdf, body)
+    return await _batch(_pdf, body)
 
 
 @router.post("/preview")
 async def preview(body: Batch, user: Principal = Depends(auth)):
-    return await _work(_preview, body)
+    return await _batch(_preview, body)
 
 
 @router.post("/zip")
 async def archive(body: Batch, user: Principal = Depends(auth)):
-    return await _work(_zip, body)
+    return await _batch(_zip, body)
 
 
 def _qr(q: QrIn) -> Response:

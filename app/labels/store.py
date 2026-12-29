@@ -59,6 +59,8 @@ def _kind(items: list) -> str:
 
 
 def _data(settings: dict, items: list) -> str:
+    if settings.get("design") is None:  # макет без своего дизайна читается и предыдущей версией
+        settings = {k: v for k, v in settings.items() if k != "design"}
     return json.dumps({"settings": settings, "items": items}, ensure_ascii=False)
 
 

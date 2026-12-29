@@ -1,11 +1,12 @@
 """Что принимает сервис этикеток. Все размеры — в миллиметрах, шрифт — в пунктах."""
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MAX_ROWS = 200
 MAX_COPIES = 500
 MAX_LABELS = 1000
+MAX_ELEMENTS = 30
 
 
 class Strict(BaseModel):
@@ -43,6 +44,34 @@ class Box(Strict):
     left: float = Field(default=2, ge=0, le=50)
 
 
+class Element(Strict):
+    """Блок своего дизайна. x, y — левый верхний угол от левого верхнего угла этикетки, мм."""
+    type: Literal["field", "text", "barcode", "marks"]
+    field: Literal["name", "vendor_code", "mp_code", "color", "size", "brand", "country", "composition", "made_on",
+                   "best_before", "certificate", "extra", "box_number", "quantity", "seller"] = "name"
+    text: str = Field(default="", max_length=200)  # свой постоянный текст
+    caption: str = Field(default="", max_length=40)  # подпись перед значением
+    x: float = Field(default=0, ge=0, le=297)
+    y: float = Field(default=0, ge=0, le=297)
+    w: float = Field(ge=2, le=297)
+    h: float = Field(ge=2, le=297)
+    font_size: float = Field(default=8, ge=5, le=24)
+    bold: bool = False
+    align: Literal["left", "center", "right"] = "left"
+
+
+class Design(Strict):
+    elements: List[Element] = Field(min_length=1, max_length=MAX_ELEMENTS)
+
+    @field_validator("elements")
+    @classmethod
+    def one_of_each(cls, v):
+        for kind, name in (("barcode", "Штрихкод"), ("marks", "Блок знаков")):
+            if sum(e.type == kind for e in v) > 1:
+                raise ValueError(f"{name} — не больше одного")
+        return v
+
+
 class Settings(Strict):
     mode: Literal["thermal", "a4"] = "thermal"
     width: float = Field(default=58, ge=20, le=210)
@@ -63,6 +92,7 @@ class Settings(Strict):
     split: bool = False  # код и сведения — разными этикетками
     seller_role: Literal["Продавец", "Поставщик", "Производитель"] = "Продавец"
     seller: str = Field(default="", max_length=250)
+    design: Optional[Design] = None  # свой дизайн (LABEL_EDITOR); None — стандартная раскладка
 
 
 class Batch(Strict):

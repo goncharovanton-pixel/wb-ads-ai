@@ -21,6 +21,11 @@ button.ghost{background:#fff;color:var(--acc)}button:disabled{opacity:.5;cursor:
 summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--acc)}
 #preview,#qrimg{max-width:100%;max-height:75vh;border:1px solid var(--line);background:#fff;display:block;margin:10px 0}
 a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
+#canvasWrap{overflow:auto;max-width:100%;padding:2px}#canvas{position:relative;background:#fff;outline:1px solid var(--ink);margin:8px 0;overflow:hidden}
+.blk{position:absolute;box-sizing:border-box;border:1px dashed var(--acc);background:rgba(75,59,214,.08);font-size:11px;line-height:1.15;overflow:hidden;cursor:move;touch-action:none;user-select:none}
+.blk.sel{border:2px solid var(--acc)}.blk.bad{border-color:var(--bad);background:rgba(192,48,47,.15)}
+.blk.barcode>span{display:block;height:70%;background:repeating-linear-gradient(90deg,#222 0 2px,#fff 2px 4px,#222 4px 5px,#fff 5px 8px)}
+.blk>i{position:absolute;right:0;bottom:0;width:14px;height:14px;background:var(--acc);cursor:nwse-resize}
 </style></head><body><main>
 <div class="row" style="justify-content:space-between"><h1>Этикетки и штрихкоды</h1><a class="lk" href="/">← На главную</a></div>
 <p class="sub">Печатается только то, что вы ввели: коды не придумываются и не регистрируются, в магазин ничего не отправляется.
@@ -29,6 +34,14 @@ a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 <div id="app" hidden>
 <div class="tabs" role="tablist"><button role="tab" data-tab="quick" aria-selected="true">Одна этикетка</button><button role="tab" data-tab="batch" aria-selected="false">Партия</button><button role="tab" data-tab="qr" aria-selected="false">QR-код</button></div>
 <div id="labels">
+<section id="designBox" hidden><details id="designDetails"><summary>Свой дизайн наклейки</summary>
+<p class="sub">Блоки двигаются мышью или пальцем, за уголок меняется размер. С клавиатуры: стрелки — 1 мм, с Shift — 5 мм, с Alt — размер. Сетка — 1 мм.
+Холст показывает расположение; точный вид — в «Предпросмотре». Шаблон сохраняется вместе с макетом и применяется ко всей партии.</p>
+<p id="designOff" class="err" hidden>Свой дизайн выключен на этом сервере: чтобы печатать, уберите его.</p>
+<div class="row"><button class="ghost" data-act="design-start" id="designStart">Начать с заготовки</button><button class="ghost" data-act="design-clear" id="designClear" hidden>Убрать свой дизайн</button></div>
+<div id="designTools" hidden><div class="row" style="margin-top:8px"><label>Новый блок<select id="designNew"></select></label><button class="ghost" data-act="design-add">Добавить блок</button></div>
+<div id="canvasWrap"><div id="canvas" aria-label="Холст этикетки"></div></div>
+<div id="designProps" class="g"></div></div></details></section>
 <section><details id="layoutsBox"><summary>Мои макеты</summary>
 <div class="g"><label>Название макета<input id="layoutName" maxlength="120"></label>
 <label>Поиск по названию<input id="layoutQ" type="search"></label>

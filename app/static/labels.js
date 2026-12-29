@@ -34,6 +34,7 @@ const MORE = [["brand", "Бренд", "text"], ["country", "Страна", "text
 const KIND = { product: "Товар", box: "Короб/паллета", care: "Наклейка ухода" };
 
 let pictograms = {}, rows = [], tab = "quick", page = 1, pages = 1, errors = {}, previewUrl = "", qrUrl = "";
+let design = null, selected = 0, editor = false;
 let layout = null, dirty = false, imported = [], found = new Map(), picked = new Map(), catalogTotal = 0, catalogSeq = 0, transferRow = null, targets = [];
 
 const blank = (kind = "product") => ({ kind, symbology: kind === "box" ? "code128" : "ean13", code: "", name: "", copies: 1, pictograms: [] });
@@ -64,6 +65,7 @@ function settings() {
     const v = n.type === "checkbox" ? n.checked : n.type === "number" ? (n.value === "" ? undefined : Number(n.value)) : n.value;
     if (b) s[a][b] = v; else s[a] = v;
   }
+  if (design) s.design = design;
   return s;
 }
 function drawSettings() {
@@ -72,7 +74,7 @@ function drawSettings() {
       const set = (k, x) => { document.querySelector(`[data-k="${k}"]`).value = x; };
       if (f[0] === "preset" && v !== "custom") { const [w, h] = v.split("x"); set("width", w); set("height", h); }
       if (f[0] === "width" || f[0] === "height") set("preset", "custom");
-      edited();
+      edited(); drawDesign();
     })));
   }
 }
@@ -193,10 +195,132 @@ function addRows(list, replace) {
   selectTab(rows.length > 1 ? "batch" : tab);
 }
 
+// --- свой дизайн ---
+const FIELDS = { name: "Название", vendor_code: "Артикул продавца", mp_code: "Артикул WB/Ozon", color: "Цвет", size: "Размер", brand: "Бренд", country: "Страна",
+  composition: "Состав", made_on: "Изготовлено", best_before: "Годен до", certificate: "Сертификат", extra: "Свободные поля", box_number: "Номер короба", quantity: "Количество", seller: "Продавец" };
+const BLOCKS = [["barcode", "Штрихкод"], ["marks", "Знаки"], ["text", "Свой текст"], ...Object.entries(FIELDS).map(([k, t]) => ["field:" + k, t])];
+const round = (v) => Math.round(v * 2) / 2;  // шаг холста — 0,5 мм
+function labelSize() {
+  const s = settings(), w = s.width || 58, h = s.height || 40;
+  return s.mode === "thermal" && s.orientation === "landscape" ? [h, w] : [w, h];
+}
+const newBlock = (kind, o) => {
+  const [type, field] = kind.split(":");
+  return { type, field: field || "name", text: type === "text" ? "Текст" : "", caption: "", x: 0, y: 0, w: 20, h: 5, font_size: 8, bold: false, align: "left", ...o };
+};
+function template() {
+  const [W, H] = labelSize(), w = W - 4, bar = round(Math.min(16, H * 0.4));
+  const top = round(H * 0.22), line = Math.floor(H - 4 - top - bar) / 2;  // вниз: строки не заезжают на штрихкод
+  return { elements: [
+    newBlock("field:name", { x: 2, y: 2, w, h: top, bold: true }),
+    newBlock("field:vendor_code", { x: 2, y: 2 + top, w, h: line, caption: "Арт." }),
+    newBlock("field:size", { x: 2, y: 2 + top + line, w, h: line, caption: "Размер:" }),
+    newBlock("barcode", { x: 2, y: H - 2 - bar, w, h: bar }),
+  ] };
+}
+const overlap = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+const scale = () => Math.max(3, Math.min(8, ($("#designDetails").clientWidth - 8) / labelSize()[0] || 6));
+const blockTitle = (e) => e.type === "barcode" ? "Штрихкод" : e.type === "marks" ? "Знаки" : e.type === "text" ? e.text : FIELDS[e.field];
+function blockText(e) {  // значение первой строки партии — чтобы было видно, что куда встанет
+  if (e.type === "barcode" || e.type === "marks" || e.type === "text") return blockTitle(e);
+  const v = e.field === "seller" ? settings().seller : rows[0] && rows[0][e.field];
+  return v ? `${e.caption} ${v}`.trim() : `[${FIELDS[e.field]}]`;
+}
+function drawDesign() {
+  $("#designBox").hidden = !editor && !design;
+  $("#designOff").hidden = editor || !design;
+  $("#designStart").hidden = !editor || !!design;
+  $("#designClear").hidden = !design;
+  $("#designTools").hidden = !editor || !design;
+  if (!editor || !design || !$("#designDetails").open) return;
+  selected = Math.max(0, Math.min(selected, design.elements.length - 1));
+  const [W, H] = labelSize(), k = scale(), canvas = $("#canvas");
+  Object.assign(canvas.style, { width: W * k + "px", height: H * k + "px", backgroundSize: `${k}px ${k}px`,
+    backgroundImage: "linear-gradient(90deg,#e7e8eb 1px,transparent 1px),linear-gradient(#e7e8eb 1px,transparent 1px)" });
+  canvas.replaceChildren(...design.elements.map((e, n) => {
+    const b = el("div", { className: "blk " + e.type, tabIndex: 0, role: "button", "aria-label": `Блок ${n + 1}: ${blockTitle(e)}`, "data-n": n },
+      ...(e.type === "barcode" ? [el("span")] : []), blockText(e), el("i"));
+    b.addEventListener("pointerdown", drag);
+    b.addEventListener("keydown", nudge);
+    b.addEventListener("focus", () => { if (selected !== n) { selected = n; place(); drawProps(); } });
+    return b;
+  }));
+  place(); drawProps();
+}
+function place() {  // положение и подсветка без пересоздания блоков: фокус и захват указателя не теряются
+  const [W, H] = labelSize(), k = scale();
+  [...$("#canvas").children].forEach((b, n) => {
+    const e = design.elements[n];
+    Object.assign(b.style, { left: e.x * k + "px", top: e.y * k + "px", width: e.w * k + "px", height: e.h * k + "px",
+      textAlign: e.align, fontWeight: e.bold ? "700" : "400" });
+    b.classList.toggle("sel", n === selected);
+    b.classList.toggle("bad", e.x + e.w > W || e.y + e.h > H || design.elements.some((o, m) => m !== n && overlap(e, o)));
+  });
+}
+function move(e, x, y, w, h) {
+  const [W, H] = labelSize(), clamp = (v, lo, hi) => Math.max(lo, Math.min(round(v), hi));
+  e.w = clamp(w, 2, W); e.h = clamp(h, 2, H);
+  e.x = clamp(x, 0, W - e.w); e.y = clamp(y, 0, H - e.h);
+  edited(); place();
+  for (const n of document.querySelectorAll("#designProps [data-k]")) if (["x", "y", "w", "h"].includes(n.dataset.k)) n.value = e[n.dataset.k];
+}
+function drag(ev) {
+  ev.preventDefault();
+  const b = ev.currentTarget, resize = ev.target.tagName === "I", e = design.elements[b.dataset.n], from = { ...e }, k = scale();
+  b.focus(); b.setPointerCapture(ev.pointerId);
+  const moving = (m) => {
+    const dx = (m.clientX - ev.clientX) / k, dy = (m.clientY - ev.clientY) / k;
+    if (resize) move(e, from.x, from.y, Math.min(from.w + dx, labelSize()[0] - from.x), Math.min(from.h + dy, labelSize()[1] - from.y));
+    else move(e, from.x + dx, from.y + dy, from.w, from.h);
+  };
+  const done = () => { b.removeEventListener("pointermove", moving); b.removeEventListener("pointerup", done); b.removeEventListener("pointercancel", done); };
+  b.addEventListener("pointermove", moving); b.addEventListener("pointerup", done); b.addEventListener("pointercancel", done);
+}
+function nudge(ev) {
+  const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
+  if (!d) return;
+  ev.preventDefault();
+  const e = design.elements[ev.currentTarget.dataset.n], step = ev.shiftKey ? 5 : 1;
+  if (ev.altKey) move(e, e.x, e.y, e.w + d[0] * step, e.h + d[1] * step);
+  else move(e, e.x + d[0] * step, e.y + d[1] * step, e.w, e.h);
+}
+function drawProps() {
+  const e = design.elements[selected];
+  if (!e) return $("#designProps").replaceChildren();
+  const text = ["x", "y", "w", "h"].map((k, i) => [k, ["Слева, мм", "Сверху, мм", "Ширина, мм", "Высота, мм"][i], "number"]);
+  if (e.type !== "marks") text.push(["font_size", e.type === "barcode" ? "Подпись кода, пт" : "Шрифт, пт", "number"]);
+  if (e.type === "text") text.unshift(["text", "Текст", "text"]);
+  if (e.type === "field") text.unshift(["caption", "Подпись перед значением", "text"]);
+  if (e.type === "field" || e.type === "text") text.push(["align", "Выравнивание", [["left", "По левому краю"], ["center", "По центру"], ["right", "По правому краю"]]], ["bold", "Жирный", "check"]);
+  $("#designProps").replaceChildren(...text.map((f) => control(f, e[f[0]], (v) => {
+    if (f[2] === "number") { if (v === "") return; e[f[0]] = Number(v); } else e[f[0]] = v;
+    edited(); place();
+    const b = $("#canvas").children[selected];
+    b.childNodes[e.type === "barcode" ? 1 : 0].textContent = blockText(e);
+  })), el("button", { className: "ghost", type: "button", textContent: "Удалить блок", "data-act": "design-remove" }));
+}
+function designAction(act) {
+  if (act === "design-start") design = template();
+  if (act === "design-clear") { if (!confirm("Убрать свой дизайн? Этикетки вернутся к стандартной раскладке.")) return; design = null; }
+  if (act === "design-add") {
+    const kind = $("#designNew").value;
+    if (design.elements.length >= 30) throw new Error("Не больше 30 блоков");
+    if ((kind === "barcode" || kind === "marks") && design.elements.some((e) => e.type === kind)) throw new Error("Такой блок уже есть");
+    selected = design.elements.push(newBlock(kind, kind === "barcode" ? { w: labelSize()[0], h: 14 } : kind === "marks" ? { w: 20, h: 6 } : {})) - 1;
+  }
+  if (act === "design-remove") {
+    if (design.elements.length === 1) throw new Error("Последний блок не удаляется — нажмите «Убрать свой дизайн»");
+    design.elements.splice(selected, 1); selected = 0;
+  }
+  edited(); drawDesign();
+}
+
 // --- мои макеты ---
 function applySettings(s) {
+  design = s.design ? structuredClone(s.design) : null; selected = 0;
   const set = (k, v) => { const n = document.querySelector(`[data-k="${k}"]`); if (!n) return; if (n.type === "checkbox") n.checked = !!v; else n.value = v; };
   for (const [k, v] of Object.entries(s)) {
+    if (k === "design") continue;
     if (v && typeof v === "object") for (const [k2, v2] of Object.entries(v)) set(`${k}.${k2}`, v2);
     else set(k, v);
   }
@@ -207,6 +331,7 @@ function opened(x) {
   layout = x; rows = x.items.map((it) => ({ ...it })); applySettings(x.settings);
   $("#layoutName").value = x.name; dirty = false;
   selectTab(rows.length > 1 ? "batch" : "quick");
+  drawDesign();
 }
 async function loadLayouts() {
   const q = new URLSearchParams({ q: $("#layoutQ").value, kind: $("#layoutKind").value });
@@ -375,6 +500,7 @@ document.addEventListener("click", (e) => {
   if (act === "preview" || act === "pdf" || act === "print" || act === "zip") { page = 1; return run(act); }
   if (act === "row-preview" || act === "row-pdf" || act === "row-print") { page = 1; return run(act.slice(4), i); }
   if (act === "prev" || act === "next") { page = Math.min(pages, Math.max(1, page + (act === "next" ? 1 : -1))); return run("preview"); }
+  if (act.startsWith("design-")) return guard("#msg", () => designAction(act));
   if (act === "add") rows.push(blank());
   if (act === "add-box") rows.push(blank("box"));
   if (act === "add-care") rows.push(blank("care"));
@@ -386,12 +512,17 @@ document.addEventListener("click", (e) => {
   if (act === "clear" && confirm("Очистить всю партию?")) rows = [blank()];
   errors = {}; transferRow = null; edited(); drawRows();
 });
+$("#designDetails").addEventListener("toggle", drawDesign);
+$("#rows").addEventListener("input", () => drawDesign());
+window.addEventListener("resize", drawDesign);
 window.addEventListener("beforeunload", (e) => { if (dirty && rows.some((r) => r.code || r.name)) e.preventDefault(); });
 
 (async () => {
   if (!token) { $("#login").hidden = false; return; }
-  try { pictograms = (await (await call("options")).json()).pictograms; } catch (e) { $("#login").hidden = false; return; }
+  try { ({ pictograms, editor } = await (await call("options")).json()); } catch (e) { $("#login").hidden = false; return; }
   rows = [blank()]; drawSettings(); drawRows(); $("#app").hidden = false;
+  $("#designNew").replaceChildren(...BLOCKS.map(([v, t]) => el("option", { value: v, textContent: t })));
+  drawDesign();
   const query = new URLSearchParams(location.search);  // переход из карточки товара
   if (query.get("shop") && query.get("nm")) guard("#catalogMsg", async () => {
     await loadShops();
