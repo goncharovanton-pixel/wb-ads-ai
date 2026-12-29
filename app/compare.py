@@ -10,6 +10,7 @@
 Прогноз — это допущение продавца, а не факт: в ответе он так и называется.
 """
 import math
+from decimal import Decimal
 from typing import Any, Optional
 
 DAYS_MONTH = 30
@@ -57,6 +58,36 @@ def money_scale(item_cur: str, calc_cur: str, fx: Optional[dict]) -> tuple[Optio
     if not r or r <= 0 or not (fx or {}).get("date") or not (fx or {}).get("source"):
         return None, f"{item_cur} и {calc_cur} не смешиваем без курса: укажите курс, дату и источник"
     return r, None
+
+
+def _dec(v) -> Decimal:
+    """Число из ввода как есть: 100.15 — ровно 100,15, а не ближайшая двоичная дробь."""
+    return Decimal(str(num(v) or 0))
+
+
+def unit_money(s: dict) -> Decimal:
+    """Сколько денег нужно на одну штуку: закупка и упаковка, без погрешности."""
+    return _dec(s.get("cost")) + _dec(s.get("pack"))
+
+
+def affordable(budget: float, unit: Decimal, need: int) -> int:
+    """Сколько целых штук хватает по бюджету. Единый расчёт для сравнения и поиска предельной закупки."""
+    return int(_dec(budget) // unit) if unit > 0 else need
+
+
+def ceil_units(x: float) -> int:
+    """Вверх до целого без двоичного хвоста: 100 × 7 % = 7,000000000000001 — это 7 шт., а не 8."""
+    return math.ceil(round(x, 9))
+
+
+def _dec9(v) -> Decimal:
+    """Расчётное число (прибыль, доля выкупа) без двоичного хвоста: 9 знаков отсекают шум float, не граничные копейки."""
+    return Decimal(str(round(float(v), 9)))
+
+
+def ceil_dec(x: Decimal) -> int:
+    """Вверх до целого по точной десятичной арифметике: без компенсации хвоста, граница цели не размывается."""
+    return int(x.to_integral_value(rounding="ROUND_CEILING"))
 
 
 def _settings(common: dict, item: dict) -> dict:
@@ -129,16 +160,53 @@ def shipping_total(shipments: float, buyout_pct: float, fwd: float, rev: float) 
             "per_buyout": total / bought if bought else None}
 
 
+def apply_spp(s: dict) -> tuple[dict, dict]:
+    """СПП (скидка WB за счёт площадки). «Не задана» и 0 % — разные вещи.
+    Режим seller (по умолчанию): цена продавца P после его скидок задана, цена покупателя ≈ P × (1 − s/100).
+    Режим buyer: задана цена покупателя B → цена продавца P = B / (1 − s/100). Без СПП в этом режиме не считаем.
+    Выручка продавца — это P; СПП из неё второй раз не вычитается. Кошелёк WB и личные условия сюда не входят."""
+    info: dict = {"mode": s.get("price_mode") or "seller", "spp_known": False, "spp": None, "buyer_price": None,
+                  "note": "Цена покупателя ориентировочная: не включает WB Кошелёк и персональные условия, с чеком может не совпасть."}
+    raw = s.get("spp")
+    spp = num(raw) if raw not in (None, "") else None
+    if raw not in (None, "") and spp is None:
+        return s, {**info, "error": "СПП должна быть числом"}
+    if spp is not None and not (0 <= spp < 100):
+        return s, {**info, "error": "СПП должна быть от 0 до 99,99 %"}
+    info["spp_known"], info["spp"] = spp is not None, spp
+    if info["mode"] == "buyer":
+        bp = num(s.get("buyer_price"))
+        if bp is None or bp <= 0:
+            return s, {**info, "error": "Укажите цену покупателя больше нуля", "missing": "buyer_price"}
+        if spp is None:
+            return s, {**info, "error": "Для расчёта от цены покупателя нужна СПП (0 % — только если известно, что скидки нет)", "missing": "spp"}
+        seller = round(bp / (1 - spp / 100), 2)
+        info["buyer_price"] = bp
+        return {**s, "price": seller}, info
+    price = num(s.get("price"))
+    if spp is not None and price is not None and price > 0:
+        info["buyer_price"] = round(price * (1 - spp / 100), 2)
+    elif spp is None:
+        info["note"] = "СПП неизвестна: расчёт от цены продавца, цену на витрине не обещаем."
+    return s, info
+
+
 def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target: float, stress: dict) -> dict:
     """Один товар: расчёт, спрос, ограничение бюджетом, стресс, предел рекламы, безубыточная цена, обратная задача."""
     s = _settings(common, item)
     name = item.get("name") or "Без названия"
+    s, spp_info = apply_spp(s)
+    if spp_info.get("error"):
+        return {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "no_data", "warnings": [],
+                "missing": [spp_info["error"]], "missing_keys": [spp_info.get("missing", "spp")], "spp": spp_info,
+                "note": "Некорректные данные по цене или СПП — не считаем."}
     base = economics(s)
     if s.get("fx_error"):
         return {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "no_data", "warnings": [],
                 "missing": ["курс валюты (" + s["fx_error"] + ")"], "missing_keys": ["fx"],
                 "note": "Тариф и расчёт в разных валютах без курса — не считаем."}
-    out: dict = {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "ok", "warnings": []}
+    out: dict = {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "ok", "warnings": [],
+                 "seller_price": num(s.get("price")), "spp": spp_info, "buyer_price": spp_info["buyer_price"]}
     if base["blocked"]:
         out.update(status="no_data", missing=[CRITICAL[k] for k in base["missing"]], missing_keys=base["missing"],
                    note="Не хватает критичных данных — рекомендацию не даём, ноль и чужие ставки не подставляем.")
@@ -148,25 +216,26 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
         out.update(status="no_data", missing=[CRITICAL["orders_per_day"]], missing_keys=["orders_per_day"])
         return out
     if base.get("zero_buyout"):
-        month_orders = math.ceil(q * DAYS_MONTH)
+        month_orders = ceil_units(q * DAYS_MONTH)
         out.update(status="loss", profit_per_buyout=None, month_profit=-month_orders * base["loss_per_shipment"],
                    month_orders=month_orders, month_buyouts=0, warnings=["Выкуп 0 %: выручки нет, расходы на отправки остаются."],
                    rank_key=(0, -1e18))
         return out
     p = base["profit_per_buyout"]
     b = base["buyout"]
-    orders_h = math.ceil(q * horizon_days)                  # заказы округляем вверх
-    buyouts_h = orders_h * b
-    units_need = math.ceil(buyouts_h)                       # закупать нужно целыми штуками
-    inv_unit = base["invest_per_unit"]
-    afford = math.floor(budget / inv_unit) if inv_unit > 0 else units_need
+    orders_h = ceil_units(q * horizon_days)                 # заказы округляем вверх
+    buyouts_h = round(orders_h * b, 9)
+    units_need = ceil_units(buyouts_h)                       # закупать нужно целыми штуками
+    unit = unit_money(s)
+    afford = affordable(budget, unit, units_need)
     units = min(units_need, afford)
     limited = "money" if afford < units_need else None
-    sold_share = units / buyouts_h if buyouts_h else 0
-    month_orders = math.ceil(q * DAYS_MONTH)
+    # доля спроса: units_need округлён вверх, поэтому units/buyouts_h может быть >1 — ограничиваем 0..1
+    sold_share = min(1.0, max(0.0, units / buyouts_h)) if buyouts_h else 0
+    month_orders = ceil_units(q * DAYS_MONTH)
     month_buyouts = min(month_orders * b, units * DAYS_MONTH / horizon_days) if horizon_days else 0
     month_profit = p * month_buyouts
-    invested = units * inv_unit
+    invested = float(units * unit)
     per_day = month_profit / DAYS_MONTH
     out.update(
         profit_per_buyout=p, margin=base["margin"], month_orders=month_orders, month_buyouts=month_buyouts,
@@ -222,7 +291,7 @@ def breakeven_price(s: dict) -> Optional[float]:
             hi = mid
         else:
             lo = mid
-    return round(hi, 2)
+    return ceil_units(hi * 100) / 100       # вверх до копейки: ниже этой цены уже убыток
 
 
 def ads_limit(s: dict) -> Optional[float]:
@@ -230,7 +299,62 @@ def ads_limit(s: dict) -> Optional[float]:
     e = economics({**s, "ads": 0, "ads_pct": None})
     if e["blocked"] or e.get("zero_buyout"):
         return None
-    return round(max(e["profit_before_tax"] / e["orders_per_buyout"], 0), 2)
+    # вниз до копейки: больше этой суммы уже убыток
+    return math.floor(round(max(e["profit_before_tax"] / e["orders_per_buyout"], 0) * 100, 7)) / 100
+
+
+def _plan_profit(s: dict, cost: float, budget: Optional[float], horizon_days: int) -> Optional[tuple]:
+    """Прибыль в месяц при закупке cost: та же логика, что в evaluate. budget=None — без ограничения бюджетом.
+    Возвращает (прибыль в месяц, штук куплено, штук нужно, штук по карману) или None, если считать нечего."""
+    e = economics({**s, "cost": cost})
+    if e["blocked"] or e.get("zero_buyout") or horizon_days <= 0:
+        return None
+    q, b = num(s["orders_per_day"]), e["buyout"]
+    buyouts_h = ceil_units(q * horizon_days) * b
+    need = ceil_units(buyouts_h)
+    afford = need if budget is None else affordable(budget, unit_money({**s, "cost": cost}), need)
+    units = min(need, afford)
+    mb = min(ceil_units(q * DAYS_MONTH) * b, units * DAYS_MONTH / horizon_days)
+    return e["profit_per_buyout"] * mb, units, need, afford
+
+
+def _search_cost(ok, hi_cents: int) -> Optional[float]:
+    """Наибольшая закупка в копейках, для которой ok(cost) истинно (ok не растёт с ростом закупки)."""
+    if hi_cents < 0 or not ok(0.0):
+        return None
+    lo, hi = 0, hi_cents
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if ok(mid / 100):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo / 100
+
+
+def _max_cost_budget(s: dict, budget: float, horizon_days: int, target: float) -> tuple:
+    def ok(c):
+        r = _plan_profit(s, c, budget, horizon_days)
+        return r is not None and r[0] >= target and r[0] > 0
+    price = num(s["price"])
+    if _plan_profit(s, 0.0, budget, horizon_days) is None:
+        return None, "Нулевой выкуп или не хватает данных: допустимую закупку посчитать нельзя."
+    c = _search_cost(ok, int(math.floor(price * 100)))
+    if c is None:
+        free = _plan_profit(s, 0.0, None, horizon_days)
+        if free is not None and free[0] >= target:
+            return None, "Цель недостижима при этом бюджете даже с нулевой закупкой: денег не хватает на нужный объём."
+        return None, "При этих ценах и расходах цель недостижима даже при нулевой закупке."
+    return c, ""
+
+
+def _max_cost_no_budget(s: dict, target: float) -> Optional[float]:
+    def ok(c):
+        r = _plan_profit(s, c, None, DAYS_MONTH)
+        return r is not None and r[0] >= target and r[0] > 0
+    if _plan_profit(s, 0.0, None, DAYS_MONTH) is None:
+        return None
+    return _search_cost(ok, int(math.floor(num(s["price"]) * 100)))
 
 
 def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
@@ -241,24 +365,23 @@ def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
     q = num(s["orders_per_day"])
     b = e["buyout"]
     res: dict = {"enabled": True, "target": target}
-    month_buyouts = math.ceil(q * DAYS_MONTH) * b
+    month_buyouts = ceil_units(q * DAYS_MONTH) * b
     t = (num(s["tax_rate"]) or 0) / 100 if (s.get("tax_base") == "profit") else 0.0
-    # допустимая себестоимость при заданном спросе: прибыль на выкуп должна быть ≥ target / выкупы
-    if month_buyouts > 0:
-        need = target / month_buyouts / (1 - t)
-        zero_cost = economics({**s, "cost": 0})
-        res["max_cost"] = round(zero_cost["profit_before_tax"] - need, 2) if not zero_cost["blocked"] and not zero_cost.get("zero_buyout") else None
-        if res["max_cost"] is not None and res["max_cost"] <= 0:
-            res["max_cost"] = None
-            res["max_cost_note"] = "При этих ценах и расходах цель недостижима даже при нулевой закупке."
+    # допустимая закупка: ищем прямым расчётом (тем же, что в evaluate), с бюджетом, целыми штуками, упаковкой и налогом
+    res["max_cost"], res["max_cost_note"] = _max_cost_budget(s, budget, horizon_days, target)
+    res["max_cost_basis"] = "с учётом бюджета, горизонта, целых штук, упаковки, спроса, выкупа и налога"
+    res["max_cost_no_budget"] = _max_cost_no_budget(s, target)   # теоретический предел без бюджета — отдельно
+    res["max_cost_no_budget_note"] = "Теоретический предел без ограничения бюджетом: сколько можно платить, если денег хватает на весь спрос."
     # сколько заказов в день нужно при текущей закупке
     if e.get("profit_per_buyout") and e["profit_per_buyout"] > 0 and b > 0:
-        buyouts_needed = target / e["profit_per_buyout"]
-        res["buyouts_per_month"] = math.ceil(buyouts_needed)
-        res["orders_per_day"] = math.ceil(math.ceil(buyouts_needed) / b / DAYS_MONTH * 100) / 100
-        need_money = math.ceil(buyouts_needed * horizon_days / DAYS_MONTH) * e["invest_per_unit"]
-        res["money_needed"] = round(need_money, 2)
-        res["enough_money"] = need_money <= budget
+        # всё на Decimal: цель ровно на границе даёт N штук, цель + 0,01 ₽ — уже N + 1
+        bn = ceil_dec(_dec(target) / _dec9(e["profit_per_buyout"]))
+        res["buyouts_per_month"] = bn
+        res["orders_per_day"] = ceil_dec(Decimal(bn) / _dec9(b) / DAYS_MONTH * 100) / 100
+        need_units = ceil_dec(Decimal(bn) * horizon_days / DAYS_MONTH)
+        need_money = need_units * unit_money(s)
+        res["money_needed"] = round(float(need_money), 2)
+        res["enough_money"] = need_money <= _dec(budget)
         res["enough_demand"] = res["orders_per_day"] <= q
     else:
         res["orders_per_day"] = None

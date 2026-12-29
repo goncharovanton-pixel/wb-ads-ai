@@ -58,7 +58,8 @@
   /* плитки показателей */
   .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
   .tile { border:1px solid var(--line); border-radius:12px; padding:12px 14px; background:#fff; }
-  .tile span { display:block; font-size:12.5px; color:var(--mute); }
+  .tile > span { display:block; font-size:12.5px; color:var(--mute); }
+  .tile b .chip { display:inline-block; font-size:12px; }
   .tile b { display:block; font-size:21px; font-weight:650; letter-spacing:-.01em; font-variant-numeric:tabular-nums; margin-top:2px; }
   i.dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:8px; vertical-align:0; }
   .kgroup { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint); font-weight:600; margin:18px 0 8px; }
@@ -537,10 +538,12 @@ async function busy(btn, fn) {
   try { await fn(); } catch (e) { toast(e.message); } finally { if (btn) btn.disabled = false; }
 }
 const tile = (label, value) => `<div class="tile"><b>${value}</b><span>${label}</span></div>`;
+// неподтверждённое — не ноль: «—», если не известно ничего, «≥», если пришла только часть
+const todaySpend = (v, partial) => v == null ? '<span title="Расход за сегодня неизвестен">—</span>' : (partial ? '<span title="Расход не подтверждён: WB прислал не всё или данные старше часа. Это нижняя оценка">≥ ' + num(v) + ' <span class="chip warn">не подтверждён</span></span>' : num(v));
 function totalsTiles(t, budget) {
   return `<div class="tiles">${tile("Показы", num(t.views))}${tile("Клики", num(t.clicks))}${tile("CTR, %", num(t.ctr, 2))}
     ${tile("CPC, ₽", num(t.cpc, 2))}${tile("Заказы", num(t.orders))}${tile("Расход, ₽", num(t.spend))}${tile("ДРР, %", num(t.drr, 1))}
-    ${tile("Сегодня, ₽", num(t.spend_today) + (budget ? ` <span class="mute" style="font-size:13px">/ ${num(budget)}</span>` : ""))}</div>`;
+    ${tile("Сегодня, ₽", todaySpend(t.spend_today, t.spend_today_partial) + (budget ? ` <span class="mute" style="font-size:13px">/ ${num(budget)}</span>` : ""))}</div>`;
 }
 const ICON = {
   dashboard: '<path d="M3 13h8V3H3zm10 8h8V11h-8zM3 21h8v-6H3zm10-18v6h8V3z"/>',
@@ -1303,7 +1306,7 @@ function connCard(c) {
   if (c.platform === "ozon") {
     const sc = c.scopes || {};
     access = `<span class="chip ${sc.seller ? "ok" : sc.seller === false ? "bad" : "gray"}">Seller API ${sc.seller ? "✓" : sc.seller === false ? "✗" : "?"}</span>
-      <span class="chip ${sc.performance === true ? "ok" : sc.performance === false ? "bad" : "gray"}">Реклама ${sc.performance === true ? "✓" : sc.performance === "none" ? "— не подключена" : sc.performance === false ? "✗" : "?"}</span>`;
+      <span class="chip ${sc.performance === true ? "warn" : sc.performance === false ? "bad" : "gray"}">Реклама ${sc.performance === true ? "— магазин не подтверждён" : sc.performance === "none" ? "— не подключена" : sc.performance === false ? "✗" : "?"}</span>`;
   } else if (c.scopes) {
     access = Object.entries(c.scopes).map(([k, v]) => `<span class="chip ${v ? "ok" : v === false ? "gray" : "gray"}" title="${v ? "есть доступ" : v === false ? "нет доступа в токене" : "WB не ответил"}">${SCOPE_NAMES[k] || k} ${v ? "✓" : v === false ? "✗" : "?"}</span>`).join("");
   }
@@ -1478,7 +1481,7 @@ async function viewShop(id) {
       <td>${kinds.map((k) => `<span class="chip ${k.includes("пауза") ? "gray" : ""}">${k}</span>`).join("")}</td>
       <td class="num">${num(t.views)}</td><td class="num">${num(t.clicks)}</td><td class="num">${num(t.ctr, 2)}</td>
       <td class="num">${num(t.orders)}</td><td class="num">${num(t.spend)}</td><td class="num">${num(t.drr, 1)}</td>
-      <td class="num">${num(t.spend_today)}</td>
+      <td class="num">${todaySpend(t.spend_today, t.spend_today_partial)}</td>
       <td>${p.pending ? `<a href="#/shop/${id}/product/${p.nm_id}"><span class="chip warn">${p.pending}</span></a>` : '<span class="mute">нет</span>'}</td></tr>`;
   });
   view.innerHTML = shopHead(o, "products", isOwner() ? `<a href="#/shop/${id}/new-campaign"><button>+ Запустить рекламу</button></a>` : "") + `<section>${totalsTiles(o.totals)}</section>
@@ -1529,7 +1532,7 @@ async function viewProduct(id, nm) {
       <table style="margin:10px 0">${c.placements.map((z) => `<tr><td>${ZONE[z.placement] || esc(z.placement)}</td>
         <td class="num"><b>${num(z.bid, 2)} ₽</b></td><td class="mute">минимум WB: ${num(z.min_bid, 2)} ₽</td>
         <td class="mute" style="font-size:12.5px">${z.zone && c.placements.length > 1 ? `показы ${num(z.zone.views)} · клики ${num(z.zone.clicks)} · заказы ${num(z.zone.orders)} · ${num(z.zone.spend)} ₽` : ""}</td></tr>`).join("")}</table>
-      <p class="mute" style="margin:0 0 8px;font-size:13px">Показы ${num(c.views)} · клики ${num(c.clicks)} · заказы ${num(c.orders)} · расход ${num(c.spend)} ₽ · сегодня ${num(c.spend_today)} ₽</p>
+      <p class="mute" style="margin:0 0 8px;font-size:13px">Показы ${num(c.views)} · клики ${num(c.clicks)} · заказы ${num(c.orders)} · расход ${num(c.spend)} ₽ · сегодня ${todaySpend(c.spend_today, c.partial)} ₽</p>
       ${advice.map((d) => `<div class="event"><span class="chip warn">совет</span>
         <div><b>${ZONE[d.placement] || esc(d.placement)}: ${num(d.old_bid, 2)} → <span class="${d.new_bid > d.old_bid ? "up" : "down"}">${num(d.new_bid, 2)} ₽</span></b><br><span class="mute">${esc(d.reason)}</span></div>
         <span><button class="small" data-action="decision" data-kind="decisions" data-do="apply" data-key="${d.id}">Применить</button>
@@ -1541,8 +1544,8 @@ async function viewProduct(id, nm) {
   });
   const pace = p.pace ? (() => {
     const g = p.pace, behind = g.spent < g.plan * 0.85, ahead = g.spent > g.plan * 1.1;
-    return `<p style="font-size:13px;margin:8px 0 0"><b>Темп бюджета:</b> потрачено ${num(g.spent)} из ${num(g.budget)} ₽, по плану к этому часу ${num(g.plan)} ₽
-      <span class="chip ${behind || ahead ? "warn" : ""}">${behind ? "отстаёт от плана" : ahead ? "обгоняет план" : "по плану"}</span>
+    return `<p style="font-size:13px;margin:8px 0 0"><b>Темп бюджета:</b> потрачено ${todaySpend(g.spent, g.partial)} из ${num(g.budget)} ₽, по плану к этому часу ${num(g.plan)} ₽
+      ${g.partial && !ahead ? "" : `<span class="chip ${behind || ahead ? "warn" : ""}">${behind ? "отстаёт от плана" : ahead ? "обгоняет план" : "по плану"}</span>`}
       <span class="mute">Сутки и план — по Москве. Ставка растёт, когда расход отстаёт, но не выше расчётной по экономике товара.</span></p>`;
   })() : "";
   const foreign = p.external_bids_24h ? `<p class="chip warn" style="display:block;border-radius:8px;padding:8px 10px;margin-top:10px;font-size:13px">
@@ -1606,7 +1609,7 @@ async function viewBudgets(id) {
     const r = c.rule, st = CAMP_STATUS[c.status] || [String(c.status ?? "—"), "gray"], can = [4, 9, 11].includes(c.status);
     const inp = (k, w = 80) => `<input type="number" min="0" step="100" data-b="${k}" value="${r[k]}" style="width:${w}px" ${can ? "" : "disabled"}>`;
     return `<tr data-advert="${c.advert_id}"><td><b>${esc(c.name || c.advert_id)}</b><div class="mute" style="font-size:11.5px">${c.advert_id} · товаров ${c.nm_ids.length}</div></td>
-      <td><span class="chip ${st[1]}">${st[0]}</span></td><td class="num">${c.budget == null ? "—" : num(c.budget)}</td><td class="num">${num(c.spend_today)}</td><td class="num">${num(c.topped_today)}</td>
+      <td><span class="chip ${st[1]}">${st[0]}</span></td><td class="num">${c.budget == null ? "—" : num(c.budget)}</td><td class="num">${todaySpend(c.spend_today, c.partial)}</td><td class="num">${num(c.topped_today)}</td>
       <td><label class="switch"><input type="checkbox" data-b="enabled" ${r.enabled ? "checked" : ""} ${can ? "" : "disabled"}><i></i></label></td>
       <td>${inp("threshold")}</td><td>${inp("amount")}</td><td>${inp("daily_cap")}</td>
       <td><select data-b="source" ${can ? "" : "disabled"}>${src(r.source)}</select></td>
@@ -1823,6 +1826,7 @@ async function viewFinance(id) {
       <div class="tiles">${tile("Выручка, ₽", num(t.revenue))}${tile("К перечислению, ₽", num(t.for_pay))}${t.commission_rub ? tile("Комиссия по ставке, ₽", num(t.commission_rub)) + tile("Из неё на СПП, ₽", num(t.spp_rub)) : ""}${tile("Доля WB факт., ₽", num(t.wb_fee))}
         ${tile("Логистика, ₽", num(t.logistics + (t.rebill || 0) + (sc.logistics || 0) + (sc.rebill || 0)))}${tile("Хранение, ₽", num(t.storage + (sc.storage || 0)))}${tile("Реклама, ₽", num(t.ads))}${tile("Штрафы, ₽", num(t.penalty + (sc.penalty || 0)))}
         ${tile("Себестоимость, ₽", num(t.cogs))}${tile("Прибыль, ₽", `<span class="${t.profit < 0 ? "down" : "up"}">${num(t.profit)}</span>`)}${tile("Маржа, %", num(t.margin_pct, 1))}</div>
+      ${r.ads_gaps ? `<p style="margin-bottom:0;color:var(--warn)">Реклама загружена не полностью (${esc(r.ads_gaps)}): расход занижен, прибыль завышена.</p>` : ""}
       ${r.missing_cost.length ? `<p class="warn" style="margin-bottom:0;color:var(--warn)">У ${r.missing_cost.length} товаров не указана себестоимость: их прибыль посчитана без неё — всё, что остаётся после удержаний WB, рекламы и налогов (отмечены *). Это больше настоящей прибыли. Нажмите «указать» в таблице — прибыль пересчитается.</p>` : ""}
       ${Object.keys(sc).length ? `<p class="mute" style="font-size:13px;margin-bottom:0">Расходы магазина без привязки к товару: хранение ${num(sc.storage)} ₽, прочие удержания ${num(sc.deduction)} ₽, штрафы ${num(sc.penalty)} ₽, приёмка ${num(sc.acceptance)} ₽, логистика ${num(sc.logistics)} ₽, возмещение перевозки ${num(sc.rebill || 0)} ₽. Вычтены из итоговой прибыли.</p>` : ""}</section>
     ${deductionsSection(r)}
@@ -1980,7 +1984,7 @@ function connectionSettings(id, conns) {
     ${st.issues.length ? `<ul style="margin:0 0 10px;padding-left:18px;font-size:13.5px">${st.issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}
     ${owner && c.platform === "wb" ? `<details><summary style="cursor:pointer">Заменить токен WB</summary>
       <p class="mute" style="font-size:13px">Новый токен выпускается в кабинете WB: название организации → «Интеграции по API» → «+ Создать токен». Обязательные категории: «Продвижение», «Статистика», «Аналитика», «Финансы»;
-        желательно «Контент», «Цены и скидки», «Вопросы и отзывы», «Чат с покупателями». Перед сохранением сервис проверит доступы. Старый токен хранится зашифрованным и обратно не показывается.</p>
+        желательно «Контент», «Цены и скидки», «Вопросы и отзывы», «Чат с покупателями». Перед сохранением сервис проверит доступы и то, что токен того же магазина: токен другого кабинета добавляется через «Добавить магазин». Старый токен хранится зашифрованным и обратно не показывается.</p>
       <div class="row"><label style="flex:1;min-width:260px">Новый токен WB<input id="newTok" type="password" autocomplete="off"></label>
         <button data-action="save-token" data-id="${id}">Проверить и сохранить</button></div></details>` : ""}</section>${owner && c.platform === "ozon" ? ozonKeys(c) : ""}
   <section><div class="between"><h2 style="margin:0">Подключённые магазины: ${conns.length}</h2>

@@ -191,3 +191,277 @@ def test_page_served_and_linked():
     html = (root / "compare.html").read_text(encoding="utf-8")
     assert "Сравнить товары" in html and "/compare/calc" in html and "wbads_token" in html
     assert "/compare" in (root / "cabinet.js").read_text(encoding="utf-8")
+
+
+# --- допустимая закупка с бюджетом (agents-hq#259 п.1) ---
+S259 = {**COMMON, "price": 1000, "cost": 100, "pack": 5, "scheme": "fbs", "delivery_fwd": 40, "reverse": 20, "other": 0}
+
+
+def _month_profit(cost, budget=6000, horizon=30, common=None):
+    r = compare.evaluate({**S259, **(common or {})}, {"name": "x", "cost": cost}, budget, horizon, 0, {})
+    return r["month_profit"]
+
+
+def test_max_cost_is_boundary_by_direct_calc():
+    r = compare.reverse(S259, 6000, 30, 12000)
+    c = r["max_cost"]
+    assert c is not None and c < 430               # старое значение 430 было ложным
+    assert _month_profit(c) >= 12000
+    assert _month_profit(round(c + 0.01, 2)) < 12000
+
+
+def test_old_430_misleads():
+    assert _month_profit(430) < 12000              # при 430 хватает на 13 шт., прибыль ~3250
+
+
+def test_unreachable_target():
+    r = compare.reverse(S259, 6000, 30, 10_000_000)
+    assert r["max_cost"] is None and "недостижима" in r["max_cost_note"]
+
+
+def test_no_budget_limit_separate_and_not_lower():
+    r = compare.reverse(S259, 6000, 30, 12000)
+    assert r["max_cost_no_budget"] is not None and r["max_cost_no_budget"] >= r["max_cost"]
+
+
+def test_budget_does_not_bind_gives_same_limit():
+    r = compare.reverse(S259, 10_000_000, 30, 12000)
+    assert r["max_cost"] == r["max_cost_no_budget"]
+
+
+def test_fbw_and_zero_buyout():
+    r = compare.reverse({**S259, "scheme": "fbw", "acceptance": 10}, 6000, 30, 3000)
+    assert r["max_cost"] is not None
+    z = compare.reverse({**S259, "buyout": 0}, 6000, 30, 3000)
+    assert z["max_cost"] is None and z["max_cost_note"]
+
+
+def test_rounding_whole_units_and_cents():
+    r = compare.reverse({**S259, "orders_per_day": 0.7}, 5000, 10, 500)
+    c = r["max_cost"]
+    assert c is None or (round(c, 2) == c and _month_profit(c, 5000, 10, {"orders_per_day": 0.7}) >= 500)
+
+
+# --- СПП и цена покупателя (agents-hq#253/#259 п.2) ---
+def _e(spp=None, **kw):
+    r = compare.evaluate({**COMMON}, {"name": "x", "price": 2000, "cost": 500, **({"spp": spp} if spp is not None else {}), **kw}, 100_000, 30, 0, {})
+    return r
+
+
+def test_spp_direct_examples():
+    assert _e(20)["buyer_price"] == 1600
+    assert _e(10)["buyer_price"] == 1800
+
+
+def test_spp_does_not_change_seller_profit():
+    assert _e(20)["profit_per_buyout"] == _e(10)["profit_per_buyout"] == _e()["profit_per_buyout"]
+
+
+def test_unknown_vs_zero():
+    u, z = _e(), _e(0)
+    assert u["spp"]["spp_known"] is False and u["buyer_price"] is None and "не обещаем" in u["spp"]["note"]
+    assert z["spp"]["spp_known"] is True and z["buyer_price"] == 2000
+
+
+def test_reverse_buyer_price():
+    r = _e(10, price_mode="buyer", buyer_price=1600)
+    assert r["seller_price"] == 1777.78 and r["buyer_price"] == 1600
+    assert r["profit_per_buyout"] != _e(10)["profit_per_buyout"]
+
+
+def test_buyer_mode_needs_spp_and_price():
+    assert _e(price_mode="buyer", buyer_price=1600)["status"] == "no_data"
+    assert _e(10, price_mode="buyer")["status"] == "no_data"
+
+
+@pytest.mark.parametrize("bad", [-1, 100, 150, "abc"])
+def test_invalid_spp(bad):
+    assert _e(bad)["status"] == "no_data"
+
+
+def test_leader_changes_on_one_showcase_price():
+    items = [{"name": "A", "cost": 300, "spp": 10}, {"name": "B", "cost": 300, "spp": 30}]
+    common = {"price_mode": "buyer", "buyer_price": 1400}
+    r = run(items, common=common)
+    prices = {x["name"]: x["seller_price"] for x in r["items"]}
+    assert prices["A"] == 1555.56 and prices["B"] == 2000.0 and r["verdict"]["leader"] == "B"
+    r2 = run([{**items[0], "spp": 30}, {**items[1], "spp": 10}], common=common)
+    assert r2["verdict"]["leader"] == "A"
+
+
+def test_item_isolation_of_spp():
+    r = run([{"name": "A", "price": 1000, "cost": 100, "spp": 20}, {"name": "B", "price": 1000, "cost": 100}])
+    a, b = {x["name"]: x for x in r["items"]}["A"], {x["name"]: x for x in r["items"]}["B"]
+    assert a["buyer_price"] == 800 and b["buyer_price"] is None
+
+
+def test_home_links_to_compare_one_click():
+    js = open("app/static/cabinet.js", encoding="utf-8").read()
+    assert js.count('href="/compare"') >= 2     # главная и боковое меню
+
+
+# --- доля покрытого спроса: 0..1, округление вверх не даёт >100 % (#279) ---
+def _ev(price=6000, cost=150, buyout=85, orders=1, budget=100_000, horizon=30, scheme="fbw", **kw):
+    common = {**COMMON, "scheme": scheme, "buyout": buyout, "orders_per_day": orders, "commission": 20, **kw}
+    return compare.evaluate(common, item("T", price, cost), budget, horizon, 0, {})
+
+
+def test_demand_share_fractional_buyouts_capped():
+    r = _ev(orders=1, horizon=30, buyout=85)        # 30 заказов × 0,85 = 25,5 выкупа
+    assert r["units_needed"] == 26 and r["units"] == 26   # штуки не искажаем
+    assert r["demand_share_covered"] == 1.0
+
+
+def test_demand_share_full_and_zero_buyout():
+    assert _ev(buyout=100)["demand_share_covered"] == 1.0
+    r = _ev(buyout=0)
+    assert r.get("demand_share_covered") is None or 0 <= r["demand_share_covered"] <= 1
+
+
+def test_demand_share_budget_limited():
+    r = _ev(budget=3000)
+    assert r["limited"] == "money" and 0 < r["demand_share_covered"] < 1
+
+
+def test_demand_share_never_above_one_for_many_items():
+    items = [item(f"T{i}", 6000 + i * 100, 150) for i in range(5)]
+    r = run(items, common={"scheme": "fbw", "buyout": 85, "orders_per_day": 1})
+    for x in r["items"] if "items" in r else r.get("results", []):
+        if x.get("demand_share_covered") is not None:
+            assert 0 <= x["demand_share_covered"] <= 1
+
+
+# --- точные деньги на границе бюджета и предел с копейками (agents-hq#274) ---
+EXACT = {"scheme": "fbs", "tax_rate": 0, "tax_base": "revenue", "buyout": 100, "orders_per_day": 10, "delivery_fwd": 0,
+         "reverse": 0, "commission": 0, "price": 1000, "currency": "RUB"}
+
+
+def _exact(cost, budget, pack=0, target=0):
+    return compare.evaluate({**EXACT, "pack": pack}, {"name": "x", "cost": cost}, budget, 30, target, {})
+
+
+@pytest.mark.parametrize("budget,units", [(3685.19, 29), (3685.20, 30), (3685.21, 30)])
+def test_budget_boundary_is_exact(budget, units):
+    r = _exact(100.15, budget, 22.69)
+    assert r["units"] == r["affordable_units"] == units and r["invested"] <= budget
+
+
+def test_budget_boundary_exact_for_many_prices():
+    for k in range(1, 3000):
+        cost, pack, n = k * 7 % 49999 + 1, k * 13 % 4999, k % 200 + 1        # в копейках
+        total = (cost + pack) * n
+        unit = compare.unit_money({"cost": cost / 100, "pack": pack / 100})
+        assert compare.affordable(total / 100, unit, 0) == n
+        assert compare.affordable((total - 1) / 100, unit, 0) == n - 1
+
+
+def test_max_cost_and_enough_money_use_same_boundary():
+    target = _exact(100.15, 3685.20, 22.69)["month_profit"]
+    for budget, enough in ((3685.20, True), (3685.19, False)):
+        s = {**EXACT, "pack": 22.69, "cost": 100.15}
+        r = compare.reverse(s, budget, 30, target)
+        assert r["enough_money"] is enough and r["money_needed"] == 3685.20
+        if enough:
+            assert r["max_cost"] == 100.15
+        else:
+            assert r["max_cost"] is None or r["max_cost"] < 100.15
+    assert _exact(100.16, 3685.20, 22.69)["units"] == 29
+
+
+def test_limit_price_keeps_cents_on_screen():
+    r = _exact(50, 1000, target=10_000)["reverse"]
+    assert r["max_cost"] == 90.90
+    assert _exact(90.90, 1000)["units"] == 11 and _exact(90.90, 1000)["month_profit"] >= 10_000
+    assert _exact(90.91, 1000)["units"] == 10 and _exact(90.91, 1000)["month_profit"] < 10_000
+    assert _shown(r["max_cost"]) == "90,90"
+
+
+def _shown(value, label="Допустимая закупка (с бюджетом)", field=None):
+    """То, что карточка показывает в этой строке: настоящий код страницы в node."""
+    import json
+    import pathlib
+    import re
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("нет node")
+    page = (pathlib.Path(compare.__file__).parent / "static" / "compare.html").read_text(encoding="utf-8")
+    fmt = "\n".join(re.findall(r"^const m2?=.*$", page, re.M))
+    cell = re.search(re.escape(label) + r"</span><b>\$\{(.+?)\}</b>", page).group(1)
+    code = f"{fmt}\nconst x={json.dumps({field: value} if field else {'reverse': {'max_cost': value}})};console.log({cell})"
+    return subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.mark.parametrize("orders,buyout,horizon,need", [(10, 7, 10, 7), (1.1, 100, 30, 33), (0.1, 100, 30, 3), (10, 29, 10, 29),
+                                                        (1, 85, 30, 26), (0.11, 100, 30, 4)])
+def test_units_by_demand_have_no_binary_tail(orders, buyout, horizon, need):
+    s = {**EXACT, "orders_per_day": orders, "buyout": buyout}
+    r = compare.evaluate(s, {"name": "x", "cost": 50}, 10**6, horizon, 0, {})
+    assert r["units_needed"] == r["units"] == need
+    assert compare._plan_profit(s, 50, None, horizon)[2] == need          # поиск предела считает так же
+    assert r["demand_share_covered"] == 1.0
+
+
+def test_units_by_demand_match_exact_fractions():
+    from fractions import Fraction
+    for orders in range(1, 200):
+        for buyout in range(1, 101):
+            exact = math.ceil(Fraction(orders * buyout, 100))
+            assert compare.ceil_units(orders * (buyout / 100)) == exact, (orders, buyout)
+
+
+def test_breakeven_and_ads_limit_hold_to_a_kopeck():
+    for cost in (50, 90.9, 123.45, 333.33):
+        s = {**COMMON, "price": 1000, "cost": cost, "commission": 17.5}
+        p, a = compare.breakeven_price(s), compare.ads_limit(s)
+        left = lambda **kw: compare.economics({**s, **kw})["profit_before_tax"]
+        assert left(price=p) >= -1e-6 and left(price=round(p - 0.01, 2)) < 0
+        assert left(ads=a) >= -1e-6 and left(ads=round(a + 0.01, 2)) < 0
+
+
+def test_breakeven_and_ads_limit_show_cents():
+    assert _shown(409.4, "Безубыточная цена", "breakeven_price") == "409,40"
+    assert _shown(90.9, "Предел рекламы, ₽/отпр.", "ads_limit") == "90,90"
+
+
+# --- #280: граница цели в обратном расчёте считается точно, без округления до 9 знаков ---
+ZERO = {"scheme": "fbs", "currency": "RUB", "delivery_fwd": 0, "reverse": 0, "commission": 0, "tax_rate": 0,
+        "tax_base": "revenue", "pack": 0}
+
+
+def rev(target, buyout=100, orders=2, budget=100_000, horizon=1, price=1_000_000, cost=100_000):
+    e = compare.evaluate({**ZERO, "buyout": buyout, "orders_per_day": orders}, item("X", price, cost),
+                         budget, horizon, target, {})
+    return e["reverse"]
+
+
+@pytest.mark.parametrize("target,money,enough", [
+    (27_000_000, 100_000, True),            # ровно на границе: одна штука
+    (26_999_999.99, 100_000, True),         # на копейку ниже
+    (27_000_000.01, 200_000, False),        # на копейку выше: нужны две штуки
+])
+def test_target_boundary_matches_forward_calc(target, money, enough):
+    r = rev(target)
+    assert r["money_needed"] == money and r["enough_money"] is enough
+
+
+@pytest.mark.parametrize("buyout", [7, 33.3, 62.5, 87.25])
+@pytest.mark.parametrize("horizon", [1, 7, 30])
+def test_target_boundary_fractional_buyout_and_horizon(buyout, horizon):
+    e = compare.evaluate({**ZERO, "buyout": buyout, "orders_per_day": 100}, item("X", 1000, 100), 10**9, 30, 0, {})
+    p = e["profit_per_buyout"]
+    from decimal import Decimal
+    exact = Decimal(str(round(p, 9)))
+    for n in (5, 40):
+        t = exact * n
+        low = rev(float(t), buyout, 100, 10**9, horizon, 1000, 100)
+        high = rev(float(t + Decimal("0.01")), buyout, 100, 10**9, horizon, 1000, 100)
+        assert low["buyouts_per_month"] == n and high["buyouts_per_month"] == n + 1
+        assert high["money_needed"] >= low["money_needed"]
+
+
+def test_target_over_budget_warns_not_enough_and_demand():
+    r = rev(27_000_000.01, orders=1)       # спрос 1 заказ/день: две штуки в месяц не нужны, но денег на 2 нет
+    assert r["enough_money"] is False
+    r2 = rev(60_000_000, orders=1)
+    assert r2["enough_demand"] is False

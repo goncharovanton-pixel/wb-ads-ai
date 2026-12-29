@@ -52,6 +52,16 @@ async def campaign_status(session, seller_id: int) -> dict[int, int]:
     return {int(a): s for a, s in rows if s is not None}
 
 
+async def unconfirmed_adverts(session, seller_id: int) -> set[int]:
+    """Кампании без подтверждённого расхода (не прислан, просрочен, прошлых суток): не пополняем
+    и без заданных лимитов."""
+    from . import dayspend
+    from .runner import msk_now
+    today = msk_now().date().isoformat()
+    items = (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all()
+    return {int(i.advert_id) for i in items if i.stats_partial or dayspend.unconfirmed(i, today)}
+
+
 async def over_limit_adverts(session, seller_id: int) -> set[int]:
     """Кампании, где есть товар с достигнутым (или неизвестным — не рискуем) дневным лимитом расхода."""
     from . import dayspend, engine as eng
@@ -64,7 +74,7 @@ async def over_limit_adverts(session, seller_id: int) -> set[int]:
     items = (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all()
     ds = dayspend.day_spend(items, msk_now().date().isoformat())
     return {int(i.advert_id) for i in items if i.nm_id in limits
-            and (eng.over_limit(ds.by_nm.get(i.nm_id, 0.0), limits[i.nm_id]) or i.nm_id in ds.unknown_nm)}
+            and (eng.over_limit(ds.by_nm.get(i.nm_id, 0.0), limits[i.nm_id]) or i.nm_id in ds.doubt_nm)}
 
 
 async def topup_seller(session, seller: Seller) -> int:
@@ -86,6 +96,7 @@ async def topup_seller(session, seller: Seller) -> int:
     blocked = await over_limit_adverts(session, seller.id)  # жёсткий дневной лимит товара: не пополняем вопреки ему
     if blocked & {int(r.advert_id) for r in rules}:
         log.info("пополнения кампаний %s пропущены: дневной лимит товара", sorted(blocked))
+    blocked |= await unconfirmed_adverts(session, seller.id)
     rules = [r for r in rules if int(r.advert_id) not in blocked]
     if not rules:
         return 0

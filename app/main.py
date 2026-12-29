@@ -1,5 +1,6 @@
 """Веб-приложение: API и панель управления."""
 import json
+import re
 import asyncio
 import hmac
 import time
@@ -13,10 +14,10 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, inspect, select, text
+from sqlalchemy import delete, func, inspect, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import notify, reports
+from . import dayspend, notify, reports
 from .ad_history import snapshot_legacy_ad_days
 from .cap_migration import migrate_cap_pauses
 from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, coverage, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales as sales_logic, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
@@ -27,7 +28,7 @@ from .config import settings
 from .crypto import decrypt, encrypt
 from .db import Session as SessionMaker, engine, get_session
 from .models import (Account, Invite, ActionLog, AppSetting, CapPause, TgChat, Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
-                     Product, SaleDay, Seller, Stock, User, now)
+                     Product, SaleDay, Seller, Stock, User, now, served)
 
 from . import logs as _logs
 _logs.setup()
@@ -99,7 +100,7 @@ def _ensure_columns(conn):
         "ad_days": {"views": "INTEGER DEFAULT 0", "clicks": "INTEGER DEFAULT 0", "orders": "INTEGER DEFAULT 0",
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
         "items": {"bid_at": "DATETIME", "spend_today": "FLOAT DEFAULT 0", "spend_day": "VARCHAR(10)", "spend_at": "DATETIME", "z_views": "INTEGER", "z_clicks": "INTEGER",
-                  "z_orders": "INTEGER", "z_spend": "FLOAT"},
+                  "z_orders": "INTEGER", "z_spend": "FLOAT", "stats_partial": f"BOOLEAN DEFAULT {false}"},
         "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0",
                          "base": "FLOAT DEFAULT 0", "commission_rub": "FLOAT DEFAULT 0"},
         "sellers": {"reviews_mode": "VARCHAR(10) DEFAULT 'draft'", "reviews_auto_min": "INTEGER DEFAULT 4",
@@ -107,7 +108,7 @@ def _ensure_columns(conn):
                     "chat_next": "BIGINT", "daily_cap": "FLOAT", "halted": f"BOOLEAN DEFAULT {false}",
                     "currency": "VARCHAR(3)", "platform": "VARCHAR(10) DEFAULT 'wb'", "ext_id": "VARCHAR(64)",
                     "perf_enc": "TEXT", "legal_name": "VARCHAR(300)", "scopes": "TEXT", "token_exp": "DATETIME",
-                    "checked_at": "DATETIME"},
+                    "checked_at": "DATETIME", "wb_sid": "VARCHAR(64)"},
         "bid_changes": {"user": "VARCHAR(100)"},
         "action_log": {"account_id": "INTEGER DEFAULT 1"},
         "tg_chats": {"account_id": "INTEGER DEFAULT 1"},
@@ -573,6 +574,8 @@ async def delete_user(user_id: int, user: Principal = Depends(owner), session: A
     if u.id == user.user_id:
         raise HTTPException(409, "Нельзя удалить самого себя")
     await audit(session, user, "Пользователь удалён", u.login)
+    # история ИИ привязана к логину: новый пользователь с тем же логином не должен получить чужие разговоры
+    await session.execute(update(AiLog).where(AiLog.user == u.login).values(user=f"{u.login} (удалён, №{u.id})"[:100]))
     await session.delete(u)
     await session.commit()
     return {"ok": True}
@@ -584,12 +587,16 @@ def _campaigns(items) -> dict:
     Статистика у зон одной кампании общая, поэтому суммы считаются по кампаниям, а не по строкам.
     """
     out: dict = {}
+    today = runner.msk_now().date().isoformat()
     for it in items:
         camp = out.setdefault(it.nm_id, {}).setdefault(it.advert_id, {
             "advert_id": it.advert_id, "name": it.name, "status": it.status,
             "bid_type": it.bid_type, "payment_type": it.payment_type,
             "views": it.views, "clicks": it.clicks, "orders": it.orders, "spend": it.spend,
-            "revenue": it.revenue, "spend_today": it.spend_today or 0.0, "placements": []})
+            "revenue": it.revenue, "placements": [], "partial": False,
+            # вчерашнее и неприсланное — неизвестно, а не ноль
+            "spend_today": it.spend_today if it.spend_day == today else None})
+        camp["partial"] = camp["partial"] or bool(it.stats_partial) or dayspend.unconfirmed(it, today)
         camp["placements"].append({"placement": it.placement, "bid": it.bid, "min_bid": it.min_bid,
                                    "zone": None if it.z_views is None else {
                                        "views": it.z_views, "clicks": it.z_clicks,
@@ -597,8 +604,28 @@ def _campaigns(items) -> dict:
     return out
 
 
+def _item_row(it) -> dict:
+    """Строка кампании наружу (API и ИИ): вчерашний расход не выдаётся за сегодняшний, неподтверждённый помечен."""
+    today = runner.msk_now().date().isoformat()
+    d = as_dict(it)
+    if it.spend_day != today:
+        d["spend_today"] = None
+    d["spend_today_partial"] = bool(it.stats_partial) or dayspend.unconfirmed(it, today)
+    return d
+
+
+def _spend_today(camps) -> tuple:
+    """(известная часть расхода за сегодня или None, есть ли неподтверждённое). Завершённые сегодня не тратят."""
+    live = [c for c in camps if c["status"] in dayspend.LIVE_STATUSES or c["spend_today"] is not None]
+    known = [c["spend_today"] for c in live if c["spend_today"] is not None]
+    partial = len(known) < len(live) or any(c["partial"] for c in live)
+    return (None if live and not known else round(sum(known), 2)), partial
+
+
 def _totals(camps) -> dict:
-    t = {k: sum(c[k] for c in camps) for k in ("views", "clicks", "orders", "spend", "revenue", "spend_today")}
+    camps = list(camps)
+    t = {k: sum(c[k] for c in camps) for k in ("views", "clicks", "orders", "spend", "revenue")}
+    t["spend_today"], t["spend_today_partial"] = _spend_today(camps)
     t["ctr"] = round(t["clicks"] / t["views"] * 100, 2) if t["views"] else None
     t["cpc"] = round(t["spend"] / t["clicks"], 2) if t["clicks"] else None
     t["drr"] = round(t["spend"] / t["revenue"] * 100, 1) if t["revenue"] else None
@@ -616,11 +643,16 @@ async def sellers(user: Principal = Depends(auth), session: AsyncSession = Depen
         since7 = (runner.msk_now().date() - timedelta(days=6)).isoformat()
         q7, s7 = (await session.execute(select(func.sum(SaleDay.orders_qty), func.sum(SaleDay.orders_sum)).where(
             SaleDay.seller_id == s.id, SaleDay.day >= since7))).one()
-        d.update(orders_qty_7=q7 or 0, orders_sum_7=round(s7 or 0, 2))
+        sales_days, _ = await coverage.known_days(session, s.id, "sales", since7, runner.msk_now().date().isoformat())
+        if q7 is None and not sales_days:  # заказы за неделю не загружались: это не ноль
+            d.update(orders_qty_7=None, orders_sum_7=None)
+        else:
+            d.update(orders_qty_7=q7 or 0, orders_sum_7=round(s7 or 0, 2))
         d.update(products=len(by_nm), campaigns=len(unique),
                  active_campaigns=sum(1 for c in unique if c["status"] == 9),
                  spend=round(sum(c["spend"] for c in camps), 2),
-                 spend_today=round(sum(c["spend_today"] for c in camps), 2))
+                 spend_today=_spend_today(camps)[0],
+                 spend_today_partial=_spend_today(camps)[1])
         out.append(d)
     return out
 
@@ -655,7 +687,7 @@ async def overview(seller_id: int, user: Principal = Depends(auth), session: Asy
             "photo": p.photo if p else None,
             "pending": pending.get(nm_id, 0), "external_bids_24h": nm_id in external,
             "pace": None if not budget else {
-                "budget": budget, "spent": round(totals["spend_today"], 2),
+                "budget": budget, "spent": totals["spend_today"], "partial": totals["spend_today_partial"],
                 "plan": round(budget * share, 2), "share": round(share, 3)},
             "settings": {
                 "margin": p.margin if p else None, "buyout_pct": p.buyout_pct if p else 100.0,
@@ -764,11 +796,18 @@ class OzonIn(BaseModel):
     perf_secret: str = Field(default="", max_length=300)
 
 
+def _perf_taken(other: Seller, user: Principal) -> str:
+    """Почему этот аккаунт рекламы нельзя подключить. Название чужого кабинета не раскрываем."""
+    if (other.account_id or 1) == user.account_id:
+        return f"Этот аккаунт рекламы уже подключён к вашему кабинету «{other.name}»."
+    return "Этот аккаунт рекламы уже подключён к сервису другим пользователем."
+
+
 @app.post("/api/sellers/ozon")
 async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """Новый кабинет Ozon: проверяем ключ Seller API (и Performance, если указан), сохраняем зашифрованными."""
     import json as _json
-    from . import ozon_client
+    from . import ozon_client, ozon_runner
     mine = 0
     for x in (await session.scalars(select(Seller))).all():
         mine += (x.account_id or 1) == user.account_id
@@ -782,6 +821,8 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
         raise HTTPException(422, "Для рекламы Ozon нужны оба значения: Client ID и Client Secret. Или оставьте оба поля пустыми — рекламу можно подключить позже.")
     try:
         info = await ozon_client.SellerAPI(body.client_id, body.api_key).check()
+    except ozon_client.OzonNetworkError:
+        raise HTTPException(502, "Ozon не ответил или прислал непонятный ответ. Магазин не добавлен, повторите через минуту.")
     except ozon_client.OzonError as e:
         raise HTTPException(422, f"Ozon не принял Client-Id и API-ключ Seller API: {e}")
     perf, perf_error = None, None
@@ -789,7 +830,7 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
         try:
             perf = await ozon_client.PerfAPI(body.perf_client_id, body.perf_secret).check()
         except ozon_client.OzonNetworkError:
-            perf_error = "Ozon не ответил на проверку ключа рекламы. Магазин добавлен, рекламу можно подключить позже в его настройках."
+            perf_error = "Ozon не ответил на проверку ключа рекламы или прислал непонятный ответ. Магазин добавлен, рекламу можно подключить позже в его настройках."
         except ozon_client.OzonError:  # реклама необязательна: из-за её ключа продажи не блокируем
             perf_error = "Ключ рекламы Ozon не принят. Магазин добавлен, рекламу можно подключить позже в его настройках."
     seller = Seller(name=body.name.strip() or "Магазин Ozon", platform="ozon", ext_id=body.client_id.strip(),
@@ -799,10 +840,16 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
     await refresh_connection(seller)
     if not body.name.strip() and seller.legal_name:
         seller.name = seller.legal_name[:200]
-    session.add(seller)
-    await session.flush()
-    await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
-    await session.commit()
+    async with ozon_runner.PERF_LOCK:
+        other = await ozon_runner.perf_owner(session, body.perf_client_id) if seller.perf_enc else None
+        if other is not None:  # чужой или второй магазин: продажи подключаем, рекламу — нет
+            seller.perf_enc, perf = None, None
+            seller.scopes = _json.dumps({**_json.loads(seller.scopes), "performance": "none"})
+            perf_error = _perf_taken(other, user) + " Магазин добавлен без рекламы."
+        session.add(seller)
+        await session.flush()
+        await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
+        await session.commit()
     _first_sync(seller.id)
     return {**seller_out(seller, user), "check": {"seller": info, "performance": perf, "performance_error": perf_error}, "connection": _connection_out(seller)}
 
@@ -1077,7 +1124,8 @@ def _scopes_out(res: dict) -> list[dict]:
 
 # ---------- подключения: видно, какие кабинеты подключены и что с каждым ----------
 
-async def refresh_connection(seller: Seller, token: Optional[str] = None, scopes: Optional[dict] = None) -> None:
+async def refresh_connection(seller: Seller, token: Optional[str] = None, scopes: Optional[dict] = None,
+                             info: Optional[dict] = None) -> None:
     """Проверить доступ кабинета у площадки и запомнить: название продавца, доступы ключа, срок токена."""
     import json as _json
     if seller.platform == "ozon":
@@ -1109,7 +1157,9 @@ async def refresh_connection(seller: Seller, token: Optional[str] = None, scopes
     else:
         tok = token or decrypt(seller.token_enc)
         res = scopes if scopes is not None else await wb_client.check_scopes(tok)
-        info = await wb_client.seller_info(tok)
+        info = info or await wb_client.seller_info(tok)
+        if info and info.get("sid") and not seller.wb_sid:  # запомненный магазин кабинета не переписываем
+            seller.wb_sid = str(info["sid"]).lower()
         if info and (info.get("name") or info.get("trade_mark")):
             seller.legal_name = " · ".join(x for x in (info.get("trade_mark"), info.get("name")) if x)
         seller.token_exp = wb_client.token_expires(tok)
@@ -1121,7 +1171,8 @@ def connection_status(seller: Seller) -> dict:
     """Состояние подключения для панели: level ok / warn / error / loading, короткий текст и подробности."""
     import json as _json
     t = datetime.now(timezone.utc)
-    sc = _json.loads(seller.scopes) if seller.scopes else {}
+    from . import ozon_runner
+    sc = ozon_runner.scopes_of(seller) or {}
     exp = seller.token_exp if seller.token_exp is None or seller.token_exp.tzinfo else seller.token_exp.replace(tzinfo=timezone.utc)
     issues, level = [], "ok"
 
@@ -1136,6 +1187,8 @@ def connection_status(seller: Seller) -> dict:
             issues.append("Реклама Ozon не подключена: добавьте ключ Performance API")
         elif sc.get("performance") is False:
             bump("warn"); issues.append("Ozon не принимает ключ Performance API (реклама)")
+        elif sc.get("performance") is True:
+            issues.append(f"Реклама Ozon: {ozon_runner.PERF_UNCONFIRMED}, расходы не загружаются")
     else:
         if sc and all(v is False for v in sc.values()):
             bump("error"); issues.append("WB не принимает токен — замените его")
@@ -1172,10 +1225,10 @@ def connection_status(seller: Seller) -> dict:
 
 
 def _connection_out(x: Seller) -> dict:
-    import json as _json
+    from . import ozon_runner
     return {"id": x.id, "name": x.name, "platform": x.platform, "legal_name": x.legal_name, "currency": x.currency,
             "token_exp": x.token_exp, "checked_at": x.checked_at, "last_sync": x.last_sync, "created_at": x.created_at,
-            "autopilot": x.autopilot, "halted": x.halted, "scopes": _json.loads(x.scopes) if x.scopes else None,
+            "autopilot": x.autopilot, "halted": x.halted, "scopes": ozon_runner.scopes_of(x),
             "status": connection_status(x)}
 
 
@@ -1238,9 +1291,23 @@ async def token_scopes(seller_id: int, session: AsyncSession = Depends(get_sessi
     return {"scopes": _scopes_out(await wb_client.check_scopes(decrypt(seller.token_enc)))}
 
 
+async def _cabinet_sid(seller: Seller) -> Optional[str]:
+    """sid магазина, которому принадлежит кабинет. Старая запись без sid: берём из сохранённого токена (его уже
+    принимал WB, работает и после отзыва или истечения срока), иначе спрашиваем WB по нему. None — доказать нечем."""
+    if seller.wb_sid:
+        return seller.wb_sid
+    try:
+        old = decrypt(seller.token_enc)
+    except Exception:
+        return None
+    sid = wb_client.token_sid(old) or (await wb_client.seller_info(old) or {}).get("sid")
+    return str(sid).lower() if sid else None
+
+
 @app.put("/api/sellers/{seller_id}/token")
 async def replace_token(seller_id: int, body: TokenIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
-    """Заменить токен WB. Сначала проверяем доступы нового: без обязательных категорий не сохраняем."""
+    """Заменить токен WB. Сначала проверяем доступы нового и что он того же магазина: без обязательных категорий
+    или без подтверждения от WB ничего не меняем — иначе история и расходы разных магазинов смешаются."""
     seller = wb_only(await seller_or_404(seller_id, session))
     tok = body.token.strip()
     res = await wb_client.check_scopes(tok)
@@ -1249,8 +1316,21 @@ async def replace_token(seller_id: int, body: TokenIn, user: Principal = Depends
         raise HTTPException(422, "WB не принял токен ни для одной категории — проверьте, что скопирован весь токен")
     if missing:
         raise HTTPException(422, "В новом токене нет обязательных категорий: " + ", ".join(missing) + ". Токен не сохранён.")
+    info = await wb_client.seller_info(tok)
+    new_sid = str((info or {}).get("sid") or "").lower()
+    if not new_sid:
+        raise HTTPException(503, "WB не подтвердил, какому магазину принадлежит новый токен. Токен не сохранён — "
+                                 "повторите через несколько минут.")
+    old_sid = await _cabinet_sid(seller)
+    add_new = ("Чтобы не смешать данные, добавьте этот токен через «Добавить магазин» как новый кабинет — "
+               "этот кабинет и его история останутся без изменений.")
+    if old_sid is None:
+        raise HTTPException(409, "Не получается проверить, того же ли магазина новый токен. Токен не сохранён. " + add_new)
+    if new_sid != old_sid:
+        raise HTTPException(409, "Это токен другого магазина. Токен не сохранён. " + add_new)
     seller.token_enc = encrypt(tok)
-    await refresh_connection(seller, tok, res)
+    seller.wb_sid = old_sid
+    await refresh_connection(seller, tok, res, info)
     seller.last_error = None
     await audit(session, user, "Токен WB заменён", "", seller_id)
     await session.commit()
@@ -1298,6 +1378,8 @@ async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
             await _reset(session, seller)
             await coverage.mark_error(session, seller_id, "ads", str(e))
             await session.commit()
+            if not isinstance(e, wb_client.WBWait):
+                await runner.distrust_snapshot(session, seller_id)
             raise HTTPException(502, f"Не удалось получить данные WB: {e}")
         result = {"rows": rows, "decisions": 0, "clusters": 0, "cluster_actions": 0,
                   "cluster_error": None, "sales_rows": 0, "sales_error": None}
@@ -1354,7 +1436,7 @@ async def items(seller_id: int, session: AsyncSession = Depends(get_session)):
                                   .order_by(Item.spend.desc()))).all()
     out = []
     for it in rows:
-        d = as_dict(it)
+        d = _item_row(it)
         d["ctr"] = round(it.clicks / it.views * 100, 2) if it.views else None
         d["drr"] = round(it.spend / it.revenue * 100, 1) if it.revenue else None
         out.append(d)
@@ -1368,10 +1450,15 @@ async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_sessio
     """Кампании с остатком бюджета (живой запрос к WB), правила пополнения, деньги на счёте и журнал."""
     seller = wb_only(await seller_or_404(seller_id, session))
     camps: dict[int, dict] = {}
+    today, counted = runner.msk_now().date().isoformat(), set()
     for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
         c = camps.setdefault(int(it.advert_id), {"advert_id": int(it.advert_id), "name": it.name, "status": it.status,
-                                                 "spend_today": 0.0, "nm_ids": []})
-        c["spend_today"] += it.spend_today or 0
+                                                 "spend_today": None, "partial": False, "nm_ids": []})
+        c["partial"] = c["partial"] or bool(it.stats_partial) or dayspend.unconfirmed(it, today)
+        # зоны одной кампании делят одну статистику: расход товара считаем один раз
+        if it.spend_day == today and it.spend_today is not None and (it.advert_id, it.nm_id) not in counted:
+            counted.add((it.advert_id, it.nm_id))
+            c["spend_today"] = (c["spend_today"] or 0) + it.spend_today
         if it.nm_id not in c["nm_ids"]:
             c["nm_ids"].append(it.nm_id)
     rules = {int(r.advert_id): as_dict(r) for r in (await session.scalars(
@@ -1386,13 +1473,14 @@ async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_sessio
         error = f"WB не ответил: {e}"
     for a, c in camps.items():
         c["budget"] = totals.get(a)
-        c["spend_today"] = round(c["spend_today"], 2)
+        if c["spend_today"] is not None:
+            c["spend_today"] = round(c["spend_today"], 2)
         c["rule"] = rules.get(a) or {"advert_id": a, "enabled": False, "threshold": 500.0, "amount": 1000.0,
                                      "daily_cap": 3000.0, "source": 1, "start_after": False}
         c["topped_today"] = await budget_runner.topped_today(session, seller_id, a)
     log_rows = (await session.scalars(select(BudgetTopup).where(BudgetTopup.seller_id == seller_id)
                                       .order_by(BudgetTopup.id.desc()).limit(100))).all()
-    return {"campaigns": sorted(camps.values(), key=lambda c: (c["status"] not in budget.TOPUP_STATUSES, -c["spend_today"])),
+    return {"campaigns": sorted(camps.values(), key=lambda c: (c["status"] not in budget.TOPUP_STATUSES, -(c["spend_today"] or 0))),
             "balance": {k: balance.get(k) for k in ("balance", "net", "bonus")}, "error": error,
             "sources": {k: v[0] for k, v in budget.SOURCES.items()}, "min_deposit": budget.MIN_DEPOSIT,
             "dry_run": settings.dry_run, "log": [as_dict(r) for r in log_rows]}
@@ -2113,7 +2201,7 @@ async def _brief_data(session, seller_id: int) -> dict:
     events = [as_dict(e) for e in (await session.scalars(select(WbEvent).where(
         WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()]
     t = fin["totals"]
-    return {"costs_30d": {**dashboard.revenue_structure(t, fin["shop_costs"]), "ads": t.get("ads"),
+    return {"costs_30d": {**dashboard.revenue_structure(t, fin["shop_costs"]), "ads": t.get("ads"), "ads_gaps": fin["ads_gaps"],
                           "missing_cost_products": len(fin["missing_cost"]), "tax_label": t.get("tax_label")},
             "fulfillment": _fulfillment_compact(await _fulfillment(session, seller_id)),
             "supply": {"totals": plan["totals"], "fbs_share": plan.get("fbs_share"),
@@ -2157,7 +2245,7 @@ async def _daily_briefs():
         return
     start = datetime(now.year, now.month, now.day, tzinfo=runner.MSK).astimezone(timezone.utc)
     async with SessionMaker() as s:
-        seller_ids = (await s.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
+        seller_ids = (await s.scalars(select(Seller.id).where(Seller.platform == "wb", served()))).all()
         done = set((await s.scalars(select(AiLog.seller_id).where(AiLog.kind == "brief", AiLog.created_at >= start))).all())
     for sid in seller_ids:
         if sid not in done:
@@ -2180,6 +2268,8 @@ async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depen
     await seller_or_404(seller_id, session)
     cover = max(7, min(90, cover))
     reqs = await _propose_supply(session, seller_id)  # менеджер сразу готовит заявки — на подтверждение
+    if not user.is_owner:
+        reqs = [{**r, "items": _no_saving(r["items"])} for r in reqs]
     try:
         text = await advisor.supply_advice(await _supply_plan(session, seller_id, cover),
                                            memory=await _memory_ctx(session, seller_id, user), requests=reqs)
@@ -2191,9 +2281,17 @@ async def supply_advice(seller_id: int, cover: int = 30, user: Principal = Depen
 
 # ---------- заявки на поставку на склады WB (supply_requests.py) ----------
 
-def _supply_req(r: SupplyRequest) -> dict:
+def _no_saving(items: list[dict]) -> list[dict]:
+    """Объяснения заявок без сумм экономии: заявки видит менеджер, деньги — только руководитель."""
+    return [{**i, "why": re.sub(r"(склад WB выгоднее своего) на [\d\s]+₽ в месяц", r"\1", i["why"])} if i.get("why") else i
+            for i in items]
+
+
+def _supply_req(r: SupplyRequest, money: bool = True) -> dict:
     d = as_dict(r)
     d["items"] = json.loads(r.items or "[]")
+    if not money:
+        d["items"] = _no_saving(d["items"])
     d["alternatives"] = json.loads(r.alternatives or "[]")
     d["qty"] = sum(int(i.get("qty") or 0) for i in d["items"])
     return d
@@ -2220,11 +2318,11 @@ async def _propose_supply(session, seller_id: int) -> list[dict]:
 
 
 @app.get("/api/sellers/{seller_id}/supply-requests", dependencies=[Depends(auth)])
-async def supply_requests_list(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def supply_requests_list(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     rows = (await session.scalars(select(SupplyRequest).where(SupplyRequest.seller_id == seller_id)
                                   .order_by(SupplyRequest.id.desc()).limit(50))).all()
-    return {"requests": [_supply_req(r) for r in rows], "dry_run": settings.dry_run}
+    return {"requests": [_supply_req(r, user.is_owner) for r in rows], "dry_run": settings.dry_run}
 
 
 @app.post("/api/sellers/{seller_id}/supply-requests/propose", dependencies=[Depends(auth)])
@@ -2518,7 +2616,7 @@ async def comms_view(seller_id: int, status: str = "draft", session: AsyncSessio
 
 @app.post("/api/sellers/{seller_id}/comms/sync", dependencies=[Depends(auth)])
 async def comms_sync(seller_id: int, session: AsyncSession = Depends(get_session)):
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     if comms_runner.LOCK.locked():
         raise HTTPException(409, "Обработка отзывов и чатов уже идёт — подождите пару минут")
     async with comms_runner.LOCK:
@@ -2714,7 +2812,7 @@ class NmIn(BaseModel):
 @app.post("/api/sellers/{seller_id}/competitor-queries", dependencies=[Depends(auth)])
 async def competitor_queries(seller_id: int, body: NmIn, session: AsyncSession = Depends(get_session)):
     """ИИ составляет поисковые запросы WB и признаки аналога; ссылки открывает владелец у себя в браузере."""
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     our = await _our_card(session, seller, body.nm_id)
     try:
         r = await advisor.competitor_queries(our)
@@ -2737,7 +2835,7 @@ async def market_capture(seller_id: int, body: CaptureIn, session: AsyncSession 
     """Снимок страницы WB, который владелец отправил закладкой из своего браузера.
     1) Обновляет цены уже добавленных конкурентов, если они есть на странице.
     2) Для выбранного товара ИИ отбирает аналоги среди остальных карточек; цены и цену за штуку считает код."""
-    seller = await seller_or_404(seller_id, session)
+    seller = wb_only(await seller_or_404(seller_id, session))
     items = market.clean_items(body.items)
     if not items:
         raise HTTPException(422, "На странице не нашлось карточек WB")
@@ -2803,8 +2901,8 @@ async def pricing_advice(seller_id: int, user: Principal = Depends(auth), sessio
     return {"text": text}
 
 
-@app.post("/api/sellers/{seller_id}/drr-advice", dependencies=[Depends(owner)])
-async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session)):
+@app.post("/api/sellers/{seller_id}/drr-advice")
+async def drr_advice(seller_id: int, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """ИИ-менеджер предлагает цели ДРР по товарам на основе посчитанной юнит-экономики."""
     await seller_or_404(seller_id, session)
     meta, rows = await finance_runner.economics_rows(session, seller_id)
@@ -2816,7 +2914,7 @@ async def drr_advice(seller_id: int, session: AsyncSession = Depends(get_session
         text = await advisor.drr_advice(rows, meta["profit_share"], memory=await _memory_ctx(session, seller_id))
     except Exception as e:
         raise HTTPException(502, str(e))
-    await _remember(seller_id, "drr", "owner", "Цели ДРР по товарам", text)
+    await _remember(seller_id, "drr", user.login, "Цели ДРР по товарам", text)
     return {"text": text}
 
 
@@ -2869,7 +2967,7 @@ async def reject(decision_id: int, session: AsyncSession = Depends(get_session))
 async def advice(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     rule = as_dict(await runner.get_rule(session, seller_id))
-    its = [as_dict(i) for i in (await session.scalars(
+    its = [_item_row(i) for i in (await session.scalars(
         select(Item).where(Item.seller_id == seller_id).order_by(Item.spend.desc()))).all()]
     decs = [as_dict(d) for d in (await session.scalars(
         select(Decision).where(Decision.seller_id == seller_id, Decision.status == "proposed"))).all()]
@@ -3136,10 +3234,11 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
                 "logistics", "rebill", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
                 "margin_pct", "abc_revenue", "abc_profit")
         digest["fulfillment"] = _fulfillment_compact(await _fulfillment(session, seller_id), limit=40)
-        digest["finance_30d"] = {"period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
+        digest["finance_30d"] = {"ads_gaps": fin["ads_gaps"], "period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
                                  "missing_cost": fin["missing_cost"],
                                  "products": [{k: p[k] for k in keep} for p in fin["products"][:150]]}
     digest["memory"] = await _memory_ctx(session, seller_id, user)
+    await session.commit()  # пока ждём ИИ, база не заперта для других аккаунтов
     try:
         text = await manager.reply(digest, body.messages)
     except Exception as e:
@@ -3178,7 +3277,7 @@ _wb_sync_tasks: dict[int, asyncio.Task] = {}
 @app.post("/api/sellers/{seller_id}/wb-events/sync", dependencies=[Depends(owner)])
 async def wb_events_sync(seller_id: int, session: AsyncSession = Depends(get_session)):
     """Собрать изменения WB сейчас, в фоне: у WB лимит 1 запрос в минуту на источник, это несколько минут."""
-    await seller_or_404(seller_id, session)
+    wb_only(await seller_or_404(seller_id, session))
     task = _wb_sync_tasks.get(seller_id)
     if task and not task.done():
         return {"started": False, "text": "Сбор уже идёт — обновите страницу через пару минут"}
@@ -3195,15 +3294,17 @@ async def wb_events_sync(seller_id: int, session: AsyncSession = Depends(get_ses
 
 
 @app.get("/api/sellers/{seller_id}/factors", dependencies=[Depends(auth)])
-async def factors_view(seller_id: int, session: AsyncSession = Depends(get_session)):
+async def factors_view(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     """Что влияет на продажи: факторы внутри товаров, связь между товарами, проблемы товаров, выводы ИИ."""
     await seller_or_404(seller_id, session)
     rep = await factors_runner.build(session, seller_id)
     st = news_runner.status.get(seller_id, {})
     rep["errors"] = {news_runner.SOURCE_NAMES[k]: v for k, v in st.items() if k in ("ratings", "search", "learn")}
     rep["ai"] = bool(settings.llm_api_key)
-    rep["lessons"] = [as_dict(n) for n in (await session.scalars(select(MemoryNote).where(
-        MemoryNote.seller_id == seller_id, MemoryNote.kind == "lesson").order_by(MemoryNote.id.desc()))).all()]
+    notes, _ = await _memory_rows(session, seller_id, user, 0)  # менеджеру — без выводов из разговоров владельца
+    rep["lessons"] = [as_dict(n) for n in sorted(notes, key=lambda n: -n.id) if n.kind == "lesson"]
+    if not user.is_owner:
+        rep["learned"] = None  # текст выводов составлен по всей памяти, включая деньги
     return rep
 
 

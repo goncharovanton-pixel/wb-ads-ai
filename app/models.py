@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, event, func, insert, select, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -23,6 +23,8 @@ class Seller(Base):
     platform: Mapped[str] = mapped_column(String(10), default="wb")  # wb | ozon
     ext_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # Ozon: Client-Id
     token_enc: Mapped[str] = mapped_column(Text)  # WB: токен API; Ozon: Api-Key (зашифрованы)
+    # WB: ID продавца (sid из seller-info) — по нему видно, что новый токен того же магазина. None — ещё не получен
+    wb_sid: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     perf_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # Ozon Performance: client_id/secret (JSON, зашифрован)
     # подключение: название продавца с площадки (ИП/ООО, торговая марка), доступы ключа, срок токена, когда проверяли
     legal_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
@@ -233,6 +235,8 @@ class Item(Base):
     spend_today: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # None — WB не прислал расход (не ноль!)
     spend_day: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # сутки МСК, за которые получен spend_today
     spend_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # когда получен
+    # в последнем ответе WB этой кампании не было (или сбор упал): цифры прежние, не подтверждены
+    stats_partial: Mapped[bool] = mapped_column(Boolean, default=False)
     # статистика именно этой зоны (поиск — по кластерам, рекомендации — остаток); None — не делится
     z_views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     z_clicks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -817,3 +821,35 @@ class CompareSet(Base):
     updated_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+def served():
+    """Фильтр кабинетов для фоновых задач и отчётов: закрытый аккаунт не обслуживается."""
+    return Seller.account_id.not_in(select(Account.id).where(Account.active.is_(False)))
+
+
+@event.listens_for(Seller, "before_insert")
+def _new_seller_number(mapper, conn, seller):
+    """Номер удалённого кабинета не выдаётся снова (SQLite без AUTOINCREMENT выдал бы): идущая загрузка или чат
+    прежнего владельца дописали бы свои данные в новый кабинет. Последний выданный номер — в app_settings."""
+    if conn.dialect.name != "sqlite":  # в PostgreSQL номера из последовательности и так не повторяются
+        return
+    t = AppSetting.__table__
+    row = conn.execute(select(t.c.value).where(t.c.key == "seller_seq")).first()
+    last = max(int(row[0]) if row else 0, conn.execute(select(func.max(Seller.__table__.c.id))).scalar() or 0)
+    seller.id = seller.id or last + 1
+    value = str(max(last, seller.id))
+    conn.execute(update(t).where(t.c.key == "seller_seq").values(value=value) if row
+                 else insert(t).values(key="seller_seq", value=value))
+
+
+@event.listens_for(Seller, "before_delete")
+def _keep_seller_number(mapper, conn, seller):
+    if conn.dialect.name != "sqlite":
+        return
+    t = AppSetting.__table__
+    row = conn.execute(select(t.c.value).where(t.c.key == "seller_seq")).first()
+    if row is None:
+        conn.execute(insert(t).values(key="seller_seq", value=str(seller.id)))
+    elif int(row[0]) < seller.id:
+        conn.execute(update(t).where(t.c.key == "seller_seq").values(value=str(seller.id)))

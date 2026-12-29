@@ -5,9 +5,9 @@ from datetime import timedelta
 
 from sqlalchemy import func, select
 
-from . import backup, notices, notify
+from . import backup, coverage, notices, notify
 from .db import Session
-from .models import AdDay, AppSetting, DataDay, Review, SaleDay, Seller
+from .models import AdDay, AppSetting, DataDay, Review, SaleDay, Seller, served
 
 log = logging.getLogger("wbads.reports")
 REPORT_HOUR = 10  # МСК
@@ -39,9 +39,18 @@ async def seller_day(session, seller: Seller, day: str) -> str:
         if seller.last_error:
             lines.append(f"⚠️ {notices.from_error(seller.last_error, 'ozon')['text']}")
         return "\n".join(lines)
+    async def loaded(source: str) -> str | None:
+        """None — за этот день ничего не загружено (это не ноль); иначе пометка о неполноте."""
+        full, gaps = await coverage.known_days(session, seller.id, source, day, day)
+        if day in full:
+            return ""
+        return None if gaps.get(day) == "не загружено" else " (данные неполные)"
+    sales, ads = await loaded("sales"), await loaded("ads")
+    missing = "данные за этот день не загружены"
     lines = [f"📦 {seller.name}",
-             f"Заказы: {q or 0} шт. на {_num(s or 0)} ₽",
-             f"Реклама: {_num(spend or 0)} ₽, заказов с рекламы {ad_orders or 0}" + (f", ДРР {drr:.1f} %" if drr is not None else ""),
+             f"Заказы: {q or 0} шт. на {_num(s or 0)} ₽{sales}" if sales is not None else f"Заказы: {missing}",
+             f"Реклама: {_num(spend or 0)} ₽, заказов с рекламы {ad_orders or 0}{ads}"
+             + (f", ДРР {drr:.1f} %" if drr is not None and sales == "" and ads == "" else "") if ads is not None else f"Реклама: {missing}",
              f"Ответов на отзывы отправлено: {sent}; ждут вас: {waiting}"]
     if seller.halted:
         lines.append("⛔ Стоп-кран включён: сервис ничего не отправляет в WB")
@@ -54,7 +63,7 @@ async def status_text(session, account_id: int = 1) -> str:
     from .runner import msk_now
     today = msk_now().date().isoformat()
     parts = [f"Сводка за сегодня, {today}"]
-    for s in (await session.scalars(select(Seller).where(Seller.account_id == account_id).order_by(Seller.id))).all():
+    for s in (await session.scalars(select(Seller).where(Seller.account_id == account_id, served()).order_by(Seller.id))).all():
         parts.append(await seller_day(session, s, today))
     return "\n\n".join(parts)
 
@@ -79,7 +88,7 @@ async def daily():
         await session.commit()
         day = (t.date() - timedelta(days=1)).isoformat()
         by_acc: dict[int, list[str]] = {}
-        for s in (await session.scalars(select(Seller).order_by(Seller.id))).all():
+        for s in (await session.scalars(select(Seller).where(served()).order_by(Seller.id))).all():
             by_acc.setdefault(s.account_id or 1, []).append(await seller_day(session, s, day))
     for acc, parts in by_acc.items():
         await notify.send("\n\n".join([f"📊 Отчёт за {day}"] + parts), dedup=False, account_id=acc)

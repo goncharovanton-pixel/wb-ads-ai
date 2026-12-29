@@ -105,7 +105,9 @@ async def setup(s, *, bid=400, min_bid=100, ai=True, autopilot=True, max_cpm=600
     s.add(RuleRow(seller_id=seller.id, max_cpm=max_cpm))
     s.add(Product(seller_id=seller.id, nm_id=1, ai_enabled=ai))
     s.add(Item(seller_id=seller.id, advert_id=7, nm_id=1, placement="search", payment_type="cpm",
-               bid=bid, min_bid=min_bid, status=9))
+               bid=bid, min_bid=min_bid, status=9,
+               # свежий подтверждённый расход: без него повышать нельзя
+               spend_today=0.0, spend_day=runner.msk_now().date().isoformat(), spend_at=now()))
     await s.flush()
     return seller
 

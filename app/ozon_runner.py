@@ -33,6 +33,29 @@ def seller_api(seller: Seller) -> SellerAPI:
     return SellerAPI(seller.ext_id, decrypt(seller.token_enc))
 
 
+# Доказать, что аккаунт Performance принадлежит магазину, нечем: метода, связывающего его с продавцом, не найдено
+# (docs/cabinet.md). Принятый ключ значит только «Ozon выдал по нему токен». Расходы по нему не загружаются.
+PERF_UNCONFIRMED = "принадлежность рекламного аккаунта этому магазину не подтверждена"
+PERF_LOCK = asyncio.Lock()  # проверка «аккаунт свободен» и сохранение — без гонки
+
+
+async def perf_owner(session, client_id: str, own_id: int | None = None) -> Seller | None:
+    """Другой кабинет, где уже сохранён этот Client ID рекламы: один аккаунт — не два магазина."""
+    cid = client_id.strip().lower()
+    for x in (await session.scalars(select(Seller).where(Seller.perf_enc.is_not(None)))).all():
+        if x.id != own_id and json.loads(decrypt(x.perf_enc)).get("client_id", "").lower() == cid:
+            return x
+    return None
+
+
+def scopes_of(seller: Seller) -> dict | None:
+    """Сохранённые доступы. Без ключа рекламы у Ozon она «не подключена», что бы ни записала поздняя проверка."""
+    sc = json.loads(seller.scopes) if seller.scopes else None
+    if sc is not None and seller.platform == "ozon" and not seller.perf_enc:
+        sc["performance"] = "none"
+    return sc
+
+
 def perf_api(seller: Seller):
     if not seller.perf_enc:
         return None

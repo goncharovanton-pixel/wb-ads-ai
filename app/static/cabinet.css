@@ -127,6 +127,8 @@ h2 { font-size:17px; }
 .m small { display:block; font-size:12.5px; color:var(--mute); line-height:1.4; }
 .m small.w { color:var(--warn); }
 .tasks { display:flex; flex-wrap:wrap; gap:8px; padding:0 16px 16px; }
+/* ссылка под заголовком главной — под палец */
+.home-head .sub a { display:inline-flex; align-items:center; min-height:44px; margin:-12px 0; }
 .lk { display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 14px; border:1px solid #D3D9E5; border-radius:11px; color:var(--ink); background:#fff; font-weight:500; font-size:14px; }
 .lk:hover { text-decoration:none; background:var(--bg); }
 .lk.main { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }

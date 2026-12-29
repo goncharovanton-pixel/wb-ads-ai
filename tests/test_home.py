@@ -181,7 +181,7 @@ def test_ozon_ads_are_separate_from_orders(tmp_path):
         ozon_client.PerfAPI.check = good
         r = c.put("/api/sellers/2/performance", headers=O, json={"client_id": "cid", "client_secret": secret})
         assert r.status_code == 200 and secret not in r.text and "cid" not in r.text.replace("cid\":", "")
-        h = get("/api/home?days=14"); assert "ещё не подключена" in h["shops"][1]["sections"]["ads"]["note"] and h["total"]["drr"] is None
+        h = get("/api/home?days=14"); assert "не подтверждена" in h["shops"][1]["sections"]["ads"]["note"] and h["total"]["drr"] is None
         assert c.put("/api/sellers/1/performance", headers=O, json={"client_id": "cid", "client_secret": secret}).status_code == 409
         assert c.put("/api/sellers/2/performance", headers=M, json={"client_id": "cid", "client_secret": secret}).status_code == 403
         assert c.delete("/api/sellers/2/performance", headers=O).status_code == 200

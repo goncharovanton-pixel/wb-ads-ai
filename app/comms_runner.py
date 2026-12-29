@@ -14,7 +14,7 @@ from sqlalchemy import select
 from . import advisor, comms
 from .config import settings
 from .crypto import decrypt
-from .models import Chat, ChatMessage, Review, Seller, Stock
+from .models import Chat, ChatMessage, Review, Seller, Stock, served
 from .wb_client import CommClient, RateLimited
 
 log = logging.getLogger("comms")
@@ -305,7 +305,7 @@ async def run(session, seller: Seller) -> dict:
 async def run_all():
     from .db import Session
     async with Session() as session:
-        ids = (await session.scalars(select(Seller.id).where(Seller.platform == "wb"))).all()
+        ids = (await session.scalars(select(Seller.id).where(Seller.platform == "wb", served()))).all()
     for sid in ids:
         async with LOCK, Session() as session:
             seller = await session.get(Seller, sid)
