@@ -75,6 +75,11 @@ def affordable(budget: float, unit: Decimal, need: int) -> int:
     return int(_dec(budget) // unit) if unit > 0 else need
 
 
+def ceil_units(x: float) -> int:
+    """Вверх до целого без двоичного хвоста: 100 × 7 % = 7,000000000000001 — это 7 шт., а не 8."""
+    return math.ceil(round(x, 9))
+
+
 def _settings(common: dict, item: dict) -> dict:
     """Общие настройки + переопределения по товару (пустое значение не переопределяет)."""
     s = {k: v for k, v in (common or {}).items() if v not in (None, "")}
@@ -201,23 +206,23 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
         out.update(status="no_data", missing=[CRITICAL["orders_per_day"]], missing_keys=["orders_per_day"])
         return out
     if base.get("zero_buyout"):
-        month_orders = math.ceil(q * DAYS_MONTH)
+        month_orders = ceil_units(q * DAYS_MONTH)
         out.update(status="loss", profit_per_buyout=None, month_profit=-month_orders * base["loss_per_shipment"],
                    month_orders=month_orders, month_buyouts=0, warnings=["Выкуп 0 %: выручки нет, расходы на отправки остаются."],
                    rank_key=(0, -1e18))
         return out
     p = base["profit_per_buyout"]
     b = base["buyout"]
-    orders_h = math.ceil(q * horizon_days)                  # заказы округляем вверх
-    buyouts_h = orders_h * b
-    units_need = math.ceil(buyouts_h)                       # закупать нужно целыми штуками
+    orders_h = ceil_units(q * horizon_days)                 # заказы округляем вверх
+    buyouts_h = round(orders_h * b, 9)
+    units_need = ceil_units(buyouts_h)                       # закупать нужно целыми штуками
     unit = unit_money(s)
     afford = affordable(budget, unit, units_need)
     units = min(units_need, afford)
     limited = "money" if afford < units_need else None
     # доля спроса: units_need округлён вверх, поэтому units/buyouts_h может быть >1 — ограничиваем 0..1
     sold_share = min(1.0, max(0.0, units / buyouts_h)) if buyouts_h else 0
-    month_orders = math.ceil(q * DAYS_MONTH)
+    month_orders = ceil_units(q * DAYS_MONTH)
     month_buyouts = min(month_orders * b, units * DAYS_MONTH / horizon_days) if horizon_days else 0
     month_profit = p * month_buyouts
     invested = float(units * unit)
@@ -276,7 +281,7 @@ def breakeven_price(s: dict) -> Optional[float]:
             hi = mid
         else:
             lo = mid
-    return round(hi, 2)
+    return ceil_units(hi * 100) / 100       # вверх до копейки: ниже этой цены уже убыток
 
 
 def ads_limit(s: dict) -> Optional[float]:
@@ -284,7 +289,8 @@ def ads_limit(s: dict) -> Optional[float]:
     e = economics({**s, "ads": 0, "ads_pct": None})
     if e["blocked"] or e.get("zero_buyout"):
         return None
-    return round(max(e["profit_before_tax"] / e["orders_per_buyout"], 0), 2)
+    # вниз до копейки: больше этой суммы уже убыток
+    return math.floor(round(max(e["profit_before_tax"] / e["orders_per_buyout"], 0) * 100, 7)) / 100
 
 
 def _plan_profit(s: dict, cost: float, budget: Optional[float], horizon_days: int) -> Optional[tuple]:
@@ -294,11 +300,11 @@ def _plan_profit(s: dict, cost: float, budget: Optional[float], horizon_days: in
     if e["blocked"] or e.get("zero_buyout") or horizon_days <= 0:
         return None
     q, b = num(s["orders_per_day"]), e["buyout"]
-    buyouts_h = math.ceil(q * horizon_days) * b
-    need = math.ceil(buyouts_h)
+    buyouts_h = ceil_units(q * horizon_days) * b
+    need = ceil_units(buyouts_h)
     afford = need if budget is None else affordable(budget, unit_money({**s, "cost": cost}), need)
     units = min(need, afford)
-    mb = min(math.ceil(q * DAYS_MONTH) * b, units * DAYS_MONTH / horizon_days)
+    mb = min(ceil_units(q * DAYS_MONTH) * b, units * DAYS_MONTH / horizon_days)
     return e["profit_per_buyout"] * mb, units, need, afford
 
 
@@ -349,7 +355,7 @@ def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
     q = num(s["orders_per_day"])
     b = e["buyout"]
     res: dict = {"enabled": True, "target": target}
-    month_buyouts = math.ceil(q * DAYS_MONTH) * b
+    month_buyouts = ceil_units(q * DAYS_MONTH) * b
     t = (num(s["tax_rate"]) or 0) / 100 if (s.get("tax_base") == "profit") else 0.0
     # допустимая закупка: ищем прямым расчётом (тем же, что в evaluate), с бюджетом, целыми штуками, упаковкой и налогом
     res["max_cost"], res["max_cost_note"] = _max_cost_budget(s, budget, horizon_days, target)
@@ -359,10 +365,9 @@ def reverse(s: dict, budget: float, horizon_days: int, target: float) -> dict:
     # сколько заказов в день нужно при текущей закупке
     if e.get("profit_per_buyout") and e["profit_per_buyout"] > 0 and b > 0:
         buyouts_needed = target / e["profit_per_buyout"]
-        res["buyouts_per_month"] = math.ceil(buyouts_needed)
-        res["orders_per_day"] = math.ceil(math.ceil(buyouts_needed) / b / DAYS_MONTH * 100) / 100
-        # round убирает двоичный хвост: 30,000000000000004 шт. — это 30, а не 31
-        need_money = math.ceil(round(buyouts_needed * horizon_days / DAYS_MONTH, 9)) * unit_money(s)
+        res["buyouts_per_month"] = ceil_units(buyouts_needed)
+        res["orders_per_day"] = ceil_units(ceil_units(buyouts_needed) / b / DAYS_MONTH * 100) / 100
+        need_money = ceil_units(buyouts_needed * horizon_days / DAYS_MONTH) * unit_money(s)
         res["money_needed"] = round(float(need_money), 2)
         res["enough_money"] = need_money <= _dec(budget)
         res["enough_demand"] = res["orders_per_day"] <= q

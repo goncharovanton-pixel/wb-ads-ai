@@ -376,8 +376,8 @@ def test_limit_price_keeps_cents_on_screen():
     assert _shown(r["max_cost"]) == "90,90"
 
 
-def _shown(value):
-    """То, что карточка показывает в строке «Допустимая закупка»: настоящий код страницы в node."""
+def _shown(value, label="Допустимая закупка (с бюджетом)", field=None):
+    """То, что карточка показывает в этой строке: настоящий код страницы в node."""
     import json
     import pathlib
     import re
@@ -387,6 +387,38 @@ def _shown(value):
         pytest.skip("нет node")
     page = (pathlib.Path(compare.__file__).parent / "static" / "compare.html").read_text(encoding="utf-8")
     fmt = "\n".join(re.findall(r"^const m2?=.*$", page, re.M))
-    cell = re.search(r"Допустимая закупка \(с бюджетом\)</span><b>\$\{(.+?)\}</b>", page).group(1)
-    code = f"{fmt}\nconst x={json.dumps({'reverse': {'max_cost': value}})};console.log({cell})"
+    cell = re.search(re.escape(label) + r"</span><b>\$\{(.+?)\}</b>", page).group(1)
+    code = f"{fmt}\nconst x={json.dumps({field: value} if field else {'reverse': {'max_cost': value}})};console.log({cell})"
     return subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.mark.parametrize("orders,buyout,horizon,need", [(10, 7, 10, 7), (1.1, 100, 30, 33), (0.1, 100, 30, 3), (10, 29, 10, 29),
+                                                        (1, 85, 30, 26), (0.11, 100, 30, 4)])
+def test_units_by_demand_have_no_binary_tail(orders, buyout, horizon, need):
+    s = {**EXACT, "orders_per_day": orders, "buyout": buyout}
+    r = compare.evaluate(s, {"name": "x", "cost": 50}, 10**6, horizon, 0, {})
+    assert r["units_needed"] == r["units"] == need
+    assert compare._plan_profit(s, 50, None, horizon)[2] == need          # поиск предела считает так же
+    assert r["demand_share_covered"] == 1.0
+
+
+def test_units_by_demand_match_exact_fractions():
+    from fractions import Fraction
+    for orders in range(1, 200):
+        for buyout in range(1, 101):
+            exact = math.ceil(Fraction(orders * buyout, 100))
+            assert compare.ceil_units(orders * (buyout / 100)) == exact, (orders, buyout)
+
+
+def test_breakeven_and_ads_limit_hold_to_a_kopeck():
+    for cost in (50, 90.9, 123.45, 333.33):
+        s = {**COMMON, "price": 1000, "cost": cost, "commission": 17.5}
+        p, a = compare.breakeven_price(s), compare.ads_limit(s)
+        left = lambda **kw: compare.economics({**s, **kw})["profit_before_tax"]
+        assert left(price=p) >= -1e-6 and left(price=round(p - 0.01, 2)) < 0
+        assert left(ads=a) >= -1e-6 and left(ads=round(a + 0.01, 2)) < 0
+
+
+def test_breakeven_and_ads_limit_show_cents():
+    assert _shown(409.4, "Безубыточная цена", "breakeven_price") == "409,40"
+    assert _shown(90.9, "Предел рекламы, ₽/отпр.", "ads_limit") == "90,90"
