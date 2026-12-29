@@ -398,7 +398,7 @@ async function submitShop(form) {
 // доступ и первые данные — две разные вещи, показываем их отдельно
 function addResult() {
   const r = wiz.result, st = r.connection.status, sc = r.connection.scopes || {};
-  const names = r.platform === "wb" ? Object.entries(sc).filter(([k]) => ["statistics", "analytics", "promotion", "finance"].includes(k)).map(([k, v]) => `${SCOPE_NAMES[k]}: ${v ? "есть" : v === false ? "нет" : "площадка не ответила"}`) : [`Seller API: ${sc.seller ? "есть" : "не проверен"}`, `Реклама: ${sc.performance === true ? "есть" : "не подключена"}`];
+  const names = r.platform === "wb" ? Object.entries(sc).filter(([k]) => ["statistics", "analytics", "promotion", "finance"].includes(k)).map(([k, v]) => `${SCOPE_NAMES[k]}: ${v ? "есть" : v === false ? "нет" : "площадка не ответила"}`) : [`Seller API: ${sc.seller ? "есть" : "не проверен"}`, `Реклама: ${sc.performance === true ? "ключ принят, принадлежность магазину не подтверждена" : sc.performance === "none" ? "не подключена" : "ключ не проверен"}`];
   view.innerHTML = `<div class="wizard"><section><h1 style="font-size:22px">«${esc(r.name)}» добавлен</h1><ol class="steps2" style="margin-top:16px">
       <li><span class="n ok">✓</span><div><b>Доступ проверен</b><div class="mute">${names.map(esc).join(" · ")}</div></div></li>
       ${r.perf_error ? `<li><span class="n fail">!</span><div><b>Реклама не подключена</b><div class="mute">${esc(r.perf_error)}</div></div></li>` : ""}
@@ -408,10 +408,10 @@ function addResult() {
 }
 // настройки магазина Ozon: ключ продавца и реклама меняются независимо
 function ozonKeys(c) {
-  const on = c.scopes && c.scopes.performance;
-  const say = on === true ? "подключена, ключ принят. Расходы сервис пока не загружает" : on === false ? "ключ больше не принимается" : "не подключена. На данные о заказах это не влияет";
+  const on = c.scopes && c.scopes.performance, saved = !!c.scopes && on !== "none"; // saved — ключ лежит в сервисе, даже если Ozon не ответил
+  const say = on === true ? "ключ принят, но принадлежность рекламного аккаунта этому магазину не подтверждена. Расходы сервис не загружает" : on === false ? "ключ больше не принимается" : saved ? "ключ сохранён, но ещё не проверен" : "не подключена. На данные о заказах это не влияет";
   return `<section id="ozAds"><h2>Реклама Ozon</h2><p style="margin-top:0">Сейчас ${say}.</p><div style="display:grid;gap:14px;max-width:640px">${perfFields()}
-      <div class="row"><button data-action="perf-save" data-id="${c.id}">${on === true || on === false ? "Проверить и заменить" : "Проверить и подключить"}</button>${on === true || on === false ? `<button class="plain" data-action="perf-off" data-id="${c.id}">Отключить рекламу</button>` : ""}</div></div></section>
+      <div class="row"><button data-action="perf-save" data-id="${c.id}">${saved ? "Проверить и заменить" : "Проверить и подключить"}</button>${saved ? `<button class="plain" data-action="perf-off" data-id="${c.id}">Отключить рекламу</button>` : ""}</div></div></section>
     <section><details class="fold"><summary>Заменить API-ключ продавца</summary><div style="display:grid;gap:14px;max-width:640px;padding-top:8px"><p style="margin:0">Client ID остаётся прежним, история магазина не теряется.</p>${field("okey", "Новый API-ключ", "", 'type="password" autocomplete="new-password"')}<div class="row"><button data-action="ozkey-save" data-id="${c.id}">Проверить и заменить</button></div></div></details></section>`;
 }
 
@@ -438,7 +438,7 @@ const cabinetActions = {
   async "perf-save"(b) {
     const a = $("#operfid").value.trim(), s = $("#opersec").value.trim();
     if (!(setErr("operfid", a ? "" : "Укажите Client ID рекламы") & setErr("opersec", s ? "" : "Укажите Client Secret"))) return;
-    await busy(b, async () => { try { await api(`/sellers/${b.dataset.id}/performance`, "PUT", { client_id: a, client_secret: s }); } catch (e) { setErr("opersec", e.message); return; } $("#opersec").value = ""; await viewSettings(Number(b.dataset.id)); toast("Реклама Ozon подключена"); });
+    await busy(b, async () => { try { await api(`/sellers/${b.dataset.id}/performance`, "PUT", { client_id: a, client_secret: s }); } catch (e) { setErr("opersec", e.message); return; } $("#opersec").value = ""; await viewSettings(Number(b.dataset.id)); toast("Ключ рекламы сохранён"); });
   },
   async "perf-off"(b) { if (!confirm("Отключить рекламу Ozon? Ключ рекламы удалится из сервиса, заказы останутся.")) return; await busy(b, async () => { await api(`/sellers/${b.dataset.id}/performance`, "DELETE"); await viewSettings(Number(b.dataset.id)); toast("Реклама Ozon отключена"); }); },
   async "ozkey-save"(b) {

@@ -1303,7 +1303,7 @@ function connCard(c) {
   if (c.platform === "ozon") {
     const sc = c.scopes || {};
     access = `<span class="chip ${sc.seller ? "ok" : sc.seller === false ? "bad" : "gray"}">Seller API ${sc.seller ? "✓" : sc.seller === false ? "✗" : "?"}</span>
-      <span class="chip ${sc.performance === true ? "ok" : sc.performance === false ? "bad" : "gray"}">Реклама ${sc.performance === true ? "✓" : sc.performance === "none" ? "— не подключена" : sc.performance === false ? "✗" : "?"}</span>`;
+      <span class="chip ${sc.performance === true ? "warn" : sc.performance === false ? "bad" : "gray"}">Реклама ${sc.performance === true ? "— магазин не подтверждён" : sc.performance === "none" ? "— не подключена" : sc.performance === false ? "✗" : "?"}</span>`;
   } else if (c.scopes) {
     access = Object.entries(c.scopes).map(([k, v]) => `<span class="chip ${v ? "ok" : v === false ? "gray" : "gray"}" title="${v ? "есть доступ" : v === false ? "нет доступа в токене" : "WB не ответил"}">${SCOPE_NAMES[k] || k} ${v ? "✓" : v === false ? "✗" : "?"}</span>`).join("");
   }

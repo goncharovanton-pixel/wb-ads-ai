@@ -764,11 +764,18 @@ class OzonIn(BaseModel):
     perf_secret: str = Field(default="", max_length=300)
 
 
+def _perf_taken(other: Seller, user: Principal) -> str:
+    """Почему этот аккаунт рекламы нельзя подключить. Название чужого кабинета не раскрываем."""
+    if (other.account_id or 1) == user.account_id:
+        return f"Этот аккаунт рекламы уже подключён к вашему кабинету «{other.name}»."
+    return "Этот аккаунт рекламы уже подключён к сервису другим пользователем."
+
+
 @app.post("/api/sellers/ozon")
 async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: AsyncSession = Depends(get_session)):
     """Новый кабинет Ozon: проверяем ключ Seller API (и Performance, если указан), сохраняем зашифрованными."""
     import json as _json
-    from . import ozon_client
+    from . import ozon_client, ozon_runner
     mine = 0
     for x in (await session.scalars(select(Seller))).all():
         mine += (x.account_id or 1) == user.account_id
@@ -799,10 +806,16 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
     await refresh_connection(seller)
     if not body.name.strip() and seller.legal_name:
         seller.name = seller.legal_name[:200]
-    session.add(seller)
-    await session.flush()
-    await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
-    await session.commit()
+    async with ozon_runner.PERF_LOCK:
+        other = await ozon_runner.perf_owner(session, body.perf_client_id) if seller.perf_enc else None
+        if other is not None:  # чужой или второй магазин: продажи подключаем, рекламу — нет
+            seller.perf_enc, perf = None, None
+            seller.scopes = _json.dumps({**_json.loads(seller.scopes), "performance": "none"})
+            perf_error = _perf_taken(other, user) + " Магазин добавлен без рекламы."
+        session.add(seller)
+        await session.flush()
+        await audit(session, user, "Кабинет Ozon добавлен", seller.name, seller.id)
+        await session.commit()
     _first_sync(seller.id)
     return {**seller_out(seller, user), "check": {"seller": info, "performance": perf, "performance_error": perf_error}, "connection": _connection_out(seller)}
 
@@ -1124,7 +1137,8 @@ def connection_status(seller: Seller) -> dict:
     """Состояние подключения для панели: level ok / warn / error / loading, короткий текст и подробности."""
     import json as _json
     t = datetime.now(timezone.utc)
-    sc = _json.loads(seller.scopes) if seller.scopes else {}
+    from . import ozon_runner
+    sc = ozon_runner.scopes_of(seller) or {}
     exp = seller.token_exp if seller.token_exp is None or seller.token_exp.tzinfo else seller.token_exp.replace(tzinfo=timezone.utc)
     issues, level = [], "ok"
 
@@ -1139,6 +1153,8 @@ def connection_status(seller: Seller) -> dict:
             issues.append("Реклама Ozon не подключена: добавьте ключ Performance API")
         elif sc.get("performance") is False:
             bump("warn"); issues.append("Ozon не принимает ключ Performance API (реклама)")
+        elif sc.get("performance") is True:
+            issues.append(f"Реклама Ozon: {ozon_runner.PERF_UNCONFIRMED}, расходы не загружаются")
     else:
         if sc and all(v is False for v in sc.values()):
             bump("error"); issues.append("WB не принимает токен — замените его")
@@ -1175,10 +1191,10 @@ def connection_status(seller: Seller) -> dict:
 
 
 def _connection_out(x: Seller) -> dict:
-    import json as _json
+    from . import ozon_runner
     return {"id": x.id, "name": x.name, "platform": x.platform, "legal_name": x.legal_name, "currency": x.currency,
             "token_exp": x.token_exp, "checked_at": x.checked_at, "last_sync": x.last_sync, "created_at": x.created_at,
-            "autopilot": x.autopilot, "halted": x.halted, "scopes": _json.loads(x.scopes) if x.scopes else None,
+            "autopilot": x.autopilot, "halted": x.halted, "scopes": ozon_runner.scopes_of(x),
             "status": connection_status(x)}
 
 

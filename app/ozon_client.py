@@ -5,6 +5,7 @@ Ozon часто меняет методы (например, финансовы�
 непонятный ответ — ошибка, а не пустой список. Форму ответов живого кабинета показывает ozon_runner.probe.
 """
 import asyncio
+import hashlib
 import logging
 import time
 from typing import Optional
@@ -102,13 +103,18 @@ class SellerAPI:
 
 class PerfAPI:
     """Performance API: токен живёт ~30 минут, берём заново по client_credentials."""
-    _tokens: dict[str, tuple[str, float]] = {}
+    _tokens: dict[tuple[str, str], tuple[str, float]] = {}
 
     def __init__(self, client_id: str, client_secret: str):
         self.client_id, self.client_secret = client_id.strip(), client_secret.strip()
 
+    @property
+    def _key(self) -> tuple[str, str]:
+        """Выданный токен принадлежит паре: другой секрет к тому же Client ID проверяется заново."""
+        return self.client_id, hashlib.sha256(self.client_secret.encode()).hexdigest()
+
     async def _token(self) -> str:
-        tok = self._tokens.get(self.client_id)
+        tok = self._tokens.get(self._key)
         if tok and tok[1] > time.time() + 60:
             return tok[0]
         try:
@@ -117,11 +123,17 @@ class PerfAPI:
                     "client_id": self.client_id, "client_secret": self.client_secret, "grant_type": "client_credentials"})
         except httpx.HTTPError as e:
             raise OzonNetworkError(f"Performance: Ozon не ответил ({type(e).__name__})") from e
+        if r.status_code == 429 or r.status_code >= 500:  # это не отказ в ключе: ключ не проверен
+            raise OzonNetworkError(f"Performance: Ozon временно недоступен ({r.status_code})")
         if r.status_code >= 400:
             raise OzonError(f"Performance: ключ не принят ({r.status_code})")
-        d = r.json()
-        PerfAPI._tokens[self.client_id] = (d["access_token"], time.time() + int(d.get("expires_in") or 1800))
-        return d["access_token"]
+        try:
+            d = r.json()
+            token, ttl = str(d["access_token"]), int(d.get("expires_in") or 1800)
+        except (ValueError, KeyError, TypeError) as e:
+            raise OzonNetworkError("Performance: непонятный ответ Ozon") from e
+        PerfAPI._tokens[self._key] = (token, time.time() + ttl)
+        return token
 
     async def call(self, path: str, body: Optional[dict] = None, method: str = "GET", params: Optional[dict] = None):
         headers = {"Authorization": "Bearer " + await self._token()}

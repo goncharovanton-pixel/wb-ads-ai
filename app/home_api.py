@@ -49,7 +49,9 @@ def _ads_state(x: Seller, ads_loaded: bool) -> tuple[str, Optional[str]]:
             return "off", "реклама Ozon не подключена"
         if sc.get("performance") is False:
             return "denied", "Ozon не принимает ключ Performance API"
-        return "unsupported", "ключ рекламы принят, но загрузка расходов Ozon в сервисе ещё не подключена"
+        if sc.get("performance") is not True:  # Ozon не ответил на проверку
+            return "unsupported", "ключ рекламы сохранён, но ещё не проверен; расходы Ozon не загружаются"
+        return "unsupported", f"ключ рекламы принят, но {ozon_runner.PERF_UNCONFIRMED}; расходы Ozon не загружаются"
     if x.platform == "wb" and sc.get("promotion") is False:
         return "denied", "в токене WB нет категории «Продвижение»"
     return "ok", None
@@ -484,17 +486,22 @@ async def performance_put(seller_id: int, body: PerfIn, user: Principal = Depend
     x = await _ozon(seller_id, session)
     cid, secret = body.client_id.strip(), body.client_secret.strip()
     try:
-        ozon_client.PerfAPI._tokens.pop(cid, None)  # проверяем новый секрет, а не токен, полученный по старому
-        await ozon_client.PerfAPI(cid, secret).check()
+        api = ozon_client.PerfAPI(cid, secret)
+        ozon_client.PerfAPI._tokens.pop(api._key, None)  # проверяем ключ сейчас, а не по выданному раньше токену
+        await api.check()
     except ozon_client.OzonNetworkError:
         raise HTTPException(502, "Ozon не ответил. Ключ не сохранён, повторите через минуту.")
     except ozon_client.OzonError:
         raise HTTPException(422, "Ozon не принял Client ID и Client Secret рекламы. Продажи работают как раньше.")
-    x.perf_enc = encrypt(json.dumps({"client_id": cid, "client_secret": secret}))
-    sc = json.loads(x.scopes) if x.scopes else {}
-    x.scopes = json.dumps({**sc, "performance": True})
-    await m.audit(session, user, "Реклама Ozon подключена", "", seller_id)
-    await session.commit()
+    async with ozon_runner.PERF_LOCK:
+        other = await ozon_runner.perf_owner(session, cid, x.id)
+        if other is not None:  # после проверки ключа: о занятости узнаёт только тот, у кого есть секрет
+            raise HTTPException(409, m._perf_taken(other, user) + " Прежние настройки сохранены.")
+        x.perf_enc = encrypt(json.dumps({"client_id": cid, "client_secret": secret}))
+        sc = json.loads(x.scopes) if x.scopes else {}
+        x.scopes = json.dumps({**sc, "performance": True})
+        await m.audit(session, user, "Реклама Ozon подключена", "", seller_id)
+        await session.commit()
     return m._connection_out(x)
 
 
@@ -502,7 +509,7 @@ async def performance_put(seller_id: int, body: PerfIn, user: Principal = Depend
 async def performance_delete(seller_id: int, user: Principal = Depends(m.owner), session: AsyncSession = Depends(get_session)):
     x = await _ozon(seller_id, session)
     if x.perf_enc:
-        ozon_client.PerfAPI._tokens.pop(json.loads(decrypt(x.perf_enc)).get("client_id"), None)
+        ozon_client.PerfAPI._tokens.pop(ozon_runner.perf_api(x)._key, None)
     x.perf_enc = None
     x.scopes = json.dumps({**(json.loads(x.scopes) if x.scopes else {}), "performance": "none"})
     await m.audit(session, user, "Реклама Ozon отключена", "", seller_id)
