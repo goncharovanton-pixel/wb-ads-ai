@@ -34,6 +34,7 @@ const MORE = [["brand", "Бренд", "text"], ["country", "Страна", "text
 const KIND = { product: "Товар", box: "Короб/паллета", care: "Наклейка ухода" };
 
 let pictograms = {}, rows = [], tab = "quick", page = 1, pages = 1, errors = {}, previewUrl = "", qrUrl = "";
+let layout = null, dirty = false, imported = [], found = new Map(), picked = new Map(), catalogTotal = 0, catalogSeq = 0, transferRow = null, targets = [];
 
 const blank = (kind = "product") => ({ kind, symbology: kind === "box" ? "code128" : "ean13", code: "", name: "", copies: 1, pictograms: [] });
 function el(tag, props = {}, ...kids) {
@@ -71,26 +72,29 @@ function drawSettings() {
       const set = (k, x) => { document.querySelector(`[data-k="${k}"]`).value = x; };
       if (f[0] === "preset" && v !== "custom") { const [w, h] = v.split("x"); set("width", w); set("height", h); }
       if (f[0] === "width" || f[0] === "height") set("preset", "custom");
-      stale();
+      edited();
     })));
   }
 }
 
 function itemCard(item, i) {
-  const set = (key) => (v) => { item[key] = key === "copies" ? (v === "" ? 1 : Number(v)) : v; stale(); };
+  const set = (key) => (v) => { item[key] = key === "copies" ? (v === "" ? 1 : Number(v)) : v; edited(); };
   const field = (f) => control(f, item[f[0]], set(f[0]));
   const marks = el("div", { className: "g" }, ...Object.entries(pictograms).map(([k, t]) => control([k, t, "check"], item.pictograms.includes(k), (on) => {
-    item.pictograms = on ? [...item.pictograms, k].slice(0, 8) : item.pictograms.filter((x) => x !== k); stale();
+    item.pictograms = on ? [...item.pictograms, k].slice(0, 8) : item.pictograms.filter((x) => x !== k); edited();
   })));
   const more = item.kind === "care" ? marks : el("div", {}, el("div", { className: "g" }, ...MORE.map(field)), el("p", { className: "sub", textContent: "Необязательные знаки" }), marks);
   const actions = [["row-preview", "Предпросмотр строки"], ["row-print", "Печать строки"], ["row-pdf", "PDF строки"]];
   if (tab === "batch") actions.push(["copy", "Копировать"], ["up", "↑"], ["down", "↓"], ["remove", "Удалить"]);
+  if (layout) actions.push(["to-layout", "В другой макет"]);
   const card = el("div", { className: "item" + (errors[i] ? " bad" : "") },
     el("b", { textContent: `${i + 1}. ${KIND[item.kind]}` }),
+    ...(item.source ? [el("p", { className: "sub", textContent: "Источник: " + item.source })] : []),
     el("div", { className: "g" }, ...MAIN[item.kind].map(field)),
     el("details", { open: !!item.open || item.kind === "care" }, el("summary", { textContent: item.kind === "care" ? "Знаки" : "Ещё поля" }), more),
     el("div", { className: "row" }, ...actions.map(([act, t]) => el("button", { className: "ghost", textContent: t, type: "button", "data-act": act, "data-i": i }))),
-    ...(errors[i] ? [el("p", { className: "err", textContent: errors[i].join(". ") })] : []));
+    ...(errors[i] ? [el("p", { className: "err", textContent: errors[i].join(". ") })] : []),
+    ...(transferRow === i ? [transferPanel(i)] : []));
   card.querySelector("details").addEventListener("toggle", (e) => { item.open = e.target.open; });
   return card;
 }
@@ -100,12 +104,16 @@ function drawRows() {
   $("#rowsTitle").textContent = tab === "quick" ? "Этикетка" : `Партия: строк ${rows.length}`;
   $("#batchActions").hidden = tab !== "batch";
 }
+function edited() { dirty = true; stale(); }
 function stale() {  // после правки старый предпросмотр не показываем за актуальный
   $("#preview").hidden = true; $("#pager").hidden = true; $("#msg").textContent = "";
 }
 
-async function call(path, body) {
-  const r = await fetch("/api/labels/" + path, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+async function call(path, body, method) {
+  const headers = { Authorization: "Bearer " + token };
+  const form = body instanceof FormData;
+  if (body && !form) headers["Content-Type"] = "application/json";
+  const r = await fetch("/api/labels/" + path, { method: method || (body ? "POST" : "GET"), headers, body: !body || form ? body : JSON.stringify(body) });
   if (r.status === 401) { $("#app").hidden = true; $("#login").hidden = false; throw new Error("Войдите заново"); }
   if (!r.ok) {
     const d = await r.json().catch(() => ({}));
@@ -115,8 +123,9 @@ async function call(path, body) {
   }
   return r;
 }
+const clean = (list) => list.map(({ open, ...it }) => it);
 function payload(row) {
-  const items = (tab === "quick" ? rows.slice(0, 1) : rows).map(({ open, ...it }) => it);
+  const items = clean(tab === "quick" ? rows.slice(0, 1) : rows);
   return { settings: settings(), items, row: row ?? null, page };
 }
 function download(blob, name) {
@@ -168,16 +177,199 @@ async function makeQr() {
   } catch (e) { $("#qrMsg").textContent = e.message; $("#qrMsg").className = "err"; }
 }
 
+function note(id, text, bad) { $(id).textContent = text; $(id).className = bad ? "err" : ""; }
+function selectTab(name) {
+  tab = name; errors = {}; page = 1; transferRow = null; stale();
+  for (const t of document.querySelectorAll("[data-tab]")) t.setAttribute("aria-selected", String(t.dataset.tab === name));
+  $("#qr").hidden = tab !== "qr"; $("#labels").hidden = tab === "qr";
+  drawRows();
+}
+function addRows(list, replace) {
+  const empty = rows.length === 1 && !rows[0].code && !rows[0].name && !rows[0].extra;
+  const base = replace || empty ? [] : rows;
+  if (base.length + list.length > 200) throw new Error("В партии не больше 200 строк");
+  rows = [...base, ...list.map((it) => ({ ...it, pictograms: [...(it.pictograms || [])] }))];
+  edited();
+  selectTab(rows.length > 1 ? "batch" : tab);
+}
+
+// --- мои макеты ---
+function applySettings(s) {
+  const set = (k, v) => { const n = document.querySelector(`[data-k="${k}"]`); if (!n) return; if (n.type === "checkbox") n.checked = !!v; else n.value = v; };
+  for (const [k, v] of Object.entries(s)) {
+    if (v && typeof v === "object") for (const [k2, v2] of Object.entries(v)) set(`${k}.${k2}`, v2);
+    else set(k, v);
+  }
+  const preset = `${s.width}x${s.height}`;
+  set("preset", PRESETS.includes(preset) ? preset : "custom");
+}
+function opened(x) {
+  layout = x; rows = x.items.map((it) => ({ ...it })); applySettings(x.settings);
+  $("#layoutName").value = x.name; dirty = false;
+  selectTab(rows.length > 1 ? "batch" : "quick");
+}
+async function loadLayouts() {
+  const q = new URLSearchParams({ q: $("#layoutQ").value, kind: $("#layoutKind").value });
+  const list = await (await call("layouts?" + q)).json();
+  const kinds = { product: "товары", box: "короба", care: "уход", mixed: "разные" };
+  $("#layoutList").replaceChildren(...list.map((x) => el("div", { className: "line" },
+    el("span", { textContent: `${x.name} · ${kinds[x.kind]} · строк ${x.rows} · ${new Date(x.updated_at).toLocaleString("ru-RU")}` + (layout && layout.id === x.id ? " · открыт" : "") }),
+    ...[["layout-open", "Открыть"], ["layout-copy", "Копия"], ["layout-delete", "Удалить"]].map(([act, t]) =>
+      el("button", { className: "ghost", type: "button", textContent: t, "data-act": act, "data-id": x.id, "data-v": x.version })))));
+  if (!list.length) $("#layoutList").append(el("p", { className: "sub", textContent: "Макетов не найдено" }));
+}
+async function save(asNew) {
+  const name = $("#layoutName").value.trim();
+  if (!name) { $("#layoutsBox").open = true; throw new Error("Дайте макету название"); }
+  const body = { name, settings: settings(), items: clean(rows) };
+  const x = layout && !asNew ? await call("layouts/" + layout.id, { ...body, version: layout.version }, "PUT") : await call("layouts", body);
+  opened(await x.json());
+  note("#layoutMsg", `Сохранено: «${name}», строк ${rows.length}`);
+  return loadLayouts();
+}
+async function layoutAction(act, b) {
+  if (act === "save" || act === "save-new") return save(act === "save-new");
+  const id = b.dataset.id;
+  if (act === "layout-open") {
+    if (dirty && rows.some((r) => r.code || r.name) && !confirm("Несохранённые изменения пропадут. Открыть макет?")) return;
+    opened(await (await call("layouts/" + id)).json());
+    note("#layoutMsg", `Открыт макет «${layout.name}»`);
+  }
+  if (act === "layout-copy") {
+    const x = await (await call("layouts/" + id)).json();
+    await call(`layouts/${id}/copy`, { name: (x.name + " — копия").slice(0, 120) });
+  }
+  if (act === "layout-delete") {
+    if (!confirm("Удалить макет безвозвратно?")) return;
+    await call(`layouts/${id}?version=${b.dataset.v}`, undefined, "DELETE");
+    if (layout && layout.id === id) { layout = null; dirty = true; drawRows(); }
+  }
+  return loadLayouts();
+}
+function transferPanel(i) {
+  const select = el("select", { id: "target" }, ...targets.map((x) => el("option", { value: x.id, textContent: x.name })));
+  return el("div", { className: "row" }, targets.length ? el("label", {}, "Куда", select) : el("span", { textContent: "Других макетов нет — создайте ещё один" }),
+    ...(targets.length ? [["row-copy-to", "Скопировать туда"], ["row-move-to", "Перенести туда"]] : []).map(([act, t]) =>
+      el("button", { className: "ghost", type: "button", textContent: t, "data-act": act, "data-i": i })));
+}
+async function transferAction(act, i) {
+  if (dirty) throw new Error("Сначала сохраните макет — переносится сохранённая строка");
+  if (act === "to-layout") {
+    targets = (await (await call("layouts")).json()).filter((x) => x.id !== layout.id);
+    transferRow = i; return drawRows();
+  }
+  const target = targets.find((x) => x.id === $("#target").value);
+  const x = await (await call(`layouts/${layout.id}/row`, { row: i, target: target.id, version: layout.version, target_version: target.version, move: act === "row-move-to" })).json();
+  transferRow = null; opened(x);
+  note("#msg", act === "row-move-to" ? `Строка перенесена в «${target.name}»` : `Строка скопирована в «${target.name}»`);
+  return loadLayouts();
+}
+
+// --- Excel / CSV ---
+async function importFile(file) {
+  imported = [];
+  $("#importPreview").replaceChildren();
+  const form = new FormData(); form.append("file", file);
+  try {
+    imported = (await (await call("import", form)).json()).rows;
+  } catch (e) { $("#importPreview").append(el("p", { className: "err", textContent: e.message })); return; }
+  const ready = imported.filter((r) => r.item);
+  const bad = imported.filter((r) => r.errors.length);
+  $("#importPreview").append(
+    el("p", { textContent: `Строк в файле: ${imported.length}, можно добавить: ${ready.length}, с ошибками: ${bad.length}` }),
+    ...imported.map((r) => el("div", { className: "line" }, el("span", { className: r.errors.length ? "err" : "",
+      textContent: `Строка ${r.line}: ` + (r.item ? [r.item.name, r.item.code, "× " + r.item.copies].filter(Boolean).join(" · ") : "не будет добавлена") + (r.errors.length ? " — " + r.errors.join("; ") : "") }))),
+    el("div", { className: "row" }, el("button", { type: "button", textContent: "Добавить к партии", "data-act": "import-add", disabled: !ready.length }),
+      el("button", { type: "button", className: "ghost", textContent: "Заменить партию", "data-act": "import-replace", disabled: !ready.length })));
+}
+function applyImport(replace) {
+  if (replace && !confirm("Заменить всю текущую партию строками из файла?")) return;
+  const ready = imported.filter((r) => r.item);
+  addRows(ready.map((r) => r.item), replace);
+  errors = {};
+  const from = rows.length - ready.length;
+  ready.forEach((r, n) => { if (r.errors.length) errors[from + n] = r.errors; });
+  drawRows();
+  imported = []; $("#importFile").value = ""; $("#importPreview").replaceChildren(el("p", { textContent: `Добавлено строк: ${ready.length}` }));
+}
+
+// --- каталог ---
+async function loadShops() {
+  if ($("#shop").options.length) return;
+  const list = await (await call("catalog")).json();
+  $("#shop").replaceChildren(...list.map((s) => el("option", { value: s.id, textContent: `${s.platform === "ozon" ? "Ozon" : "WB"} · ${s.name}` })));
+  if (!list.length) note("#catalogMsg", "Магазины не подключены — введите товары вручную или загрузите файл");
+}
+async function loadCatalog(more, nm) {
+  await loadShops();
+  if (!$("#shop").value) return;
+  if (!more) { found = new Map(); picked = new Map(); }
+  const seq = ++catalogSeq;
+  const q = new URLSearchParams({ q: $("#catalogQ").value, offset: more ? found.size : 0 });
+  if (nm) q.set("nm_id", nm);
+  const d = await (await call(`catalog/${$("#shop").value}?${q}`)).json();
+  if (seq !== catalogSeq) return;  // ответ на прошлый запрос или другой магазин не показываем
+  for (const v of d.items) found.set(v.key, v);
+  catalogTotal = d.total;
+  drawCatalog();
+}
+function drawCatalog() {
+  $("#catalogList").replaceChildren(...[...found.values()].map((v) => {
+    const it = v.item, box = el("input", { type: "checkbox", checked: picked.has(v.key) });
+    const count = el("input", { type: "number", min: 1, max: 500, value: picked.get(v.key) || 1, "aria-label": "Копий" });
+    const pick = () => { if (box.checked) picked.set(v.key, Number(count.value) || 1); else picked.delete(v.key); };
+    box.addEventListener("change", pick);
+    count.addEventListener("input", () => { box.checked = true; pick(); });
+    return el("div", { className: "line" }, el("label", { className: "check" }, box,
+      `${it.vendor_code || it.mp_code} · ${it.name || "без названия"}${it.size ? " · " + it.size : ""} · ${it.code || "штрихкода нет"}`), count);
+  }));
+  if (!found.size) $("#catalogList").append(el("p", { className: "sub", textContent: "В локальном каталоге этого магазина ничего не найдено" }));
+  document.querySelector('[data-act="catalog-more"]').hidden = found.size >= catalogTotal;
+}
+async function catalogAction(act) {
+  if (act === "catalog-more") return loadCatalog(true);
+  if (act === "catalog-add") {
+    if (!picked.size) throw new Error("Отметьте товары в списке");
+    addRows([...picked].map(([k, copies]) => ({ ...found.get(k).item, copies })));
+    note("#catalogMsg", `Добавлено строк: ${picked.size}`);
+    picked = new Map(); return drawCatalog();
+  }
+  await loadShops();
+  const lines = $("#lookup").value.split("\n").map((x) => x.trim()).filter(Boolean);
+  if (!lines.length || !$("#shop").value) throw new Error("Выберите магазин и введите список артикулов");
+  if (lines.length > 200) throw new Error("В списке не больше 200 строк");
+  const d = await (await call(`catalog/${$("#shop").value}/lookup`, { lines })).json();
+  if (d.items.length) addRows(d.items);
+  note("#catalogMsg", `Добавлено строк: ${d.items.length}` + (d.missing.length ? `\nНе добавлены (${d.missing.length}):\n` + d.missing.map((m) => `${m.line} — ${m.reason}`).join("\n") : ""), d.missing.length > 0);
+}
+async function guard(id, fn) {
+  try { note(id, ""); await fn(); } catch (e) { note(id, e.message, true); }
+}
+$("#layoutsBox").addEventListener("toggle", () => { if ($("#layoutsBox").open) guard("#layoutMsg", loadLayouts); });
+$("#catalogBox").addEventListener("toggle", () => { if ($("#catalogBox").open && !found.size) guard("#catalogMsg", () => loadCatalog()); });
+for (const id of ["#layoutQ", "#layoutKind"]) $(id).addEventListener("input", () => guard("#layoutMsg", loadLayouts));
+$("#shop").addEventListener("change", () => guard("#catalogMsg", () => loadCatalog()));
+$("#catalogQ").addEventListener("input", () => guard("#catalogMsg", () => loadCatalog()));
+$("#importFile").addEventListener("change", (e) => { if (e.target.files[0]) importFile(e.target.files[0]); });
+$("#lookupFile").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  if (f.size > 100000) return note("#catalogMsg", "Файл списка больше 100 КБ", true);
+  $("#lookup").value = await f.text();
+});
+
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button"); if (!b) return;
-  if (b.dataset.tab) {
-    tab = b.dataset.tab; errors = {}; page = 1; stale();
-    for (const t of document.querySelectorAll("[data-tab]")) t.setAttribute("aria-selected", String(t === b));
-    $("#qr").hidden = tab !== "qr"; $("#labels").hidden = tab === "qr";
-    return drawRows();
-  }
+  if (b.dataset.tab) return selectTab(b.dataset.tab);
   const act = b.dataset.act, i = Number(b.dataset.i);
   if (!act) return;
+  if (act === "save" || act === "save-new" || act.startsWith("layout-")) return guard("#layoutMsg", () => layoutAction(act, b));
+  if (act === "to-layout" || act.endsWith("-to")) return guard("#msg", () => transferAction(act, i));
+  if (act === "template" || act === "export") return guard("#msg", async () => {
+    const r = await call(act, act === "export" ? payload() : undefined);
+    download(await r.blob(), act === "export" ? "labels.xlsx" : "labels-template.xlsx");
+  });
+  if (act === "import-add" || act === "import-replace") return guard("#msg", () => applyImport(act === "import-replace"));
+  if (act === "lookup" || act.startsWith("catalog-")) return guard("#catalogMsg", () => catalogAction(act));
   const copy = (it) => ({ ...it, pictograms: [...it.pictograms] });
   if (act === "qr") return makeQr();
   if (act === "preview" || act === "pdf" || act === "print" || act === "zip") { page = 1; return run(act); }
@@ -192,12 +384,21 @@ document.addEventListener("click", (e) => {
   if (act === "down" && i < rows.length - 1) rows.splice(i, 2, rows[i + 1], rows[i]);
   if (act === "remove" && confirm("Удалить строку?")) { rows.splice(i, 1); if (!rows.length) rows = [blank()]; }
   if (act === "clear" && confirm("Очистить всю партию?")) rows = [blank()];
-  errors = {}; stale(); drawRows();
+  errors = {}; transferRow = null; edited(); drawRows();
 });
-window.addEventListener("beforeunload", (e) => { if (rows.some((r) => r.code || r.name)) e.preventDefault(); });
+window.addEventListener("beforeunload", (e) => { if (dirty && rows.some((r) => r.code || r.name)) e.preventDefault(); });
 
 (async () => {
   if (!token) { $("#login").hidden = false; return; }
   try { pictograms = (await (await call("options")).json()).pictograms; } catch (e) { $("#login").hidden = false; return; }
   rows = [blank()]; drawSettings(); drawRows(); $("#app").hidden = false;
+  const query = new URLSearchParams(location.search);  // переход из карточки товара
+  if (query.get("shop") && query.get("nm")) guard("#catalogMsg", async () => {
+    await loadShops();
+    $("#shop").value = query.get("shop");
+    if ($("#shop").value !== query.get("shop")) throw new Error("Магазин не найден");
+    await loadCatalog(false, query.get("nm"));
+    for (const k of found.keys()) picked.set(k, 1);
+    drawCatalog(); $("#catalogBox").open = true;
+  });
 })();

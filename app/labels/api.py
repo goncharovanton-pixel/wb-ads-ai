@@ -1,7 +1,7 @@
 """API «Этикетки»: проверка, предпросмотр, PDF, ZIP и QR.
 
-Только локальная генерация: ничего не сохраняется, не пишется в журналы и никуда не отправляется;
-содержимое QR не открывается. Доступ — любому вошедшему пользователю."""
+Генерация локальная: PDF, QR и импорт ничего не сохраняют (сохраняются только макеты, см. store.py),
+ничего не пишется в журналы и никуда не отправляется; содержимое QR не открывается. Доступ — любому вошедшему пользователю."""
 import asyncio
 import io
 import re
@@ -10,12 +10,12 @@ import zipfile
 
 import pypdfium2
 import segno
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, UploadFile
 from fastapi.responses import JSONResponse, Response
 
 from ..auth import Principal
 from ..main import auth
-from . import layout, symbols
+from . import files, layout, symbols
 from .schema import MAX_COPIES, MAX_LABELS, MAX_ROWS, Batch, QrIn
 
 router = APIRouter(prefix="/api/labels")
@@ -86,6 +86,32 @@ def _zip(b: Batch) -> Response:
             z.writestr(f"{row + 1:03d}_{safe_name(item.vendor_code or item.code or item.name)}.pdf",
                        layout.render([x for x in labels if x[0] == row], b.settings))
     return _file(out.getvalue(), "application/zip", "labels.zip")
+
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+@router.get("/template")
+async def template(user: Principal = Depends(auth)):
+    return _file(await asyncio.to_thread(files.workbook, []), XLSX, "labels-template.xlsx")
+
+
+@router.post("/export")
+async def export(body: Batch, user: Principal = Depends(auth)):
+    return _file(await asyncio.to_thread(files.workbook, [i.model_dump() for i in body.items]), XLSX, "labels.xlsx")
+
+
+@router.post("/import")
+async def import_file(file: UploadFile = File(...), user: Principal = Depends(auth)):
+    content = await file.read(files.MAX_FILE + 1)
+
+    def work():
+        with _LOCK:  # разбор по одному: несколько больших файлов не съедят память разом
+            return files.parse(content, file.filename or "")
+    try:
+        return {"rows": await asyncio.to_thread(work)}
+    except files.ImportFault as e:
+        return JSONResponse({"detail": str(e)}, status_code=422, headers=NO_STORE)
 
 
 @router.get("/options")

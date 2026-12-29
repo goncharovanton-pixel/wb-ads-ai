@@ -16,17 +16,40 @@ button.ghost{background:#fff;color:var(--acc)}button:disabled{opacity:.5;cursor:
 .tabs{display:flex;gap:8px;flex-wrap:wrap}.tabs button{background:#fff;color:var(--acc)}.tabs button[aria-selected=true]{background:var(--acc);color:#fff}
 .item{border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px}.item.bad{border-color:var(--bad);background:var(--badbg)}
 .err{color:var(--bad);font-weight:600;margin:6px 0 0}
+.line{display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--line);padding:6px 0;overflow-wrap:anywhere}
+.line>span,.line>label.check{flex:1 1 180px;min-width:0}.line input[type=number]{width:90px}
 summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--acc)}
 #preview,#qrimg{max-width:100%;max-height:75vh;border:1px solid var(--line);background:#fff;display:block;margin:10px 0}
 a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 </style></head><body><main>
 <div class="row" style="justify-content:space-between"><h1>Этикетки и штрихкоды</h1><a class="lk" href="/">← На главную</a></div>
 <p class="sub">Печатается только то, что вы ввели: коды не придумываются и не регистрируются, в магазин ничего не отправляется.
-Партия не сохраняется на сервере — после обновления страницы её нужно ввести заново.</p>
+Партия остаётся на сервере только после «Сохранить» — в ваших личных макетах.</p>
 <div id="login" hidden><section>Нужно войти в панель: <a href="/">открыть панель</a>, затем вернитесь сюда.</section></div>
 <div id="app" hidden>
 <div class="tabs" role="tablist"><button role="tab" data-tab="quick" aria-selected="true">Одна этикетка</button><button role="tab" data-tab="batch" aria-selected="false">Партия</button><button role="tab" data-tab="qr" aria-selected="false">QR-код</button></div>
 <div id="labels">
+<section><details id="layoutsBox"><summary>Мои макеты</summary>
+<div class="g"><label>Название макета<input id="layoutName" maxlength="120"></label>
+<label>Поиск по названию<input id="layoutQ" type="search"></label>
+<label>Тип<select id="layoutKind"><option value="">Все</option><option value="product">Товары</option><option value="box">Короба</option><option value="care">Уход</option><option value="mixed">Разные</option></select></label></div>
+<div class="row" style="margin-top:8px"><button data-act="save">Сохранить</button><button class="ghost" data-act="save-new">Сохранить как новый</button></div>
+<div id="layoutList"></div></details>
+<p id="layoutMsg" role="status"></p></section>
+<section><details id="fileBox"><summary>Excel / CSV</summary>
+<p class="sub">Файл .xlsx или .csv до 2 МБ и 200 строк. Коды храните в текстовых ячейках, чтобы не пропали ведущие нули. Формулы и макросы не выполняются.</p>
+<div class="row"><button class="ghost" data-act="template">Скачать шаблон</button><button class="ghost" data-act="export">Выгрузить партию в XLSX</button></div>
+<label style="margin-top:8px">Файл для загрузки<input id="importFile" type="file" accept=".xlsx,.csv"></label>
+<div id="importPreview"></div></details></section>
+<section><details id="catalogBox"><summary>Из каталога WB / Ozon</summary>
+<p class="sub">Только то, что уже загружено в сервис: запросов к площадкам отсюда нет. Штрихкоды есть у товаров WB; для Ozon код нужно ввести вручную.</p>
+<div class="g"><label>Магазин<select id="shop"></select></label><label>Артикул, название или штрихкод<input id="catalogQ" type="search"></label></div>
+<div id="catalogList"></div>
+<div class="row"><button data-act="catalog-add">Добавить выбранные</button><button class="ghost" data-act="catalog-more" hidden>Показать ещё</button></div>
+<label style="margin-top:10px">Быстрый список: по строке «артикул» или «артикул;копий»<textarea id="lookup" rows="3"></textarea></label>
+<div class="g"><label>…или из файла .txt / .csv<input id="lookupFile" type="file" accept=".txt,.csv"></label></div>
+<div class="row" style="margin-top:8px"><button class="ghost" data-act="lookup">Найти и добавить</button></div>
+<p id="catalogMsg" role="status" style="white-space:pre-line"></p></details></section>
 <section><h2>Печать</h2><div class="g" id="settings"></div>
 <details><summary>Поля, шрифт и расположение</summary><div class="g" id="advanced"></div></details></section>
 <section><h2 id="rowsTitle">Этикетка</h2><div id="rows"></div>

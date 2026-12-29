@@ -33,6 +33,7 @@ class Item(Strict):
     box_number: str = Field(default="", max_length=40)
     quantity: str = Field(default="", max_length=20)
     copies: int = Field(default=1, ge=1, le=MAX_COPIES)
+    source: str = Field(default="", max_length=250)  # откуда строка (магазин); не печатается
 
 
 class Box(Strict):

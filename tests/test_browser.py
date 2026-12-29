@@ -379,3 +379,84 @@ def test_labels_page(browser, base, size):
         p.fill("#qrText", "https://example.invalid/")
         p.click('[data-act="qr"]')
         p.wait_for_function("document.querySelector('#qrimg').naturalWidth > 0")
+
+
+@pytest.mark.parametrize("size", [(390, 844), (1440, 900)])
+def test_labels_layouts_import_catalog(browser, base, size, tmp_path):
+    """Этикетки, этап 2 (agents-hq#318): каталог, макет, конфликт вкладок, файл, повторное открытие."""
+    with Tab(browser, base, size=size, accept_downloads=True) as t:
+        p = t.go()
+        p.on("dialog", lambda d: d.accept())
+        p.goto(t.base + "labels")
+        p.wait_for_selector("#rows .item")
+
+        p.click("#catalogBox summary")
+        p.wait_for_selector("#catalogList .line")
+        p.locator("#catalogList input[type=checkbox]").nth(0).check()
+        p.locator("#catalogList input[type=checkbox]").nth(1).check()
+        p.click('[data-act="catalog-add"]')
+        assert p.locator("#rows .item").count() == 2 and "Источник: WB" in text(p, "#rows")
+        p.fill("#lookup", "нет-такого")
+        p.click('[data-act="lookup"]')
+        p.wait_for_function("document.querySelector('#catalogMsg').textContent.includes('не найден')")
+
+        for n in range(2):  # в синтетическом каталоге штрихкодов нет: вводим вручную
+            p.locator('#rows .item [data-k="code"]').nth(n).fill("2000000000015")
+        name = f"Макет {size[0]}"
+        p.click("#layoutsBox summary")
+        p.fill("#layoutName", name)
+        p.click('[data-act="save"]')
+        p.wait_for_selector(f"#layoutList .line:has-text('{name}')")
+        second = t.ctx.new_page()  # вторая вкладка открыла тот же макет
+        second.goto(t.base + "labels")
+        second.wait_for_selector("#rows .item")
+        second.click("#layoutsBox summary")
+        second.locator(f"#layoutList .line:has-text('{name}') [data-act=layout-open]").click()
+        second.wait_for_function("document.querySelectorAll('#rows .item').length === 2")
+        p.locator('#rows .item [data-k="copies"]').first.fill("3")
+        p.click('[data-act="save"]')
+        p.wait_for_function("document.querySelector('#layoutMsg').textContent.startsWith('Сохранено')")
+        second.click('[data-act="save"]')
+        second.wait_for_function("document.querySelector('#layoutMsg').textContent.includes('другой вкладке')")
+        second.close()
+
+        p.click('[data-tab="batch"]')
+        p.fill("#layoutName", name + " запас")
+        p.click('[data-act="save-new"]')
+        p.wait_for_selector(f"#layoutList .line:has-text('{name} запас')")
+        p.locator('[data-act="to-layout"]').first.click()
+        p.select_option("#target", label=name)
+        p.click('[data-act="row-copy-to"]')
+        p.wait_for_function("document.querySelector('#msg').textContent.startsWith('Строка скопирована')")
+        p.locator(f"#layoutList .line:has-text('{name} ·') [data-act=layout-open]").click()
+        p.wait_for_function("document.querySelectorAll('#rows .item').length === 3")
+        p.locator('[data-act="remove"]').last.click()
+        p.click('[data-act="save"]')
+        p.wait_for_function("document.querySelector('#layoutMsg').textContent.startsWith('Сохранено')")
+
+        path = tmp_path / "in.csv"
+        path.write_text("Код;Название;Копий\n00042;<b>из файла</b>;2\n123;=1+1;1\n", encoding="utf-8")
+        p.click("#fileBox summary")
+        p.set_input_files("#importFile", str(path))
+        p.wait_for_selector('[data-act="import-add"]')
+        assert "Строк в файле: 2" in text(p, "#importPreview") and p.locator("#importPreview b").count() == 0
+        p.click('[data-act="import-add"]')
+        assert p.locator("#rows .item").count() == 4
+        with p.expect_download() as d:
+            p.click('[data-act="export"]')
+        assert d.value.suggested_filename == "labels.xlsx"
+
+        p.locator(f"#layoutList .line:has-text('{name} ·') [data-act=layout-open]").click()
+        p.wait_for_function("document.querySelectorAll('#rows .item').length === 2")
+        assert p.locator('#rows .item [data-k="copies"]').first.input_value() == "3"
+        p.click('[data-act="preview"]')
+        p.wait_for_function("document.querySelector('#preview').naturalWidth > 0")
+        assert t.overflow() <= 0
+        shot = os.environ.get("LABELS_SHOTS")
+        if shot:
+            p.screenshot(path=f"{shot}/labels2-{size[0]}.png", full_page=True)
+
+        p.goto(t.base + "#/shop/1/product/101")  # действие из карточки товара
+        p.click('a:has-text("Создать этикетку")')
+        p.wait_for_selector("#catalogList input:checked")
+        assert p.locator("#catalogList .line").count() == 1

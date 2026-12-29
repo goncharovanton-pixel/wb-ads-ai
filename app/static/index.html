@@ -1509,6 +1509,7 @@ async function viewProduct(id, nm) {
       <h1>Артикул ${nm}${s && s.article ? ` <span class="mute" style="font-size:15px">${esc(s.article)}</span>` : ""}
         <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="${oz ? `https://www.ozon.ru/product/${nm}/` : `https://www.wildberries.ru/catalog/${nm}/detail.aspx`}">открыть на ${oz ? "Ozon" : "WB"} ↗</a></h1>
       <p class="mute" style="font-size:13px">${oz ? "Номер товара — SKU Ozon. Выкупы и рекламу Ozon сервис пока не загружает." : "Товара нет в рекламных кампаниях, поэтому ставок, кластеров и ИИ-управления у него нет."}</p>
+      <a class="mute" style="font-size:13px;display:inline-block;padding:10px 0" href="/labels?shop=${id}&nm=${nm}">Создать этикетку</a>
       ${isOwner() && !oz ? adStartBlock(id, o, nm) : ""}
       ${s ? `<div class="tiles">${tile("Заказы 7 дн., шт.", num(s.orders_qty_7))}${tile("Заказы 7 дн., ₽", num(s.orders_sum_7))}
         ${tile("к прошлой неделе", s.orders_change_pct == null ? "—" : `<span class="${s.orders_change_pct >= 0 ? "up" : "down"}">${s.orders_change_pct > 0 ? "+" : ""}${num(s.orders_change_pct, 1)}%</span>`)}
@@ -1567,6 +1568,7 @@ async function viewProduct(id, nm) {
       <div class="between"><h1 style="display:flex;gap:14px;align-items:center">${thumb(p, 56)}<span>${esc(p.article || "Артикул " + nm)}${p.title ? `<div class="mute" style="font-size:14px;font-weight:400">${esc(p.title)} · WB ${nm}</div>` : `<div class="mute" style="font-size:14px;font-weight:400">WB ${nm}</div>`}</span> <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
         <div>${aiCell(o, p)}</div></div>
       <p class="mute" style="font-size:13px">${isOwner() ? `Себестоимость: ${p.settings.cost_price == null ? "не указана" : num(p.settings.cost_price) + " ₽"} · маржа: ${p.settings.margin == null ? "не указана" : num(p.settings.margin) + " ₽"} · ` : ""}выкуп: ${num(p.settings.buyout_pct)} % · остаток: ${p.settings.stock_days == null ? "не указан" : num(p.settings.stock_days, 1) + " дн."}</p>
+      <a class="mute" style="font-size:13px;display:inline-block;padding:10px 0" href="/labels?shop=${id}&nm=${nm}">Создать этикетку</a>
       ${totalsTiles(p.totals, p.settings.daily_budget)}${pace}${foreign}</section>
     <div class="grid">${camps.join("")}</div>
     ${isOwner() ? `<p style="margin:-4px 0 16px"><a href="#/shop/${id}/new-campaign/${nm}"><button class="small ghost">+ Ещё одна кампания для этого товара</button></a></p>` : ""}
