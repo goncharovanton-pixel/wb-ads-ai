@@ -1845,7 +1845,8 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
     for r in shops:
         t = r.get("totals") or {}
         r["share_pct"] = round((t.get("orders_sum") or 0) / tot["orders_sum"] * 100, 1) if tot["orders_sum"] else None
-    return {"days": days, "totals": tot, "delta": delta, "shops": shops,
+    # account_id — только из авторизованного пользователя (строкой), чтобы потребитель сверил привязку; и при пустых данных
+    return {"account_id": str(user.account_id), "days": days, "totals": tot, "delta": delta, "shops": shops,
             "daily": sorted(by_day.values(), key=lambda r: r["day"])}
 
 
