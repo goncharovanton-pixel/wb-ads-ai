@@ -789,6 +789,8 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
         raise HTTPException(422, "Для рекламы Ozon нужны оба значения: Client ID и Client Secret. Или оставьте оба поля пустыми — рекламу можно подключить позже.")
     try:
         info = await ozon_client.SellerAPI(body.client_id, body.api_key).check()
+    except ozon_client.OzonNetworkError:
+        raise HTTPException(502, "Ozon не ответил или прислал непонятный ответ. Магазин не добавлен, повторите через минуту.")
     except ozon_client.OzonError as e:
         raise HTTPException(422, f"Ozon не принял Client-Id и API-ключ Seller API: {e}")
     perf, perf_error = None, None
@@ -796,7 +798,7 @@ async def add_ozon(body: OzonIn, user: Principal = Depends(owner), session: Asyn
         try:
             perf = await ozon_client.PerfAPI(body.perf_client_id, body.perf_secret).check()
         except ozon_client.OzonNetworkError:
-            perf_error = "Ozon не ответил на проверку ключа рекламы. Магазин добавлен, рекламу можно подключить позже в его настройках."
+            perf_error = "Ozon не ответил на проверку ключа рекламы или прислал непонятный ответ. Магазин добавлен, рекламу можно подключить позже в его настройках."
         except ozon_client.OzonError:  # реклама необязательна: из-за её ключа продажи не блокируем
             perf_error = "Ключ рекламы Ozon не принят. Магазин добавлен, рекламу можно подключить позже в его настройках."
     seller = Seller(name=body.name.strip() or "Магазин Ozon", platform="ozon", ext_id=body.client_id.strip(),

@@ -490,7 +490,7 @@ async def performance_put(seller_id: int, body: PerfIn, user: Principal = Depend
         ozon_client.PerfAPI._tokens.pop(api._key, None)  # проверяем ключ сейчас, а не по выданному раньше токену
         await api.check()
     except ozon_client.OzonNetworkError:
-        raise HTTPException(502, "Ozon не ответил. Ключ не сохранён, повторите через минуту.")
+        raise HTTPException(502, "Ozon не ответил или прислал непонятный ответ. Ключ не проверен и не сохранён, повторите через минуту.")
     except ozon_client.OzonError:
         raise HTTPException(422, "Ozon не принял Client ID и Client Secret рекламы. Продажи работают как раньше.")
     async with ozon_runner.PERF_LOCK:
@@ -524,7 +524,7 @@ async def ozon_key_put(seller_id: int, body: OzonKeyIn, user: Principal = Depend
     try:
         await ozon_client.SellerAPI(x.ext_id, body.api_key).check()
     except ozon_client.OzonNetworkError:
-        raise HTTPException(502, "Ozon не ответил. Ключ не сохранён, повторите через минуту.")
+        raise HTTPException(502, "Ozon не ответил или прислал непонятный ответ. Ключ не проверен и не сохранён, повторите через минуту.")
     except ozon_client.OzonError:
         raise HTTPException(422, "Ozon не принял ключ для этого Client ID. Прежний ключ сохранён.")
     x.token_enc, x.last_error = encrypt(body.api_key.strip()), None

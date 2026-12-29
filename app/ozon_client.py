@@ -25,7 +25,21 @@ class OzonError(Exception):
 
 
 class OzonNetworkError(OzonError):
-    """Ответ не получен: запрос мог и пройти (для записи исход неизвестен)."""
+    """Ответа нет или он непонятный (429, 5xx, не тот формат): ничего не подтверждено и не опровергнуто;
+    запрос мог и пройти (для записи исход неизвестен)."""
+
+
+def _status_error(r, text: str) -> OzonError:
+    """429, 5xx и перенаправление — не отказ: запрос по существу не рассмотрен."""
+    cls = OzonNetworkError if r.status_code == 429 or not 400 <= r.status_code < 500 else OzonError
+    return cls(text)
+
+
+def _json(r, path: str):
+    try:
+        return r.json()
+    except ValueError as e:  # страница прокси или оборванный JSON
+        raise OzonNetworkError(f"{path}: непонятный ответ Ozon") from e
 
 
 class SellerAPI:
@@ -50,14 +64,14 @@ class SellerAPI:
             if r.status_code == 429 and attempt < 3:
                 await asyncio.sleep(2 ** attempt * 2)
                 continue
-            if r.status_code >= 400:
+            if r.status_code >= 300:
                 try:
                     msg = r.json().get("message") or r.text[:300]
                 except Exception:
                     msg = r.text[:300]
-                raise OzonError(f"{path}: Ozon {r.status_code}: {msg}")
-            return r.json() if r.content else {}
-        raise OzonError(f"{path}: Ozon ограничил запросы")
+                raise _status_error(r, f"{path}: Ozon {r.status_code}: {msg}")
+            return _json(r, path) if r.content else {}
+        raise OzonNetworkError(f"{path}: Ozon ограничил запросы")
 
     async def postings(self, path: str, since: str, to: str) -> list[dict]:
         """Все отправления за период (UTC). Страницы по 100 (предел метода) и курсор; недочитанный список — ошибка."""
@@ -98,7 +112,10 @@ class SellerAPI:
     async def check(self) -> dict:
         """Проверка ключа: список товаров (1 шт.)."""
         data = await self.call("/v3/product/list", {"filter": {"visibility": "ALL"}, "limit": 1, "last_id": ""})
-        return {"products": (data.get("result") or {}).get("total")}
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+            raise OzonNetworkError("/v3/product/list: непонятный ответ Ozon")
+        return {"products": result.get("total")}
 
 
 class PerfAPI:
@@ -125,13 +142,15 @@ class PerfAPI:
             raise OzonNetworkError(f"Performance: Ozon не ответил ({type(e).__name__})") from e
         if r.status_code == 429 or r.status_code >= 500:  # это не отказ в ключе: ключ не проверен
             raise OzonNetworkError(f"Performance: Ozon временно недоступен ({r.status_code})")
-        if r.status_code >= 400:
+        if 400 <= r.status_code < 500:
             raise OzonError(f"Performance: ключ не принят ({r.status_code})")
         try:
             d = r.json()
-            token, ttl = str(d["access_token"]), int(d.get("expires_in") or 1800)
+            token, ttl = d["access_token"], int(d.get("expires_in") or 1800)
         except (ValueError, KeyError, TypeError) as e:
             raise OzonNetworkError("Performance: непонятный ответ Ozon") from e
+        if r.status_code != 200 or not isinstance(token, str) or not token.strip():  # не кэшируем «None» и пустоту
+            raise OzonNetworkError("Performance: непонятный ответ Ozon")
         PerfAPI._tokens[self._key] = (token, time.time() + ttl)
         return token
 
@@ -147,13 +166,18 @@ class PerfAPI:
             if r.status_code == 429 and attempt < 3:
                 await asyncio.sleep(2 ** attempt * 3)
                 continue
-            if r.status_code >= 400:
-                raise OzonError(f"{path}: Ozon {r.status_code}: {r.text[:300]}")
+            if r.status_code >= 300:
+                # ключ отвергают только 401/403: прочее (404, 400 и т. п.) его не проверяет
+                cls = OzonError if r.status_code in (401, 403) else OzonNetworkError
+                raise cls(f"{path}: Ozon {r.status_code}: {r.text[:300]}")
             ctype = r.headers.get("content-type", "")
-            return r.json() if "json" in ctype else r.content
-        raise OzonError(f"{path}: Ozon ограничил запросы")
+            return _json(r, path) if "json" in ctype else r.content
+        raise OzonNetworkError(f"{path}: Ozon ограничил запросы")
 
     async def check(self) -> dict:
+        """Проверка ключа: список кампаний. Пустой список — ответ; всё, что не список кампаний с id, — нет."""
         data = await self.call("/api/client/campaign")
         rows = data.get("list") if isinstance(data, dict) else None
-        return {"campaigns": len(rows or [])}
+        if not isinstance(rows, list) or not all(isinstance(x, dict) and str(x.get("id") or "").strip() for x in rows):
+            raise OzonNetworkError("/api/client/campaign: непонятный ответ Ozon")
+        return {"campaigns": len(rows)}
