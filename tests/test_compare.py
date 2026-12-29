@@ -298,3 +298,34 @@ def test_item_isolation_of_spp():
 def test_home_links_to_compare_one_click():
     js = open("app/static/cabinet.js", encoding="utf-8").read()
     assert js.count('href="/compare"') >= 2     # главная и боковое меню
+
+
+# --- доля покрытого спроса: 0..1, округление вверх не даёт >100 % (#279) ---
+def _ev(price=6000, cost=150, buyout=85, orders=1, budget=100_000, horizon=30, scheme="fbw", **kw):
+    common = {**COMMON, "scheme": scheme, "buyout": buyout, "orders_per_day": orders, "commission": 20, **kw}
+    return compare.evaluate(common, item("T", price, cost), budget, horizon, 0, {})
+
+
+def test_demand_share_fractional_buyouts_capped():
+    r = _ev(orders=1, horizon=30, buyout=85)        # 30 заказов × 0,85 = 25,5 выкупа
+    assert r["units_needed"] == 26 and r["units"] == 26   # штуки не искажаем
+    assert r["demand_share_covered"] == 1.0
+
+
+def test_demand_share_full_and_zero_buyout():
+    assert _ev(buyout=100)["demand_share_covered"] == 1.0
+    r = _ev(buyout=0)
+    assert r.get("demand_share_covered") is None or 0 <= r["demand_share_covered"] <= 1
+
+
+def test_demand_share_budget_limited():
+    r = _ev(budget=3000)
+    assert r["limited"] == "money" and 0 < r["demand_share_covered"] < 1
+
+
+def test_demand_share_never_above_one_for_many_items():
+    items = [item(f"T{i}", 6000 + i * 100, 150) for i in range(5)]
+    r = run(items, common={"scheme": "fbw", "buyout": 85, "orders_per_day": 1})
+    for x in r["items"] if "items" in r else r.get("results", []):
+        if x.get("demand_share_covered") is not None:
+            assert 0 <= x["demand_share_covered"] <= 1

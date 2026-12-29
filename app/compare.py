@@ -199,7 +199,8 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
     afford = math.floor(budget / inv_unit) if inv_unit > 0 else units_need
     units = min(units_need, afford)
     limited = "money" if afford < units_need else None
-    sold_share = units / buyouts_h if buyouts_h else 0
+    # доля спроса: units_need округлён вверх, поэтому units/buyouts_h может быть >1 — ограничиваем 0..1
+    sold_share = min(1.0, max(0.0, units / buyouts_h)) if buyouts_h else 0
     month_orders = math.ceil(q * DAYS_MONTH)
     month_buyouts = min(month_orders * b, units * DAYS_MONTH / horizon_days) if horizon_days else 0
     month_profit = p * month_buyouts
