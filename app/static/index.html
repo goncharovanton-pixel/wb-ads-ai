@@ -58,7 +58,8 @@
   /* плитки показателей */
   .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
   .tile { border:1px solid var(--line); border-radius:12px; padding:12px 14px; background:#fff; }
-  .tile span { display:block; font-size:12.5px; color:var(--mute); }
+  .tile > span { display:block; font-size:12.5px; color:var(--mute); }
+  .tile b .chip { display:inline-block; font-size:12px; }
   .tile b { display:block; font-size:21px; font-weight:650; letter-spacing:-.01em; font-variant-numeric:tabular-nums; margin-top:2px; }
   i.dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:8px; vertical-align:0; }
   .kgroup { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint); font-weight:600; margin:18px 0 8px; }
@@ -538,7 +539,7 @@ async function busy(btn, fn) {
 }
 const tile = (label, value) => `<div class="tile"><b>${value}</b><span>${label}</span></div>`;
 // неподтверждённое — не ноль: «—», если не известно ничего, «≥», если пришла только часть
-const todaySpend = (v, partial) => v == null ? "—" : (partial ? '<span title="WB прислал не всё">≥ ' + num(v) + "</span>" : num(v));
+const todaySpend = (v, partial) => v == null ? '<span title="Расход за сегодня неизвестен">—</span>' : (partial ? '<span title="Расход не подтверждён: WB прислал не всё или данные старше часа. Это нижняя оценка">≥ ' + num(v) + ' <span class="chip warn">не подтверждён</span></span>' : num(v));
 function totalsTiles(t, budget) {
   return `<div class="tiles">${tile("Показы", num(t.views))}${tile("Клики", num(t.clicks))}${tile("CTR, %", num(t.ctr, 2))}
     ${tile("CPC, ₽", num(t.cpc, 2))}${tile("Заказы", num(t.orders))}${tile("Расход, ₽", num(t.spend))}${tile("ДРР, %", num(t.drr, 1))}
@@ -1543,8 +1544,8 @@ async function viewProduct(id, nm) {
   });
   const pace = p.pace ? (() => {
     const g = p.pace, behind = g.spent < g.plan * 0.85, ahead = g.spent > g.plan * 1.1;
-    return `<p style="font-size:13px;margin:8px 0 0"><b>Темп бюджета:</b> потрачено ${num(g.spent)} из ${num(g.budget)} ₽, по плану к этому часу ${num(g.plan)} ₽
-      <span class="chip ${behind || ahead ? "warn" : ""}">${behind ? "отстаёт от плана" : ahead ? "обгоняет план" : "по плану"}</span>
+    return `<p style="font-size:13px;margin:8px 0 0"><b>Темп бюджета:</b> потрачено ${todaySpend(g.spent, g.partial)} из ${num(g.budget)} ₽, по плану к этому часу ${num(g.plan)} ₽
+      ${g.partial && !ahead ? "" : `<span class="chip ${behind || ahead ? "warn" : ""}">${behind ? "отстаёт от плана" : ahead ? "обгоняет план" : "по плану"}</span>`}
       <span class="mute">Сутки и план — по Москве. Ставка растёт, когда расход отстаёт, но не выше расчётной по экономике товара.</span></p>`;
   })() : "";
   const foreign = p.external_bids_24h ? `<p class="chip warn" style="display:block;border-radius:8px;padding:8px 10px;margin-top:10px;font-size:13px">

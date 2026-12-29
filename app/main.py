@@ -593,14 +593,25 @@ def _campaigns(items) -> dict:
             "advert_id": it.advert_id, "name": it.name, "status": it.status,
             "bid_type": it.bid_type, "payment_type": it.payment_type,
             "views": it.views, "clicks": it.clicks, "orders": it.orders, "spend": it.spend,
-            "revenue": it.revenue, "placements": [], "partial": bool(it.stats_partial),
+            "revenue": it.revenue, "placements": [], "partial": False,
             # вчерашнее и неприсланное — неизвестно, а не ноль
             "spend_today": it.spend_today if it.spend_day == today else None})
+        camp["partial"] = camp["partial"] or bool(it.stats_partial) or dayspend.unconfirmed(it, today)
         camp["placements"].append({"placement": it.placement, "bid": it.bid, "min_bid": it.min_bid,
                                    "zone": None if it.z_views is None else {
                                        "views": it.z_views, "clicks": it.z_clicks,
                                        "orders": it.z_orders, "spend": it.z_spend}})
     return out
+
+
+def _item_row(it) -> dict:
+    """Строка кампании наружу (API и ИИ): вчерашний расход не выдаётся за сегодняшний, неподтверждённый помечен."""
+    today = runner.msk_now().date().isoformat()
+    d = as_dict(it)
+    if it.spend_day != today:
+        d["spend_today"] = None
+    d["spend_today_partial"] = bool(it.stats_partial) or dayspend.unconfirmed(it, today)
+    return d
 
 
 def _spend_today(camps) -> tuple:
@@ -1425,7 +1436,7 @@ async def items(seller_id: int, session: AsyncSession = Depends(get_session)):
                                   .order_by(Item.spend.desc()))).all()
     out = []
     for it in rows:
-        d = as_dict(it)
+        d = _item_row(it)
         d["ctr"] = round(it.clicks / it.views * 100, 2) if it.views else None
         d["drr"] = round(it.spend / it.revenue * 100, 1) if it.revenue else None
         out.append(d)
@@ -1439,11 +1450,14 @@ async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_sessio
     """Кампании с остатком бюджета (живой запрос к WB), правила пополнения, деньги на счёте и журнал."""
     seller = wb_only(await seller_or_404(seller_id, session))
     camps: dict[int, dict] = {}
+    today, counted = runner.msk_now().date().isoformat(), set()
     for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
         c = camps.setdefault(int(it.advert_id), {"advert_id": int(it.advert_id), "name": it.name, "status": it.status,
                                                  "spend_today": None, "partial": False, "nm_ids": []})
-        c["partial"] = c["partial"] or bool(it.stats_partial)
-        if it.spend_day == runner.msk_now().date().isoformat() and it.spend_today is not None:
+        c["partial"] = c["partial"] or bool(it.stats_partial) or dayspend.unconfirmed(it, today)
+        # зоны одной кампании делят одну статистику: расход товара считаем один раз
+        if it.spend_day == today and it.spend_today is not None and (it.advert_id, it.nm_id) not in counted:
+            counted.add((it.advert_id, it.nm_id))
             c["spend_today"] = (c["spend_today"] or 0) + it.spend_today
         if it.nm_id not in c["nm_ids"]:
             c["nm_ids"].append(it.nm_id)
@@ -2953,7 +2967,7 @@ async def reject(decision_id: int, session: AsyncSession = Depends(get_session))
 async def advice(seller_id: int, user: Principal = Depends(auth), session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     rule = as_dict(await runner.get_rule(session, seller_id))
-    its = [as_dict(i) for i in (await session.scalars(
+    its = [_item_row(i) for i in (await session.scalars(
         select(Item).where(Item.seller_id == seller_id).order_by(Item.spend.desc()))).all()]
     decs = [as_dict(d) for d in (await session.scalars(
         select(Decision).where(Decision.seller_id == seller_id, Decision.status == "proposed"))).all()]

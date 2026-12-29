@@ -53,9 +53,13 @@ async def campaign_status(session, seller_id: int) -> dict[int, int]:
 
 
 async def unconfirmed_adverts(session, seller_id: int) -> set[int]:
-    """Кампании, чью статистику WB не прислал в последнем ответе: не пополняем и без заданных лимитов."""
-    return {int(a) for a in (await session.scalars(select(Item.advert_id).where(
-        Item.seller_id == seller_id, Item.stats_partial.is_(True)))).all()}
+    """Кампании без подтверждённого расхода (не прислан, просрочен, прошлых суток): не пополняем
+    и без заданных лимитов."""
+    from . import dayspend
+    from .runner import msk_now
+    today = msk_now().date().isoformat()
+    items = (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all()
+    return {int(i.advert_id) for i in items if i.stats_partial or dayspend.unconfirmed(i, today)}
 
 
 async def over_limit_adverts(session, seller_id: int) -> set[int]:

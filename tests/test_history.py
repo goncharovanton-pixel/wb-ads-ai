@@ -194,7 +194,8 @@ def test_stale_bid_is_never_raised(maker):
             s.add(Product(seller_id=x.id, nm_id=1, margin=900, buyout_pct=100))
             s.add(Item(seller_id=x.id, advert_id=1, nm_id=1, placement="combined", status=9, bid=200, min_bid=100, views=10000,
                        clicks=300, orders=30, spend=2000, revenue=60000,
-                       bid_at=datetime.now(timezone.utc) - timedelta(hours=age_h)))
+                       bid_at=datetime.now(timezone.utc) - timedelta(hours=age_h),
+                       spend_today=0.0, spend_day=runner.msk_now().date().isoformat(), spend_at=datetime.now(timezone.utc)))
             await s.commit()
             await runner.decide_seller(s, x)
             return [(d.old_bid, d.new_bid) for d in (await s.scalars(select(Decision).where(Decision.seller_id == x.id))).all()]

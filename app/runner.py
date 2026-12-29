@@ -251,7 +251,7 @@ async def apply_decision(session, seller: Seller, d: Decision, source: str = "us
     if d.new_bid > it.bid:
         ds = dayspend.day_spend((await session.scalars(select(Item).where(Item.seller_id == seller.id))).all(),
                                 msk_now().date().isoformat())
-        why = ds.blocks_raise(d.nm_id, prod.daily_budget if prod else None, seller.daily_cap)
+        why = ds.blocks_raise(d.nm_id, seller.daily_cap)
         if why:
             d.status, d.error = "rejected", f"Отказ финальной проверки: не повышаем — {why}"[:500]
             return
@@ -382,7 +382,7 @@ async def decide_seller(session, seller: Seller) -> int:
                     res = dataclasses.replace(res, reason=f"{res.reason} ({ds.lag_note()})")
         else:
             res = econ
-        if res.new_bid is not None and res.new_bid > it.bid and ds.blocks_raise(it.nm_id, budget, seller.daily_cap):
+        if res.new_bid is not None and res.new_bid > it.bid and ds.blocks_raise(it.nm_id, seller.daily_cap):
             continue  # без подтверждённых данных не повышаем
         if res.new_bid is not None and res.new_bid > it.bid and it.bid_at is not None \
                 and now() - _aware(it.bid_at) > timedelta(hours=BID_STALE_H):
@@ -668,9 +668,10 @@ async def _resume_capped(session, seller: Seller, client, today: str) -> str:
             cp.updated_at = now()
             await session.commit()
             continue
-        if await session.scalar(select(Item.id).where(Item.seller_id == seller.id, Item.advert_id == cp.advert_id,
-                                                      Item.stats_partial.is_(True)).limit(1)):
-            continue  # WB не подтвердил расход кампании — не запускаем
+        camp = (await session.scalars(select(Item).where(Item.seller_id == seller.id,
+                                                         Item.advert_id == cp.advert_id))).all()
+        if any(i.stats_partial or dayspend.unconfirmed(i, today) for i in camp):
+            continue  # расход кампании не подтверждён (не прислан, просрочен, прошлых суток) — не запускаем
         spent = await cabinet_spend(session, seller.id)
         if seller.daily_cap and (spent is None or spent >= seller.daily_cap):
             continue  # потолок на сегодня уже достигнут или расход неизвестен — ждём

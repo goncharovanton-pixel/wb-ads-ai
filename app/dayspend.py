@@ -6,14 +6,16 @@
   зоны не суммируются повторно;
 - расход «за сегодня» годится только если он получен в те же сутки МСК (`spend_day`); вчерашнее значение —
   неизвестный расход, а не ноль;
-- задержку статистики WB показываем честно: возраст самого старого значения.
+- задержку статистики WB показываем честно: возраст самого старого значения;
+- подтверждённость расхода решается одним правилом `unconfirmed` — для ставок, пополнений, запуска, экранов и
+  отчётов: у кампании, которая может тратить, значение нужно за эти сутки, из последнего ответа и не старше часа.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
 LIVE_STATUSES = (9, 11)  # активна, пауза: только они могут тратить сегодня
-STALE_MIN = 60  # старше этого возраста (мин) расход помечаем как отстающий
+STALE_MIN = 60  # старше этого возраста (мин) расход не подтверждён: только нижняя граница
 
 
 @dataclass
@@ -35,11 +37,11 @@ class DaySpend:
     def lagging(self) -> bool:
         return self.lag_min is not None and self.lag_min > STALE_MIN
 
-    def blocks_raise(self, nm: int, budget, cap) -> str:
+    def blocks_raise(self, nm: int, cap) -> str:
         """Почему ставку товара нельзя повышать (пустая строка — можно)."""
         if nm in self.partial_nm:
             return "WB не прислал статистику кампании в последнем ответе"
-        if budget and nm in self.doubt_nm:
+        if nm in self.doubt_nm:  # и без лимитов: по неизвестному расходу ставку не поднимаем
             return "расход товара за сутки не подтверждён"
         if cap and self.doubt:
             return "расход кабинета за сутки не подтверждён"
@@ -59,6 +61,16 @@ def _age_min(at, t_now: datetime) -> Optional[float]:
     return max(0.0, (t_now - at).total_seconds() / 60)
 
 
+def unconfirmed(it, today: str, t_now: Optional[datetime] = None) -> bool:
+    """Расход (кампания, товар) за сутки нельзя считать точным. Завершённая кампания сегодня уже не тратит."""
+    if getattr(it, "status", 9) not in LIVE_STATUSES:
+        return False
+    if it.spend_today is None or getattr(it, "spend_day", None) != today or getattr(it, "stats_partial", False):
+        return True
+    age = _age_min(getattr(it, "spend_at", None), t_now or datetime.now(timezone.utc))
+    return age is None or age > STALE_MIN  # без времени получения свежесть не доказана
+
+
 def day_spend(items, today: str, t_now: Optional[datetime] = None) -> DaySpend:
     """items — строки Item кабинета любых статусов; today — YYYY-MM-DD по Москве."""
     t_now = t_now or datetime.now(timezone.utc)
@@ -74,11 +86,11 @@ def day_spend(items, today: str, t_now: Optional[datetime] = None) -> DaySpend:
             continue  # завершённая/отклонённая кампания сегодня не тратит
         if live and getattr(it, "stats_partial", False):
             out.partial_nm.add(it.nm_id)
+        if unconfirmed(it, today, t_now):
             out.doubt_nm.add(it.nm_id)
         if not fresh:
             out.unknown_nm.add(it.nm_id)
             out.cabinet_unknown = True
-            out.doubt_nm.add(it.nm_id)
             out.by_nm.setdefault(it.nm_id, 0.0)
             continue
         out.by_nm[it.nm_id] = out.by_nm.get(it.nm_id, 0.0) + (it.spend_today or 0.0)
@@ -86,8 +98,6 @@ def day_spend(items, today: str, t_now: Optional[datetime] = None) -> DaySpend:
         age = _age_min(getattr(it, "spend_at", None), t_now)
         if age is not None and (out.lag_min is None or age > out.lag_min):
             out.lag_min = age
-        if live and age is not None and age > STALE_MIN:
-            out.doubt_nm.add(it.nm_id)
     return out
 
 

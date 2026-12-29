@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select
 
-from . import coverage, parsing, sales
+from . import coverage, dayspend, parsing, sales
 from .crypto import decrypt
 from .models import AppSetting, FunnelDay, Item, Product, RegionDay, SaleDay, Seller, Stock
 from .runner import msk_now
@@ -154,7 +154,7 @@ async def get_digest(session, seller_id: int) -> dict:
     # расход на рекламу в сводке подтверждён, только если источник отвечает и кампании пришли все
     partial = await session.scalar(select(Item.id).where(Item.seller_id == seller_id, Item.stats_partial.is_(True)).limit(1))
     failed = ((await coverage.states(session, seller_id)).get("ads") or {}).get("error")
-    unknown = await session.scalar(select(Item.id).where(
-        Item.seller_id == seller_id, Item.status.in_((9, 11)), Item.spend_today.is_(None)).limit(1))
-    out["ads_complete"] = platform != "ozon" and not (partial or failed or unknown)
+    stored = (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all()
+    doubt = dayspend.day_spend(stored, today.isoformat()).doubt  # неизвестен, просрочен или прошлых суток
+    out["ads_complete"] = platform != "ozon" and not (partial or failed or doubt)
     return out
