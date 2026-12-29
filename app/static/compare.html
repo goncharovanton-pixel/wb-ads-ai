@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Сравнить товары — WB Ads AI</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#191919;--mute:#666;--line:#e7e8eb;--ok:#006c10;--okbg:#e7f6ea;--bad:#c0302f;--badbg:#fdecec;--warn:#8a5a00;--warnbg:#fff4dc;--acc:#4b3bd6}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:1280px;margin:0 auto;padding:12px}h1{font-size:22px;margin:6px 0}h2{font-size:17px;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0}
+label{display:grid;gap:3px;font-size:12.5px;color:var(--mute)}input,select{font:inherit;color:var(--ink);padding:9px;border:1px solid #cfd2d8;border-radius:8px;min-height:44px;width:100%}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+button{font:inherit;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}button.ghost{background:#fff;color:var(--acc)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.mute{color:var(--mute)}.sub{color:var(--mute);font-size:13px;margin:0 0 8px}
+.cands{display:grid;gap:12px}.cand{border:1px solid var(--line);border-radius:10px;padding:10px}
+.res{display:grid;gap:12px}@media(min-width:900px){.res{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}.cands{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}}
+.card{border:1px solid var(--line);border-radius:10px;padding:12px}.card.lead{border-color:var(--ok);box-shadow:0 0 0 2px var(--okbg)}
+.chip{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;background:#eee}.chip.ok{background:var(--okbg);color:var(--ok)}.chip.bad{background:var(--badbg);color:var(--bad)}.chip.warn{background:var(--warnbg);color:var(--warn)}
+.big{font-size:22px;font-weight:650}.kv{display:flex;justify-content:space-between;gap:8px;font-size:14px;padding:2px 0}
+details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--acc)}pre{white-space:pre-wrap;font:12.5px/1.4 ui-monospace,monospace;margin:4px 0}
+.verdict{padding:12px;border-radius:10px;font-weight:600}.verdict.leader{background:var(--okbg);color:var(--ok)}.verdict.all_loss{background:var(--badbg);color:var(--bad)}.verdict.incomplete{background:var(--warnbg);color:var(--warn)}
+</style></head><body><main>
+<div class="row" style="justify-content:space-between"><h1>Сравнить товары до закупки</h1><a href="/">← На главную</a></div>
+<p class="sub">Только расчёт: магазин и карточка на площадке не создаются. Заказы в день — ваш прогноз, не факт. Каждый товар считается отдельно при одном бюджете (это варианты на выбор).</p>
+<div id="login" hidden><section>Нужно войти в панель: <a href="/">открыть панель</a>, затем вернитесь сюда.</section></div>
+<div id="app" hidden>
+<section><h2>Подборка</h2><div class="row"><select id="sets" style="max-width:320px"></select><button class="ghost" id="open">Открыть</button><button class="ghost" id="new">Новая</button><button class="ghost" id="dup">Дублировать</button><button class="ghost" id="del">Удалить</button></div>
+<div class="g" style="margin-top:10px"><label>Название<input id="name" value="Новая подборка"></label><label>Кабинет<select id="seller"></select></label></div></section>
+<section><h2>Общие настройки</h2><p class="sub">Подходят всем товарам; у товара можно переопределить. Пустое поле значит «не задано» — ноль мы не подставляем.</p><div class="g" id="common"></div></section>
+<section><h2>Кандидаты</h2><div class="cands" id="cands"></div><div class="row" style="margin-top:10px"><button class="ghost" id="add">+ Товар (без артикула)</button></div></section>
+<section><h2>Сценарий стресса</h2><div class="g"><label>Снижение цены, %<input id="s_price" type="number" value="10"></label><label>Снижение выкупа, п.п.<input id="s_buy" type="number" value="10"></label><label>Рост расходов, %<input id="s_cost" type="number" value="10"></label></div></section>
+<div class="row"><button id="calc">Рассчитать</button><button class="ghost" id="save">Сохранить подборку</button><span id="msg" class="mute"></span></div>
+<section id="out" hidden></section>
+</div></main>
+<script>
+const $=(s)=>document.querySelector(s);const esc=(v)=>String(v??"").replace(/[&<>"]/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let token="";try{token=localStorage.getItem("wbads_token")||""}catch(e){}
+const api=async(m,u,b)=>{const r=await fetch("/api"+u,{method:m,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined});if(r.status===401){$("#app").hidden=true;$("#login").hidden=false;throw new Error("401")}const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||r.status);return j};
+const COMMON=[["budget","Бюджет на закупку","number"],["horizon_days","Горизонт закупки, дн.","number"],["target","Цель по прибыли в месяц","number"],
+["country","Страна кабинета","select:RU=Россия,BY=Беларусь"],["currency","Валюта расчёта","select:RUB=RUB,BYN=BYN"],["tariff_currency","Валюта тарифа","select:RUB=RUB,BYN=BYN"],
+["fx_rate","Курс тариф→расчёт","number"],["fx_date","Дата курса","date"],["fx_source","Источник курса","text"],
+["scheme","Склад","select:fbw=Склад WB (FBW/FBO),fbs=Свой склад (FBS)"],["tax_rate","Налог, %","number"],["tax_base","База налога (допущение)","select:revenue=Цена продавца,buyer=Цена покупателя после СПП,manual=Сумма вручную,profit=Прибыль"],["tax_base_amount","База налога на 1 выкуп, ₽ (для «вручную»)","number"],
+["buyout","Выкуп, %","number"],["orders_per_day","Заказов в день (прогноз)","number"],["turnover_days","Оборачиваемость, дн.","number"],["ads","Реклама, ₽ на отправку","number"],["ads_pct","или реклама, % цены","number"],
+["commission","Комиссия, %","number"],["delivery_fwd","Доставка до покупателя, ₽","number"],["reverse","Обратная доставка за невыкуп, ₽","number"],["acceptance","Приёмка FBW, ₽/шт","number"],["storage_per_day","Хранение FBW, ₽/шт в день","number"],["fbs_handling","Сборка и отгрузка FBS, ₽","number"],["pack","Упаковка, ₽","number"],["other","Прочие расходы, ₽/шт","number"],["price_mode","Что фиксируем","select:seller=Цену продавца,buyer=Цену покупателя на витрине"],["spp","СПП (скидка WB), % — пусто = неизвестна, 0 = нет","number"],["buyer_price","Цена покупателя, ₽ (для режима «покупателя»)","number"]];
+const ITEM=[["name","Название","text"],["subject","Предмет/категория","text"],["price","Цена продавца, ₽","number"],["cost","Себестоимость, ₽","number"],["scheme","Склад","select:=как в общих,fbw=Склад WB (FBW),fbs=Свой склад (FBS)"],
+["l","Длина, см","number"],["w","Ширина, см","number"],["h","Высота, см","number"],["weight","Вес, кг","number"],["commission","Комиссия, %","number"],["delivery_fwd","Доставка, ₽","number"],["buyout","Выкуп, %","number"],["orders_per_day","Заказов/день","number"],["ads","Реклама, ₽/отпр.","number"],["pack","Упаковка, ₽","number"],["other","Прочие, ₽","number"],["spp","СПП товара, %","number"],["buyer_price","Цена покупателя, ₽","number"],["tax_base_amount","База налога, ₽ (вручную)","number"]];
+const field=(id,[k,l,t],v)=>{let h;if(t.startsWith("select:"))h=`<select data-k="${k}">${t.slice(7).split(",").map((o)=>{const[a,b]=o.split("=");return`<option value="${a}"${String(v??"")===a?" selected":""}>${esc(b)}</option>`}).join("")}</select>`;else h=`<input data-k="${k}" type="${t}" step="any" value="${esc(v)}">`;return`<label>${l}${h}</label>`};
+const read=(root)=>{const o={};root.querySelectorAll("[data-k]").forEach((e)=>{if(e.value!=="")o[e.dataset.k]=e.type==="number"?Number(e.value):e.value});return o};
+let cur=null,items=[];
+function drawCommon(v={}){$("#common").innerHTML=COMMON.map((f)=>field("c",f,v[f[0]]??(f[0]==="horizon_days"?30:f[0]==="scheme"?"fbs":f[0]==="currency"||f[0]==="tariff_currency"?"RUB":f[0]==="country"?"RU":f[0]==="tax_base"?"revenue":""))).join("")}
+function drawCands(){$("#cands").innerHTML=items.map((it,i)=>`<div class="cand" data-i="${i}"><div class="g">${ITEM.map((f)=>field("i",f,it[f[0]])).join("")}</div><div class="row" style="margin-top:8px"><button class="ghost" data-act="copy">Дублировать</button><button class="ghost" data-act="rm">Удалить</button></div></div>`).join("")}
+function collect(){items=[...document.querySelectorAll(".cand")].map((c)=>read(c));const all=read($("#common"));const{budget,horizon_days,target,fx_rate,fx_date,fx_source,...common}=all;
+return{common,items,budget,horizon_days,target,stress:{price_drop:Number($("#s_price").value),buyout_drop:Number($("#s_buy").value),cost_growth:Number($("#s_cost").value)},fx:fx_rate?{rate:fx_rate,date:fx_date,source:fx_source}:null,_all:all}}
+const m=(v)=>v==null?"—":Math.round(v).toLocaleString("ru-RU");
+const m2=(v)=>v==null?"—":Number(v).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2});
+function taxBlock(t){if(!t)return"";
+if(t.kind==="profit")return`<div class="kv"><span>База налога (допущение)</span><b>прибыль, ${t.rate} %</b></div><div class="kv"><span>Налог на выкуп</span><b>${m2(t.amount)} ₽</b></div><div class="mute">${esc(t.note)}</div>`;
+const v=t.variants?`<div class="chip warn" style="display:block;border-radius:8px;margin:4px 0">Разные базы налога — суммы не взаимозаменяемы:${t.variants.map((a)=>`<div>${esc(a.label)} ${m2(a.base)} ₽ → налог ${m2(a.tax)} ₽</div>`).join("")}</div>`:"";
+return`<div class="kv"><span>База налога (допущение): ${esc(t.label)}</span><b>${m2(t.base)} ₽</b></div><div class="kv"><span>Налог ${t.rate} % на выкуп</span><b>${m2(t.amount)} ₽</b></div>${v}<div class="mute">${esc(t.note)}</div>`}
+function draw(r){const o=$("#out");o.hidden=false;if(r.error){o.innerHTML=`<div class="verdict all_loss">${esc(r.error)}</div>`;return}
+o.innerHTML=`<h2>Результат</h2><div class="verdict ${r.verdict.kind}">${esc(r.verdict.text)}</div>${(r.notes||[]).map((n)=>`<p class="chip warn">${esc(n)}</p>`).join("")}<p class="sub">Сортировка: прибыль в пределах бюджета, сначала устойчивые к стрессу. ${esc(r.note)}</p><div class="res">`+r.items.map((x)=>{
+if(x.status==="no_data")return`<div class="card"><b>${esc(x.name)}</b> <span class="chip warn">нет данных</span><p>Не хватает: ${esc((x.missing||[]).join(", "))}. Рекомендацию не даём.</p></div>`;
+const lead=x.rank===1&&r.verdict.kind==="leader";const ch=x.status==="loss"?'<span class="chip bad">убыточен</span>':x.stable?'<span class="chip ok">устойчив</span>':'<span class="chip warn">не выдержит стресс</span>';
+const rv=x.reverse&&x.reverse.enabled?`<div class="kv"><span>Допустимая закупка (с бюджетом)</span><b>${m2(x.reverse.max_cost)}</b></div>${x.reverse.max_cost_note?`<div class="muted">${x.reverse.max_cost_note}</div>`:""}<div class="kv muted"><span>Теоретический предел без бюджета</span><b>${m2(x.reverse.max_cost_no_budget)}</b></div><div class="kv"><span>Заказов/день для цели</span><b>${x.reverse.orders_per_day??"—"}</b></div>${x.reverse.enough_money===false?"<div class='chip warn'>Денег не хватает</div>":""}${x.reverse.enough_demand===false?"<div class='chip warn'>Прогнозного спроса не хватает</div>":""}`:"";
+return`<div class="card${lead?" lead":""}"><div class="row" style="justify-content:space-between"><b>${x.rank?x.rank+". ":""}${esc(x.name)}</b>${ch}</div><div class="mute">${x.scheme==="fbw"?"Склад WB (FBW/FBO)":"Свой склад (FBS)"}</div>
+<div class="kv"><span>Цена продавца (выручка — допущение)</span><b>${m(x.seller_price)}</b></div><div class="kv"><span>СПП</span><b>${x.spp&&x.spp.spp_known?x.spp.spp+" %":"неизвестна"}</b></div><div class="kv"><span>Цена покупателя ≈</span><b>${x.buyer_price==null?"не обещаем":m(x.buyer_price)}</b></div><div class="mute">Без Кошелька WB и личных условий; с чеком может не совпасть.</div>${taxBlock(x.tax)}
+<div class="big">${m(x.month_profit)} ₽/мес</div>${x.profit_per_buyout==null?"":`<div class="kv"><span>Прибыль на выкуп</span><b>${m(x.profit_per_buyout)}</b></div><div class="kv"><span>Маржа</span><b>${(x.margin*100).toFixed(1)}%</b></div><div class="kv"><span>Отдача на вложенное, мес</span><b>${x.roi_month==null?"—":(x.roi_month*100).toFixed(0)+"%"}</b></div><div class="kv"><span>Закупка</span><b>${x.units} шт · ${m(x.invested)}</b></div><div class="kv"><span>Срок возврата</span><b>${x.payback_days==null?"—":Math.round(x.payback_days)+" дн."}</b></div><div class="kv"><span>Безубыточная цена</span><b>${m2(x.breakeven_price)}</b></div><div class="kv"><span>Предел рекламы, ₽/отпр.</span><b>${m2(x.ads_limit)}</b></div><div class="kv"><span>При стрессе</span><b>${m(x.stress_profit)} ₽</b></div>`}
+${rv}${(x.warnings||[]).map((w)=>`<div class="chip warn" style="margin:3px 0">${esc(w)}</div>`).join("")}
+<details><summary>Расчёт и допущения</summary><pre>${esc((x.formulas||[]).join("\n"))}</pre><ul>${(x.assumptions||[]).map((a)=>`<li>${esc(a)}</li>`).join("")}</ul></details></div>`}).join("")+"</div>"}
+async function calc(){const c=collect();$("#msg").textContent="Считаем…";try{draw(await api("POST","/compare/calc",{common:c.common,items:c.items,budget:c.budget,horizon_days:c.horizon_days,target:c.target,stress:c.stress,fx:c.fx}));$("#msg").textContent=""}catch(e){$("#msg").textContent=e.message}}
+const payload=()=>{const c=collect();return{name:$("#name").value||"Подборка",seller_id:Number($("#seller").value)||null,data:{common:c._all,items:c.items,stress:c.stress}}};
+async function sets(sel){const l=await api("GET","/compare/sets");$("#sets").innerHTML='<option value="">— выберите —</option>'+l.map((s)=>`<option value="${s.id}"${s.id===sel?" selected":""}>${esc(s.name)} (${s.items})</option>`).join("")}
+async function load(id){const s=await api("GET","/compare/sets/"+id);cur=s.id;$("#name").value=s.name;$("#seller").value=s.seller_id||"";drawCommon(s.data.common||{});items=s.data.items||[];drawCands();const st=s.data.stress||{};if(st.price_drop!=null){$("#s_price").value=st.price_drop;$("#s_buy").value=st.buyout_drop;$("#s_cost").value=st.cost_growth}}
+async function start(){if(!token){$("#login").hidden=false;return}try{const sl=await api("GET","/sellers");$("#seller").innerHTML='<option value="">— без привязки —</option>'+sl.map((s)=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");$("#app").hidden=false;drawCommon();items=[{name:"Товар 1"},{name:"Товар 2"},{name:"Товар 3"}];drawCands();await sets()}catch(e){}}
+document.addEventListener("click",async(e)=>{const b=e.target.closest("button");if(!b)return;try{
+if(b.dataset.act){const i=Number(b.closest(".cand").dataset.i);collect();if(b.dataset.act==="rm")items.splice(i,1);else items.splice(i+1,0,{...items[i],name:(items[i].name||"Товар")+" (копия)"});drawCands()}
+else if(b.id==="add"){collect();items.push({name:"Товар "+(items.length+1)});drawCands()}
+else if(b.id==="calc")await calc();
+else if(b.id==="save"){const s=cur?await api("PUT","/compare/sets/"+cur,payload()):await api("POST","/compare/sets",payload());cur=s.id;await sets(cur);$("#msg").textContent="Сохранено"}
+else if(b.id==="open"&&$("#sets").value)await load($("#sets").value);
+else if(b.id==="new"){cur=null;$("#name").value="Новая подборка";drawCommon();items=[{name:"Товар 1"},{name:"Товар 2"},{name:"Товар 3"}];drawCands()}
+else if(b.id==="dup"&&cur){const s=await api("POST","/compare/sets/"+cur+"/duplicate");await sets(s.id);await load(s.id)}
+else if(b.id==="del"&&cur&&confirm("Удалить подборку?")){await api("DELETE","/compare/sets/"+cur);cur=null;await sets()}
+}catch(err){$("#msg").textContent=err.message}});
+start();
+</script></body></html>

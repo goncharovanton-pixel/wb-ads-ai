@@ -32,6 +32,7 @@
   .app { margin-left:232px; min-height:100vh; }
   header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:12px 28px; background:rgba(244,245,247,.9);
     backdrop-filter:blur(8px); position:sticky; top:0; z-index:5; border-bottom:1px solid var(--line); }
+  header .tool { font-size:13px; display:inline-flex; align-items:center; min-height:44px; }
   header .logo { font-weight:700; font-size:16px; color:var(--ink); margin-right:auto; }
   main { max-width:1320px; margin:0 auto; padding:22px 28px 48px; display:grid; grid-template-columns:minmax(0,1fr); gap:18px; }
   section, .card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:18px 20px; box-shadow:var(--shadow); }
@@ -167,6 +168,8 @@
 <div class="app">
 <header>
   <a class="logo" href="#/shops">WB Ads AI</a>
+  <a href="/compare" class="tool hidden">Сравнить товары</a>
+  <a href="/labels" class="tool hidden">Этикетки</a>
   <span id="mode" class="chip hidden"></span>
   <span id="who" class="mute hidden" style="font-size:13px"></span>
   <button id="bell" class="small plain hidden" data-action="notices" title="Уведомления" style="position:relative">
@@ -1551,6 +1554,7 @@ async function viewProduct(id, nm) {
       <h1>Артикул ${nm}${s && s.article ? ` <span class="mute" style="font-size:15px">${esc(s.article)}</span>` : ""}
         <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
       <p class="mute" style="font-size:13px">Товара нет в рекламных кампаниях, поэтому ставок, кластеров и ИИ-управления у него нет.</p>
+      <a class="mute" style="font-size:13px;display:inline-block;padding:10px 0" href="/labels?shop=${id}&nm=${nm}">Создать этикетку</a>
       ${isOwner() ? adStartBlock(id, o, nm) : ""}
       ${s ? `<div class="tiles">${tile("Заказы 7 дн., шт.", num(s.orders_qty_7))}${tile("Заказы 7 дн., ₽", num(s.orders_sum_7))}
         ${tile("к прошлой неделе", s.orders_change_pct == null ? "—" : `<span class="${s.orders_change_pct >= 0 ? "up" : "down"}">${s.orders_change_pct > 0 ? "+" : ""}${num(s.orders_change_pct, 1)}%</span>`)}
@@ -1609,6 +1613,7 @@ async function viewProduct(id, nm) {
       <div class="between"><h1 style="display:flex;gap:14px;align-items:center">${thumb(p, 56)}<span>${esc(p.article || "Артикул " + nm)}${p.title ? `<div class="mute" style="font-size:14px;font-weight:400">${esc(p.title)} · WB ${nm}</div>` : `<div class="mute" style="font-size:14px;font-weight:400">WB ${nm}</div>`}</span> <a class="mute" style="font-size:14px" target="_blank" rel="noopener" href="https://www.wildberries.ru/catalog/${nm}/detail.aspx">открыть на WB ↗</a></h1>
         <div>${aiCell(o, p)}</div></div>
       <p class="mute" style="font-size:13px">${isOwner() ? `Себестоимость: ${p.settings.cost_price == null ? "не указана" : num(p.settings.cost_price) + " ₽"} · маржа: ${p.settings.margin == null ? "не указана" : num(p.settings.margin) + " ₽"} · ` : ""}выкуп: ${num(p.settings.buyout_pct)} % · остаток: ${p.settings.stock_days == null ? "не указан" : num(p.settings.stock_days, 1) + " дн."}</p>
+      <a class="mute" style="font-size:13px;display:inline-block;padding:10px 0" href="/labels?shop=${id}&nm=${nm}">Создать этикетку</a>
       ${totalsTiles(p.totals, p.settings.daily_budget)}${pace}${foreign}</section>
     <div class="grid">${camps.join("")}</div>
     ${isOwner() ? `<p style="margin:-4px 0 16px"><a href="#/shop/${id}/new-campaign/${nm}"><button class="small ghost">+ Ещё одна кампания для этого товара</button></a></p>` : ""}
@@ -2628,6 +2633,7 @@ function logout() {
   token = ""; me = null; cache = {};
   try { localStorage.removeItem("wbads_token"); } catch (e) {}
   ["#mode", "#who", "#logout", "#crewBtn", "#bell"].forEach((x) => $(x).classList.add("hidden"));
+  document.querySelectorAll("header .tool").forEach((x) => x.classList.add("hidden"));
   crew.enable(false, false);
   viewLogin();
 }
@@ -2661,6 +2667,7 @@ async function render() {
     const m = $("#mode"); m.classList.remove("hidden"); m.classList.toggle("warn", !dryRun);
     m.textContent = dryRun ? "Режим советов: в WB ничего не отправляется" : "Боевой режим";
     $("#who").textContent = `${me.login} · ${me.role_name}`; $("#who").classList.remove("hidden"); $("#logout").classList.remove("hidden");
+    document.querySelectorAll("header .tool").forEach((x) => x.classList.remove("hidden"));
     $("#crewBtn").classList.remove("hidden"); crew.enable(crew.wanted(), false);
     $("#bell").classList.remove("hidden"); loadNotices(); setInterval(loadNotices, 120000);
   }

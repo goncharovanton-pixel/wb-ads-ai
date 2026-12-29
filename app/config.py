@@ -37,5 +37,8 @@ class Settings:
     reply_model: str = os.getenv("REPLY_MODEL", "")
     comms_minutes: int = int(os.getenv("COMMS_MINUTES", "30"))  # цикл отзывов и чатов
 
+    # Этикетки: редактор своего дизайна наклейки. false — раздел работает без него
+    label_editor: bool = _bool("LABEL_EDITOR", False)
+
 
 settings = Settings()
