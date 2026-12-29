@@ -28,7 +28,7 @@ from .config import settings
 from .crypto import decrypt, encrypt
 from .db import Session as SessionMaker, engine, get_session
 from .models import (Account, Invite, ActionLog, AppSetting, CapPause, TgChat, Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
-                     Product, SaleDay, Seller, Stock, User, now, served)
+                     LabelLayout, Product, SaleDay, Seller, Stock, User, now, served)
 
 from . import logs as _logs
 _logs.setup()
@@ -333,7 +333,12 @@ async def compare_page():
     return FileResponse(INDEX.parent / "compare.html", headers={"Cache-Control": "no-cache"})
 
 
-STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
+@app.get("/labels")
+async def labels_page():
+    return FileResponse(INDEX.parent / "labels.html", headers={"Cache-Control": "no-cache"})
+
+
+STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript", "labels.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
 
 
 @app.get("/static/{name}")
@@ -576,6 +581,7 @@ async def delete_user(user_id: int, user: Principal = Depends(owner), session: A
     await audit(session, user, "Пользователь удалён", u.login)
     # история ИИ привязана к логину: новый пользователь с тем же логином не должен получить чужие разговоры
     await session.execute(update(AiLog).where(AiLog.user == u.login).values(user=f"{u.login} (удалён, №{u.id})"[:100]))
+    await session.execute(delete(LabelLayout).where(LabelLayout.account_id == u.account_id, LabelLayout.user_id == u.id))
     await session.delete(u)
     await session.commit()
     return {"ok": True}
@@ -3368,3 +3374,6 @@ from . import home_api  # noqa: E402
 app.include_router(home_api.router)
 from . import compare_api  # noqa: E402
 app.include_router(compare_api.router)
+from .labels import api as labels_api, catalog as labels_catalog, store as labels_store  # noqa: E402
+for _r in (labels_api, labels_catalog, labels_store):
+    app.include_router(_r.router)

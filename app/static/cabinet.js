@@ -7,6 +7,7 @@ const PATHS_I = {
   ads: '<path d="M4 10v4h3l7 4V6L7 10zM18 9a4 4 0 0 1 0 6"/>', money: '<path d="M4 7h16v11H4zM4 11h16M8 15h3"/>',
   supply: '<path d="M3 7h11v9H3zM14 10h4l3 3v3h-7zM7 19a1.6 1.6 0 1 0 0-3.2A1.6 1.6 0 0 0 7 19zm10 0a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2z"/>',
   buyers: '<path d="M4 5h16v11H9l-5 4zM8 9h8M8 12h5"/>', ai: '<path d="M12 4l1.8 4.7L18.5 10.5l-4.7 1.8L12 17l-1.8-4.7L5.5 10.5l4.7-1.8zM18 16v4M16 18h4"/>',
+  labels: '<path d="M4 6v12M7 6v12M11 6v12M14 6v12M17 6v12M20 6v12"/>',
   set: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM9 19.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"/>',
 };
 const icon = (k) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS_I[k]}</svg>`;
@@ -66,7 +67,7 @@ function drawNav(active, shop) {
       const page = pages.find((p) => (!p[3] || isOwner()) && !(s && s.platform === "ozon" && WB_ONLY.includes(p[0]))) || pages[0];
       const href = key === "home" ? homeHash() : key === "set" && !s ? "#/settings" : s ? `#/shop/${s.id}${page[1]}?days=${homeState.days}` : `#/section/${key}`;
       return `<a href="${href}" class="${key === active ? "on" : ""}" ${key === active ? 'aria-current="page"' : ""}>${icon(key)}${label}</a>`;
-    }).join("") + `</nav><div class="foot" style="margin-top:auto"><span>${esc(me ? `${me.login} · ${me.role_name}` : "")}</span>
+    }).join("") + `<a href="/labels">${icon("labels")}Этикетки</a></nav><div class="foot" style="margin-top:auto"><span>${esc(me ? `${me.login} · ${me.role_name}` : "")}</span>
       <span>${dryRun ? "Режим советов: на площадку ничего не отправляется" : "Боевой режим: изменения отправляются на площадку"}</span>
       <a href="/compare" style="min-height:44px;padding:0">Сравнить товары</a>
       ${me && me.platform ? '<a href="#/focus" style="min-height:44px;padding:0">Фокус-группа</a>' : ""}
