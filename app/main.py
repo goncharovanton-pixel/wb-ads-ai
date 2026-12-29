@@ -25,7 +25,7 @@ from .config import settings
 from .crypto import decrypt, encrypt
 from .db import Session as SessionMaker, engine, get_session
 from .models import (Account, Invite, ActionLog, AppSetting, CapPause, TgChat, Chat, ChatMessage, Review, AdDay, AiLog, Base, MemoryNote, SupplyRequest, BidChange, BudgetRule, BudgetTopup, CommissionRate, Measurement, TariffWarehouse, WbEvent, Cluster, ClusterAction, ClusterConfig, Competitor, CostPrice, TaxRate, Decision, FinanceDay, FunnelDay, Item, RegionDay,
-                     Product, SaleDay, Seller, Stock, User, now)
+                     LabelLayout, Product, SaleDay, Seller, Stock, User, now)
 
 from . import logs as _logs
 _logs.setup()
@@ -304,6 +304,22 @@ async def index():
     return FileResponse(INDEX)
 
 
+# «Сравнить товары» и «Этикетки» — отдельные страницы: только расчёт и печать, в WB ничего не отправляют
+@app.get("/compare")
+async def compare_page():
+    return FileResponse(INDEX.parent / "compare.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/labels")
+async def labels_page():
+    return FileResponse(INDEX.parent / "labels.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/static/labels.js")  # один файл, а не вся папка
+async def labels_script():
+    return FileResponse(INDEX.parent / "labels.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+
 class LoginIn(BaseModel):
     login: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1, max_length=200)
@@ -535,6 +551,7 @@ async def delete_user(user_id: int, user: Principal = Depends(owner), session: A
     if u.id == user.user_id:
         raise HTTPException(409, "Нельзя удалить самого себя")
     await audit(session, user, "Пользователь удалён", u.login)
+    await session.execute(delete(LabelLayout).where(LabelLayout.account_id == u.account_id, LabelLayout.user_id == u.id))
     await session.delete(u)
     await session.commit()
     return {"ok": True}
@@ -3138,3 +3155,11 @@ async def wb_tariffs(seller_id: int, user: Principal = Depends(auth), session: A
 async def finance_report(seller_id: int, days: int = 30, session: AsyncSession = Depends(get_session)):
     await seller_or_404(seller_id, session)
     return await finance_runner.get_report(session, seller_id, max(7, min(90, days)))
+
+
+# модули сравнения и этикеток берут auth/audit из этого файла, поэтому подключаются в самом конце
+from . import compare_api  # noqa: E402
+app.include_router(compare_api.router)
+from .labels import api as labels_api, catalog as labels_catalog, store as labels_store  # noqa: E402
+for _r in (labels_api, labels_catalog, labels_store):
+    app.include_router(_r.router)

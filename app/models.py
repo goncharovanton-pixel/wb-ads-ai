@@ -458,6 +458,23 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class LabelLayout(Base):
+    """Сохранённый макет этикеток: личный, виден только своему пользователю своего аккаунта.
+
+    Колонки seller_id нет намеренно: макет не часть кабинета и не удаляется вместе с ним.
+    Номер случайный, чтобы старая вкладка не попала в новый макет с тем же номером."""
+    __tablename__ = "label_layouts"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)  # 0 — аварийный вход admin
+    name: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(10))  # product / box / care / mixed
+    data: Mapped[str] = mapped_column(Text)  # JSON {settings, items}
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class FxRate(Base):
     """Курс ЦБ РФ: рублей за 1 единицу валюты на день (для кабинетов других стран)."""
     __tablename__ = "fx_rates"
@@ -721,3 +738,16 @@ class MemoryNote(Base):
     pinned: Mapped[bool] = mapped_column(Boolean, default=False)
     log_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # из какого разговора
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class CompareSet(Base):
+    """Подборка «Сравнить товары»: общие настройки и кандидаты (JSON). Только расчёт, на площадке ничего не создаётся."""
+    __tablename__ = "compare_sets"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, index=True)
+    seller_id: Mapped[Optional[int]] = mapped_column(ForeignKey("sellers.id", ondelete="SET NULL"), nullable=True)
+    name: Mapped[str] = mapped_column(String(200))
+    data: Mapped[str] = mapped_column(Text, default="{}")  # {common, items, budget, horizon_days, target, stress, fx}
+    updated_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
