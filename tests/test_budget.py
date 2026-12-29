@@ -15,9 +15,9 @@ def test_no_topup_when_enough_or_disabled():
 
 
 def test_daily_cap_limits_portion():
-    assert plan_topup({**RULE, "amount": 2000}, 100, 1500, None)[0] == 1500  # остаток лимита
-    assert plan_topup(RULE, 100, 2500, None)[0] == 0  # меньше минимума WB — не пополняем
-    assert plan_topup(RULE, 100, 3000, None)[0] == 0
+    assert plan_topup({**RULE, "amount": 2000}, 100, 1500, 50000)[0] == 1500  # остаток лимита
+    assert plan_topup(RULE, 100, 2500, 50000)[0] == 0  # меньше минимума WB — не пополняем
+    assert plan_topup(RULE, 100, 3000, 50000)[0] == 0
 
 
 def test_not_enough_money_on_source():
@@ -26,7 +26,12 @@ def test_not_enough_money_on_source():
 
 
 def test_portion_at_least_wb_minimum():
-    assert plan_topup({**RULE, "amount": 300}, 100, 0, None)[0] == 1000
+    assert plan_topup({**RULE, "amount": 300}, 100, 0, 50000)[0] == 1000
+
+
+def test_unknown_balance_does_not_topup():  # P0 #214 п. 4: баланс неизвестен — вслепую не пополняем
+    amount, why = plan_topup(RULE, 100, 0, None)
+    assert amount == 0 and "неизвестен" in why
 
 
 def test_available_by_source():

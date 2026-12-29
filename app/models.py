@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, event, func, insert, select, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -23,6 +23,8 @@ class Seller(Base):
     platform: Mapped[str] = mapped_column(String(10), default="wb")  # wb | ozon
     ext_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # Ozon: Client-Id
     token_enc: Mapped[str] = mapped_column(Text)  # WB: токен API; Ozon: Api-Key (зашифрованы)
+    # WB: ID продавца (sid из seller-info) — по нему видно, что новый токен того же магазина. None — ещё не получен
+    wb_sid: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     perf_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # Ozon Performance: client_id/secret (JSON, зашифрован)
     # подключение: название продавца с площадки (ИП/ООО, торговая марка), доступы ключа, срок токена, когда проверяли
     legal_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
@@ -224,12 +226,17 @@ class Item(Base):
     placement: Mapped[str] = mapped_column(String(20))
     bid: Mapped[float] = mapped_column(Float, default=0.0)
     min_bid: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    bid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # когда WB прислал ставку
     views: Mapped[int] = mapped_column(Integer, default=0)
     clicks: Mapped[int] = mapped_column(Integer, default=0)
     orders: Mapped[int] = mapped_column(Integer, default=0)
     spend: Mapped[float] = mapped_column(Float, default=0.0)
     revenue: Mapped[float] = mapped_column(Float, default=0.0)
     spend_today: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # None — WB не прислал расход (не ноль!)
+    spend_day: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # сутки МСК, за которые получен spend_today
+    spend_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # когда получен
+    # в последнем ответе WB этой кампании не было (или сбор упал): цифры прежние, не подтверждены
+    stats_partial: Mapped[bool] = mapped_column(Boolean, default=False)
     # статистика именно этой зоны (поиск — по кластерам, рекомендации — остаток); None — не делится
     z_views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     z_clicks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -260,12 +267,20 @@ class BidChange(Base):
 class CapPause(Base):
     """Кампании, которые сервис поставил на паузу из-за потолка расхода кабинета: в новые сутки запускает обратно."""
     __tablename__ = "cap_pauses"
+    __table_args__ = (UniqueConstraint("seller_id", "advert_id", "day", name="uq_cap_pause_day"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
     advert_id: Mapped[int] = mapped_column(BigInteger)
     day: Mapped[str] = mapped_column(String(10))  # сутки МСК, когда поставили на паузу
     resumed: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # attempt — запись сделана до вызова WB (попытка), confirmed — пауза подтверждена повторным чтением статуса,
+    # ambiguous — исход неясен (сбой/перезапуск, статус «пауза»): сервис САМ такую не возобновляет,
+    # failed — WB отказал/пауза не подтвердилась, resuming — запуск начат, resumed — запущена,
+    # released — сервис отпустил (ручное действие, ИИ выключен и т. п.), в WB ничего не отправлено
+    state: Mapped[str] = mapped_column(String(12), default="confirmed")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -458,6 +473,23 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class LabelLayout(Base):
+    """Сохранённый макет этикеток: личный, виден только своему пользователю своего аккаунта.
+
+    Колонки seller_id нет намеренно: макет не часть кабинета и не удаляется вместе с ним.
+    Номер случайный, чтобы старая вкладка не попала в новый макет с тем же номером."""
+    __tablename__ = "label_layouts"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)  # 0 — аварийный вход admin
+    name: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(10))  # product / box / care / mixed
+    data: Mapped[str] = mapped_column(Text)  # JSON {settings, items}
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class FxRate(Base):
     """Курс ЦБ РФ: рублей за 1 единицу валюты на день (для кабинетов других стран)."""
     __tablename__ = "fx_rates"
@@ -515,6 +547,70 @@ class AdDay(Base):
     clicks: Mapped[int] = mapped_column(Integer, default=0)
     orders: Mapped[int] = mapped_column(Integer, default=0)  # заказы с рекламы
     atbs: Mapped[int] = mapped_column(Integer, default=0)  # корзины с рекламы
+    order_sum: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class DataDay(Base):
+    """Отметка полноты: источник (sales / ads) ответил по этому дню кабинета. Нет строки — день не загружен."""
+    __tablename__ = "data_days"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    source: Mapped[str] = mapped_column(String(10), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    complete: Mapped[bool] = mapped_column(Boolean, default=True)
+    note: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AdGap(Base):
+    """Кампания, за день которой WB ещё не отдал статистику. Пока строка есть, день рекламы неполный —
+    даже если следующий ответ эту кампанию уже не спрашивал или она перестала быть активной."""
+    __tablename__ = "ad_gaps"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+
+
+class SourceState(Base):
+    """Последний успешный ответ и последняя ошибка источника данных кабинета (sales, ads, stock, finance)."""
+    __tablename__ = "source_states"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    source: Mapped[str] = mapped_column(String(10), primary_key=True)
+    ok_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AdCampaignDay(Base):
+    """История рекламы по кампании, товару и дню. Не зависит от статуса кампании (9 → 7 не стирает вчерашнее):
+    обновляется только теми ключами, что пришли в ответе WB; отсутствие кампании в ответе ничего не обнуляет."""
+    __tablename__ = "ad_campaign_days"
+    __table_args__ = (UniqueConstraint("seller_id", "advert_id", "nm_id", "day", name="uq_ad_campaign_day"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    spend: Mapped[float] = mapped_column(Float, default=0.0)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    orders: Mapped[int] = mapped_column(Integer, default=0)
+    atbs: Mapped[int] = mapped_column(Integer, default=0)
+    order_sum: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class AdLegacyDay(Base):
+    """Снимок старых агрегатов ad_days на момент перехода к истории по кампаниям (для остатка и отката)."""
+    __tablename__ = "ad_days_legacy"
+    __table_args__ = (UniqueConstraint("seller_id", "nm_id", "day", name="uq_ad_legacy_day"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(Integer, index=True)
+    nm_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[str] = mapped_column(String(10))
+    spend: Mapped[float] = mapped_column(Float, default=0.0)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    orders: Mapped[int] = mapped_column(Integer, default=0)
+    atbs: Mapped[int] = mapped_column(Integer, default=0)
     order_sum: Mapped[float] = mapped_column(Float, default=0.0)
 
 
@@ -721,3 +817,65 @@ class MemoryNote(Base):
     pinned: Mapped[bool] = mapped_column(Boolean, default=False)
     log_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # из какого разговора
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Hypothesis(Base):
+    """Гипотеза, по которой владелец принял решение. Пока решения нет, она нигде не записана — считается на лету.
+
+    status: check — на проверке, confirmed — подтверждена, rejected — отклонена, insufficient — данных не хватило.
+    Само изменение в кабинете сервис не выполняет: здесь только наблюдение и результат проверки."""
+    __tablename__ = "hypotheses"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), index=True)
+    key: Mapped[str] = mapped_column(String(80), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="check")
+    data: Mapped[str] = mapped_column(Text, default="{}")  # JSON: наблюдение, метрика и её значение на момент решения
+    note: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    user: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CompareSet(Base):
+    """Подборка «Сравнить товары»: общие настройки и кандидаты (JSON). Только расчёт, на площадке ничего не создаётся."""
+    __tablename__ = "compare_sets"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, index=True)
+    seller_id: Mapped[Optional[int]] = mapped_column(ForeignKey("sellers.id", ondelete="SET NULL"), nullable=True)
+    name: Mapped[str] = mapped_column(String(200))
+    data: Mapped[str] = mapped_column(Text, default="{}")  # {common, items, budget, horizon_days, target, stress, fx}
+    updated_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+def served():
+    """Фильтр кабинетов для фоновых задач и отчётов: закрытый аккаунт не обслуживается."""
+    return Seller.account_id.not_in(select(Account.id).where(Account.active.is_(False)))
+
+
+@event.listens_for(Seller, "before_insert")
+def _new_seller_number(mapper, conn, seller):
+    """Номер удалённого кабинета не выдаётся снова (SQLite без AUTOINCREMENT выдал бы): идущая загрузка или чат
+    прежнего владельца дописали бы свои данные в новый кабинет. Последний выданный номер — в app_settings."""
+    if conn.dialect.name != "sqlite":  # в PostgreSQL номера из последовательности и так не повторяются
+        return
+    t = AppSetting.__table__
+    row = conn.execute(select(t.c.value).where(t.c.key == "seller_seq")).first()
+    last = max(int(row[0]) if row else 0, conn.execute(select(func.max(Seller.__table__.c.id))).scalar() or 0)
+    seller.id = seller.id or last + 1
+    value = str(max(last, seller.id))
+    conn.execute(update(t).where(t.c.key == "seller_seq").values(value=value) if row
+                 else insert(t).values(key="seller_seq", value=value))
+
+
+@event.listens_for(Seller, "before_delete")
+def _keep_seller_number(mapper, conn, seller):
+    if conn.dialect.name != "sqlite":
+        return
+    t = AppSetting.__table__
+    row = conn.execute(select(t.c.value).where(t.c.key == "seller_seq")).first()
+    if row is None:
+        conn.execute(insert(t).values(key="seller_seq", value=str(seller.id)))
+    elif int(row[0]) < seller.id:
+        conn.execute(update(t).where(t.c.key == "seller_seq").values(value=str(seller.id)))

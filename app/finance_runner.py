@@ -34,6 +34,8 @@ async def sync_finance(session, seller: Seller, min_interval_hours: float = 0) -
         session.add(FinanceDay(seller_id=seller.id, **r))
     for r in finance.deduction_types(raw):
         session.add(DeductionDay(seller_id=seller.id, **r))
+    from . import coverage
+    await coverage.mark_ok(session, seller.id, "finance")
     await session.commit()
     _last_sync[seller.id] = datetime.now(timezone.utc)
     await update_economics(session, seller.id)
@@ -114,13 +116,15 @@ async def update_economics(session, seller_id: int) -> int:
 
 
 async def get_report(session, seller_id: int, days: int = 30) -> dict:
-    since = (date.today() - timedelta(days=days)).isoformat()
+    from .runner import msk_now
+    today = msk_now().date()  # период тот же, что у сводки: days закрытых суток МСК, последние — вчера
+    since, until = (today - timedelta(days=days)).isoformat(), (today - timedelta(days=1)).isoformat()
     fin = [{c.name: getattr(r, c.name) for c in r.__table__.columns}
            for r in (await session.scalars(select(FinanceDay).where(
-               FinanceDay.seller_id == seller_id, FinanceDay.day >= since))).all()]
+               FinanceDay.seller_id == seller_id, FinanceDay.day >= since, FinanceDay.day <= until))).all()]
     costs = await cost_book(session, seller_id)
     ads: dict[int, float] = {}
-    for a in (await session.scalars(select(AdDay).where(AdDay.seller_id == seller_id, AdDay.day >= since))).all():
+    for a in (await session.scalars(select(AdDay).where(AdDay.seller_id == seller_id, AdDay.day >= since, AdDay.day <= until))).all():
         ads[a.nm_id] = ads.get(a.nm_id, 0.0) + a.spend
     articles = {s.nm_id: s.article for s in (await session.scalars(
         select(SaleDay).where(SaleDay.seller_id == seller_id))).all() if s.article}
@@ -135,10 +139,13 @@ async def get_report(session, seller_id: int, days: int = 30) -> dict:
     # удержания по названиям за период: сколько и к какому виду сервис их отнёс
     kinds: dict[tuple[str, str], float] = {}
     for d in (await session.scalars(select(DeductionDay).where(
-            DeductionDay.seller_id == seller_id, DeductionDay.day >= since))).all():
+            DeductionDay.seller_id == seller_id, DeductionDay.day >= since, DeductionDay.day <= until))).all():
         kinds[(d.name, d.kind)] = kinds.get((d.name, d.kind), 0.0) + d.amount
     report["deductions"] = sorted(({"name": n, "kind": k, "amount": round(v, 2)} for (n, k), v in kinds.items()),
                                   key=lambda x: -abs(x["amount"]))
-    report["period"] = {"days": days, "from": since, "to": date.today().isoformat(),
+    from . import coverage
+    _, gaps = await coverage.known_days(session, seller_id, "ads", since, until)
+    report["ads_gaps"] = coverage.gap_text(gaps)  # непусто — расход на рекламу неполный, прибыль завышена
+    report["period"] = {"days": days, "from": since, "to": until,
                         "last_report_day": max((r["day"] for r in fin), default=None)}
     return report

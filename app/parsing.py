@@ -25,6 +25,19 @@ def campaign_ids(payload: dict, statuses=(9, 11)) -> list[int]:
     return ids
 
 
+def finished_campaigns(payload: dict, since: str) -> list[int]:
+    """Завершённые кампании (статус 7), которые менялись не раньше since: их расход ещё в отчётном окне.
+    Если WB не прислал дату изменения, кампанию берём — лишний запрос лучше потерянных денег."""
+    ids = []
+    for group in (payload or {}).get("adverts") or []:
+        if group.get("status") == 7:
+            for a in group.get("advert_list") or []:
+                changed = str(a.get("changeTime") or "")[:10]
+                if "advertId" in a and (len(changed) != 10 or changed >= since):
+                    ids.append(a["advertId"])
+    return sorted(ids)
+
+
 def adverts(payload: Any) -> list[dict]:
     """Ответ /adv/v0/auction/adverts -> строки «кампания × товар × зона показа»."""
     rows = []
@@ -293,6 +306,41 @@ def ad_days(payload: Any) -> dict[tuple[int, str], dict]:
                 for nm in app.get("nms") or app.get("nm") or []:
                     if nm.get("nmId") is not None:
                         x = out.setdefault((nm["nmId"], d), {k: 0 for k in AD_DAY_FIELDS})
+                        for k, src in AD_DAY_FIELDS.items():
+                            x[k] += nm.get(src) or 0
+    return out
+
+
+def ad_confirmed_days(payload: Any) -> set[tuple[str, int]]:
+    """{(день, advert_id)}, за которые ответ /adv/v3/fullstats прислал запись дня (пусть и с нулями).
+    Кампания в ответе без записи дня этот день не подтверждает."""
+    out = set()
+    for adv in payload or []:
+        if adv.get("advertId") is None:
+            continue
+        for day in adv.get("days") or []:
+            d = str(day.get("date") or "")[:10]
+            if len(d) == 10:
+                out.add((d, int(adv["advertId"])))
+    return out
+
+
+def ad_campaign_days(payload: Any) -> dict[tuple[int, int, str], dict]:
+    """Ответ /adv/v3/fullstats -> {(advert_id, nm_id, день): {spend, views, clicks, orders, atbs, order_sum}}.
+    Только то, что реально пришло: кампании и дни, которых нет в ответе, в результат не попадают."""
+    out: dict[tuple[int, int, str], dict] = {}
+    for adv in payload or []:
+        aid = adv.get("advertId")
+        if aid is None:
+            continue
+        for day in adv.get("days") or []:
+            d = str(day.get("date") or "")[:10]
+            if len(d) != 10:
+                continue
+            for app in day.get("apps") or []:
+                for nm in app.get("nms") or app.get("nm") or []:
+                    if nm.get("nmId") is not None:
+                        x = out.setdefault((int(aid), nm["nmId"], d), {k: 0 for k in AD_DAY_FIELDS})
                         for k, src in AD_DAY_FIELDS.items():
                             x[k] += nm.get(src) or 0
     return out

@@ -62,7 +62,8 @@ SNAP_FIELDS = ("wb_stock", "mp_stock", "localization", "rating", "feedback_ratin
                "shadowed", "position", "visibility", "search_opens", "search_carts", "search_orders", "advertised")
 
 
-def series(days: list[str], sales: list[dict], funnel: list[dict], ads: list[dict], snaps: list[dict]) -> dict[int, list[dict]]:
+def series(days: list[str], sales: list[dict], funnel: list[dict], ads: list[dict], snaps: list[dict],
+           ads_known: Optional[set] = None, sales_known: Optional[set] = None) -> dict[int, list[dict]]:
     """Ряд по каждому товару за дни days. Цена — средняя цена заказа продавца за день (без СПП); в дни без заказов
     берётся последняя известная. Снимки карточки (ProductDay) — как есть, без заполнения пропусков."""
     want = set(days)
@@ -95,8 +96,10 @@ def series(days: list[str], sales: list[dict], funnel: list[dict], ads: list[dic
         # ряд товара — с первого дня, когда о нём что-то известно: до этого он мог ещё не продаваться
         first = next((i for i, r in enumerate(ordered) if r["orders"] or r["wb_stock"] is not None), None)
         ordered = ordered[first:] if first is not None else []
+        if sales_known is not None:  # незагруженный день — не день без заказов
+            ordered = [r for r in ordered if r["day"] in sales_known]
         for r in ordered:
-            r["ads_known"] = ads_from is not None and r["day"] >= ads_from
+            r["ads_known"] = r["day"] in ads_known if ads_known is not None else ads_from is not None and r["day"] >= ads_from
             if r["orders"]:
                 price = r["orders_sum"] / r["orders"]
             r["price"] = price
@@ -349,10 +352,11 @@ def flags(p: dict, shop: dict) -> list[dict]:
 # ---- отчёт ----
 
 def report(days: list[str], sales: list[dict], funnel: list[dict], ads: list[dict], snaps: list[dict],
-           info: Optional[dict[int, dict]] = None) -> dict:
+           info: Optional[dict[int, dict]] = None, ads_known: Optional[set] = None,
+           sales_known: Optional[set] = None) -> dict:
     """info: {nm_id: {article, subject, title}}."""
     info = info or {}
-    data = series(days, sales, funnel, ads, snaps)
+    data = series(days, sales, funnel, ads, snaps, ads_known, sales_known)
     prod = per_product(data)
     convs = [p["conv"] for p in prod.values() if p["conv"] is not None]
     shop = {"conv_median": round(statistics.median(convs), 2) if convs else None}

@@ -3,7 +3,7 @@
 усредняются. Объекты товаров получают shop_id и shop, чтобы ссылки вели в нужный магазин. Чистая логика."""
 from typing import Optional
 
-from .dashboard import METRICS, _pct, derived
+from .dashboard import FUNNEL, METRICS, _pct, derived
 
 PP = ("drr", "spp", "ctr", "cart_conv", "order_conv", "fbs_share")
 DELTA = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "ad_spend", "profit", "avg_check", "cpc",
@@ -21,8 +21,10 @@ def _rows(series: list[list[dict]]) -> list[dict]:
     for i in range(max((len(s) for s in series), default=0)):
         day = [s[i] for s in series if i < len(s)]
         row = {"day": day[0]["day"]}
-        for m in METRICS:
-            row[m] = _sum(r.get(m) for r in day)
+        for m in METRICS:  # неизвестный день одного магазина — неизвестный общий день, а не провал графика
+            vals = [r.get(m) for r in day]
+            row[m] = None if m not in FUNNEL and any(v is None for v in vals) else _sum(vals)
+        row["ad_spend_known"] = _sum(r.get("ad_spend_known") for r in day)
         row["ads_known"] = all(r.get("ads_known") for r in day)
         row["known"] = all(r.get("known") for r in day)
         row["funnel_known"] = all(r.get("funnel_known") for r in day)
@@ -37,6 +39,10 @@ def _rows(series: list[list[dict]]) -> list[dict]:
 
 def _totals(ts: list[dict]) -> dict:
     t = {m: _sum(x.get(m) for x in ts) for m in METRICS}
+    for m in ("sales_qty", "sales_sum", "returns_qty"):  # выкупы части магазинов неизвестны — общих нет
+        if any(x.get(m) is None for x in ts):
+            t[m] = None
+    t["ad_spend_known"] = _sum(x.get("ad_spend_known") for x in ts)
     t["funnel_days"] = min((x.get("funnel_days") or 0 for x in ts), default=0)
     z = {m: t[m] if t[m] is not None else 0 for m in METRICS}
     t.update(derived(z, t["funnel_days"] > 0))
@@ -45,7 +51,31 @@ def _totals(ts: list[dict]) -> dict:
     t["ads_known"] = all(x.get("ads_known", True) for x in ts)
     t["known"] = all(x.get("known", True) for x in ts)
     t["funnel_partial"] = any(x.get("funnel_partial") for x in ts)
+    if not (t["ads_known"] and t["known"]):
+        t["drr"] = None
+    if any(x.get("profit") is None for x in ts):  # прибыль части магазинов неизвестна — общей нет
+        t["profit"] = None
     return t
+
+
+def usable(shop: dict, d: dict) -> Optional[str]:
+    """Почему магазин нельзя сложить с остальными (None — можно)."""
+    if shop.get("currency") not in (None, "RUB"):
+        return f"заказы в {shop['currency']}: с рублями не складываем"
+    if not d or not d.get("totals"):
+        return "сводка не собрана"
+    if d["totals"].get("orders_sum") is None:
+        return "заказы ещё не загружены"
+    return None
+
+
+def known_ad_spend(shop: dict, d: Optional[dict]) -> Optional[float]:
+    """Известная часть расхода на рекламу магазина за период в рублях — одно определение для главной, общего
+    дашборда и /api/summary. От заказов не зависит: магазин без отчёта о заказах расход не теряет.
+    Другая валюта не складывается; None — неизвестно, а не ноль."""
+    if shop.get("currency") not in (None, "RUB") or not d or not d.get("totals"):
+        return None
+    return d["totals"].get("ad_spend_known", d["totals"].get("ad_spend"))
 
 
 def _finance(fs: list[dict]) -> dict:
@@ -77,25 +107,74 @@ def _finance(fs: list[dict]) -> dict:
     return out
 
 
+def _ads_only(aside: list[tuple[dict, dict]], excluded: list[dict]) -> dict:
+    """Заказы не загружены ни у одного магазина, а расход на рекламу частью известен. Отдаём только известную
+    часть расхода (итог и по дням); всё остальное неизвестно (None), а не ноль: без разделов о товарах и остатках,
+    чтобы экран не делал по ним выводов."""
+    d0 = aside[0][1]
+
+    def rows(side):
+        out = []
+        for i, row in enumerate(d0[side]):
+            v = _sum(d[side][i].get("ad_spend_known") for _, d in aside)
+            out.append({**dict.fromkeys(row), "day": row["day"], "ad_spend": v, "ad_spend_known": v,
+                        "known": False, "ads_known": False, "funnel_known": False})
+        return out
+
+    known = _sum(known_ad_spend(s, d) for s, d in aside)
+    totals = {**dict.fromkeys(d0["totals"]), "ad_spend": known, "ad_spend_known": known, "known": False, "ads_known": False}
+    return {"ads_only": True, "days": d0["days"], "from": d0["from"], "to": d0["to"],
+            "current": rows("current"), "previous": rows("previous"), "totals": totals,
+            "prev_totals": dict.fromkeys(totals), "delta": dict.fromkeys((*DELTA, *PP)),
+            "profit_incomplete": True, "excluded": excluded,
+            "gaps": {k: "; ".join(f"[{s['name']}] {g}" for s, d in aside if (g := (d.get("gaps") or {}).get(k)))
+                     for k in ("sales", "ads")}}
+
+
 def merge(parts: list[tuple[dict, dict]]) -> dict:
     """parts: [(магазин {id, name}, сводка магазина)] -> общая сводка той же формы."""
-    parts = [(s, d) for s, d in parts if d and d.get("current")]
+    excluded = [{"id": s["id"], "name": s["name"], "reason": why} for s, d in parts if (why := usable(s, d))]
+    # расход на рекламу магазинов, не вошедших из-за заказов, не теряется: он часть известной суммы
+    aside = [(s, d) for s, d in parts if usable(s, d) and known_ad_spend(s, d) is not None]
+    parts = [(s, d) for s, d in parts if not usable(s, d)]
     if not parts:
-        return {}
+        if aside:
+            return _ads_only(aside, excluded)
+        return {"excluded": excluded} if excluded else {}
     many = len(parts) > 1
     tag = (lambda s, x: f"[{s['name']}] {x}") if many else (lambda s, x: x)
     d0 = parts[0][1]
     out = {"days": d0["days"], "from": d0["from"], "to": d0["to"],
            "current": _rows([d["current"] for _, d in parts]), "previous": _rows([d["previous"] for _, d in parts])}
     out["totals"] = _totals([d["totals"] for _, d in parts])
+    for s, d in aside:
+        out["totals"]["ad_spend_known"] = _sum((out["totals"]["ad_spend_known"], known_ad_spend(s, d)))
+        for side in ("current", "previous"):
+            for row, extra in zip(out[side], d[side]):
+                row["ad_spend_known"] = _sum((row["ad_spend_known"], extra.get("ad_spend_known")))
+    if aside:  # расход вошедших магазинов без остальных не выдаём за общий (например, 0 при известных 500)
+        for row in (*out["current"], *out["previous"], out["totals"]):
+            row["ad_spend"] = row["ad_spend_known"]
+    if excluded:  # охват не всех магазинов: суммы — только известная часть, общей доли нет
+        for row in (*out["current"], *out["previous"], out["totals"]):
+            row["known"] = row["ads_known"] = False
+            row["drr"] = None
     if any(d["prev_totals"].get("orders_sum") is None for _, d in parts):
         out["prev_totals"] = {k: None for k in out["totals"]}
     else:
         out["prev_totals"] = _totals([d["prev_totals"] for _, d in parts])
         if any(d["prev_totals"].get("ad_spend") is None for _, d in parts):
-            for k in ("ad_spend", "drr", "profit", "ctr", "cpc"):
+            for k in ("ad_spend", "ad_spend_known", "drr", "profit", "ctr", "cpc"):
                 out["prev_totals"][k] = None
     t, tp = out["totals"], out["prev_totals"]
+    out["excluded"] = excluded
+    out["gaps"] = {k: "; ".join(tag(s, g) for s, d in parts if (g := (d.get("gaps") or {}).get(k))) for k in ("sales", "ads")}
+    if excluded or not t["known"]:  # охват неполный: динамика части магазинов выглядела бы общей
+        tp = out["prev_totals"] = {k: None for k in t}
+    elif not t["ads_known"]:
+        tp = out["prev_totals"] = {**tp, **{k: None for k in ("ad_spend", "ad_spend_known", "drr", "profit", "ctr", "cpc")}}
+    out["profit_incomplete"] = bool(excluded) or any(d.get("profit_incomplete") for _, d in parts)
+    out["ad_spend_unknown_margin"] = round(sum(d.get("ad_spend_unknown_margin") or 0 for _, d in parts), 2)
     out["delta"] = {k: _pct(t.get(k), tp.get(k)) for k in DELTA}
     for k in PP:
         out["delta"][k] = round(t[k] - tp[k], 1) if t.get(k) is not None and tp.get(k) is not None else None
@@ -134,7 +213,8 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
                       "top_regions": [{"region": k, "orders_qty": v, "share": round(v / total_r * 100, 1) if total_r else None}
                                       for k, v in sorted(reg.items(), key=lambda kv: -kv[1])[:10]]}
     st = [d.get("stock") or {} for _, d in parts]
-    out["stock"] = {k: _sum(x.get(k) for x in st) or 0 for k in ("total", "wb", "mp", "retail_value")}
+    out["stock"] = {k: _sum(x.get(k) for x in st) or 0 for k in ("total", "wb", "mp")}
+    out["stock"]["retail_value"] = None if any(x.get("total") and x.get("retail_value") is None for x in st) else _sum(x.get("retail_value") for x in st) or 0
     cv = [x.get("cost_value") for x in st if x.get("cost_value") is not None]
     out["stock"]["cost_value"] = round(sum(cv), 2) if cv else None
     out["stock"]["cost_covered"] = sum(x.get("cost_covered") or 0 for x in st)

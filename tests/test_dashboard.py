@@ -66,3 +66,20 @@ def test_spp_by_subject_and_alerts():
     assert rows["Коробки"]["delta"] == 0.0 and rows["Свечи"]["series"][-1] == 20.0
     alerts = spp_alerts(list(rows.values()))
     assert len(alerts) == 1 and "Свечи" in alerts[0] and "упала на 5" in alerts[0]
+
+
+def test_regression_unknown_margin_ad_spend_counted_once():
+    """7 дней: А — 1 выкуп на 1000, маржа 300; Б — продаж нет, маржа неизвестна, расход 450. Было +300 и покрытие 100 %."""
+    from app.dashboard import products_table
+    sales = [_sale(1, "2026-12-08", 1000)]
+    ads = [{"nm_id": 2, "day": "2026-12-08", "spend": 450}]
+    r = build(sales, ads, {1: 300.0, 2: None}, 7, TODAY, "2026-11-01")
+    assert r["totals"]["profit"] == -150 and r["totals"]["ad_spend"] == 450   # расход один раз
+    assert r["profit_incomplete"] is True and r["ad_spend_unknown_margin"] == 450  # недостающий доход помечен отдельно
+    rows = {x["nm_id"]: x for x in products_table(sales, ads, [], {1: 300.0, 2: None}, {}, {},
+                                                  ("2026-12-02", "2026-12-08"), ("2026-11-25", "2026-12-01"))}
+    assert rows[1]["profit"] == 300 and rows[1]["profit_partial"] is False
+    assert rows[2]["profit"] == -450 and rows[2]["profit_partial"] is True
+    assert sum(x["profit"] for x in rows.values()) == r["totals"]["profit"]   # общий экран = сумма SKU
+    full = build(sales, [{"nm_id": 1, "day": "2026-12-08", "spend": 50}], {1: 300.0}, 7, TODAY, "2026-11-01")
+    assert full["totals"]["profit"] == 250 and full["profit_incomplete"] is False
