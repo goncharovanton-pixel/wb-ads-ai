@@ -748,6 +748,10 @@ const METRIC = {
   open_count: ["Переходы в карточку", "", 0], cart_conv: ["Конверсия в корзину, %", "%", 1], profit: ["Прибыль, оценка, ₽", "₽", 0],
 };
 const pct = (v, d = 1) => v == null ? "—" : num(v, d) + "%";
+// Неполный отчёт о рекламе или не все магазины: известная сумма — «от», а не весь расход
+const adsPartial = (t) => t.ads_known === false && t.ad_spend_known != null;
+const adsKpi = (t, delta, good) => kpi("Реклама", adsPartial(t) ? "от " + money(t.ad_spend_known) : money(t.ad_spend), delta, good,
+  adsPartial(t) ? "известная часть: отчёт о рекламе неполный" : `${num(t.ad_orders)} заказов с рекламы`);
 function group(title, tiles) { return `<h3 class="kgroup">${title}</h3><div class="kpis">${tiles.filter(Boolean).join("")}</div>`; }
 
 async function viewDashboard(id) {
@@ -780,7 +784,7 @@ function dashBody(id, d, extra = "") {
     kpi("Со своего склада", pct(t.fbs_share, 0), dl.fbs_share, null, "доля заказов FBS", "pp"),
   ]);
   const ads = noBuy ? `<div class="note" style="margin:16px 0"><b>Рекламы, воронки и денег по Ozon здесь пока нет.</b> Сервис загружает только заказы и остатки, поэтому расход, ДРР, комиссию, логистику, штрафы и прибыль посчитать не из чего.</div>` : group("Реклама и воронка", [
-    kpi("Реклама", money(t.ad_spend), dl.ad_spend, null, `${num(t.ad_orders)} заказов с рекламы`),
+    adsKpi(t, dl.ad_spend, null),
     kpi("ДРР", pct(t.drr), dl.drr, "down", "реклама / заказы", "pp"),
     kpi("CTR рекламы", pct(t.ctr, 2), dl.ctr, "up", `${num(t.ad_clicks)} кликов из ${num(t.ad_views)} показов`, "pp"),
     kpi("Цена клика", t.cpc == null ? "—" : num(t.cpc, 1) + " ₽", dl.cpc, "down"),
@@ -788,7 +792,7 @@ function dashBody(id, d, extra = "") {
     kpi("В корзину / в заказ", `${pct(t.cart_conv, 0)} / ${pct(t.order_conv, 0)}`, null, null, "конверсия из переходов / из корзины"),
   ]);
   const money_ = owner && !noBuy ? group("Деньги", [
-    kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? "нет данных финотчёта" : d.missing_cost ? `без себестоимости у ${d.missing_cost} тов. — прибыль завышена, ${shopA(id, "economics", "укажите")}` : d.profit_incomplete ? "часть доходов или расходов неизвестна" : "по марже товаров"),
+    kpi("Прибыль, оценка", noProfit ? "—" : money(t.profit), noProfit ? null : dl.profit, "up", noProfit ? "нет данных финотчёта" : t.ads_known === false ? "неполная: реклама загружена не вся" : d.missing_cost ? `без себестоимости у ${d.missing_cost} тов. — прибыль завышена, ${shopA(id, "economics", "укажите")}` : d.profit_incomplete ? "часть доходов или расходов неизвестна" : "по марже товаров"),
     kpi("Маржинальность", pct(f.margin_pct), null, null, d.missing_cost ? `без себестоимости ${d.missing_cost} тов. — завышена` : `ROI ${pct(f.roi, 0)} · по финотчёту WB`),
     f.commission_rate_pct != null
       ? kpi("Комиссия WB", pct(f.commission_rate_pct), null, null,
@@ -817,7 +821,7 @@ function dashBody(id, d, extra = "") {
   const metricSeg = `<div class="seg wrap">${Object.entries(METRIC).filter(([k]) => k !== "profit" || (owner && !noProfit))
     .map(([k, v]) => `<button class="${k === dashMetric ? "on" : ""}" data-action="dash-metric" data-id="${id}" data-m="${k}">${v[0].split(",")[0]}</button>`).join("")}</div>`;
   const g = d.gaps || {}, gapNote = [g.sales && `Заказы — ${g.sales}`, g.ads && `Реклама — ${g.ads}`, ...(d.excluded || []).map((x) => `${x.name} — ${x.reason}`)].filter(Boolean);
-  const cover = gapNote.length ? `<div class="cover" style="margin:0"><b>Данные за период неполные: итоги могут быть меньше настоящих</b>${gapNote.map((x) => `<span>${esc(x)}</span>`).join("")}</div>` : "";
+  const cover = gapNote.length ? `<div class="cover" style="margin:0"><b>Данные за период неполные: суммы могут быть меньше настоящих${g.ads || t.ads_known === false ? ", а прибыль — выше настоящей" : ""}</b>${gapNote.map((x) => `<span>${esc(x)}</span>`).join("")}</div>` : "";
   return cover + sales + ads + money_ + stock + (owner && !all ? '<div id="advice"></div>' : "") + extra
     + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
         ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
@@ -826,7 +830,7 @@ function dashBody(id, d, extra = "") {
     ${heatCard(id, d.heatmap)}
     <section><div class="between"><h2 style="margin:0">Товары за ${d.days} дн.</h2><span class="sub">нажмите на заголовок, чтобы отсортировать</span></div>
       <div class="scroll" id="prodTable">${productsTable(id, d.products, owner)}</div>
-      <p class="sub" style="margin:8px 0 0">${noBuy ? "Прочерк — сервис эти данные Ozon не загружает." : `* Выкуп — доля выкупленных заказов за 30 дней (оценка: часть заказов ещё в пути). Переходы и конверсии — по воронке WB.`}${owner && d.products.some((p) => p.profit_partial) ? " ** Доход товара неизвестен: в прибыли учтена только известная часть, обычно расход на рекламу." : ""}</p>
+      <p class="sub" style="margin:8px 0 0">${noBuy ? "Прочерк — сервис эти данные Ozon не загружает." : `* Выкуп — доля выкупленных заказов за 30 дней (оценка: часть заказов ещё в пути). Переходы и конверсии — по воронке WB.`}${owner && d.products.some((p) => p.profit_partial) ? " ** Доход или расход товара известен не весь: в прибыли учтена только известная часть." : ""}</p>
       ${d.products.length > PROD_LIMIT ? `<p style="margin:10px 0 0"><button class="plain small" data-action="dash-all" data-id="${id}">${dashAll ? "Свернуть" : `Показать все ${d.products.length}`}</button></p>` : ""}</section>
     ${owner ? `<div class="grid2">${attentionCard(id, d)}${oz ? "" : supplyTeaser(id, d)}</div>` : oz ? (noBuy ? attentionCard(id, d) : "") : supplyTeaser(id, d)}`;
 }
@@ -892,7 +896,8 @@ function productsTable(id, rows, owner) {
     if (v == null) return "—";
     if (c[0] === "orders_delta") return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${v > 0 ? "+" : ""}${num(v, 0)}%</span>`;
     if (c[0] === "days_left") return v < 14 ? `<span class="chip ${v < 7 ? "bad" : "warn"}">${num(v, 1)}</span>` : num(v, 0);
-    if (c[0] === "profit") return `<span class="${v < 0 ? "down" : ""}" ${r.profit_partial ? 'title="Доход товара неизвестен: видна только известная часть"' : ""}>${num(v)}${r.profit_partial ? "**" : ""}</span>`;
+    if (c[0] === "ad_spend" && r.ad_partial) return "от " + num(v);
+    if (c[0] === "profit") return `<span class="${v < 0 ? "down" : ""}" ${r.profit_partial ? 'title="Доход или расход товара известен не весь: видна только известная часть"' : ""}>${num(v)}${r.profit_partial ? "**" : ""}</span>`;
     return num(v, c[2]) + (isPct(c[0]) ? "%" : "");
   };
   return `<table class="ptable"><tr>${cols.map((c) => `<th class="${c[0] === "article" || c[0] === "abc" ? "" : "num"} sort ${c[0] === k ? "on" : ""}" data-action="dash-sort" data-id="${id}" data-k="${c[0]}">${c[1]}${c[0] === k ? (dir < 0 ? " ↓" : " ↑") : ""}</th>`).join("")}</tr>
@@ -1350,7 +1355,7 @@ function renderShops() {
   const kpis = group(`Итого за ${sumDays} дней`, [
     kpi("Заказы", money(t.orders_sum), dl.orders_sum, "up", `${num(t.orders_qty)} шт. · средний чек ${t.avg_check == null ? "—" : money(t.avg_check)}`),
     kpi("Выкупы", money(t.sales_sum), null, null, `${num(t.sales_qty)} шт.`),
-    kpi("Реклама", money(t.ad_spend), dl.ad_spend, "down", `${num(t.ad_orders)} заказов с рекламы`),
+    adsKpi({ ...t, ads_known: t.ads_complete }, dl.ad_spend, "down"),
     kpi("ДРР", pct(t.drr), dl.drr, "down", "реклама / заказы", "pp"),
     owner ? kpi("Прибыль, оценка", t.profit == null ? "—" : money(t.profit), dl.profit, "up", t.profit == null ? "нет данных" : sm.shops.some((x) => x.missing_cost) ? "где себестоимость не указана — без неё, завышена" : "по марже товаров") : "",
   ]);
@@ -1366,7 +1371,7 @@ function renderShops() {
         ${owner ? `<div style="font-size:12px;margin:2px 0 0 16px"><a href="javascript:void 0" class="mute" data-action="rename-shop" data-id="${x.id}" data-name="${esc(x.name)}">переименовать</a> ·
           <a href="javascript:void 0" class="mute" data-action="delete-shop" data-id="${x.id}" data-name="${esc(x.name)}">удалить</a></div>` : ""}</td>
       <td class="num">${num(tt.orders_sum)}${dlt(d.orders_sum)}</td><td class="num">${num(tt.orders_qty)}</td><td class="num">${pct(x.share_pct, 0)}</td>
-      <td class="num">${num(tt.ad_spend)}</td><td class="num">${pct(tt.drr)}</td>
+      <td class="num">${tt.ads_known === false && tt.ad_spend_known != null ? "от " + num(tt.ad_spend_known) : num(tt.ad_spend)}</td><td class="num">${pct(tt.drr)}</td>
       ${owner ? `<td class="num ${tt.profit < 0 ? "down" : ""}">${tt.profit == null ? "—" : num(tt.profit)}</td>` : ""}
       <td class="num">${num(x.stock_total)}${x.out_of_stock ? ` <span class="chip warn" title="товары с заказами, но без остатка">нет: ${x.out_of_stock}</span>` : ""}</td>
       <td>${state}${x.autopilot ? ' <span class="chip">автопилот</span>' : ""}</td>
@@ -1374,7 +1379,7 @@ function renderShops() {
   }).join("");
   const cmpMetrics = [["Заказы, ₽", (x) => x.totals?.orders_sum, 0, "up"], ["Заказы, шт.", (x) => x.totals?.orders_qty, 0, "up"],
     ["Выкупы, ₽", (x) => x.totals?.sales_sum, 0, "up"], ["Средний чек, ₽", (x) => x.totals?.avg_check, 0, null],
-    ["Реклама, ₽", (x) => x.totals?.ad_spend, 0, null], ["ДРР, %", (x) => x.totals?.drr, 1, "down"]]
+    ["Реклама (известная), ₽", (x) => x.totals?.ad_spend_known, 0, null], ["ДРР, %", (x) => x.totals?.drr, 1, "down"]]
     .concat(owner ? [["Прибыль, оценка, ₽", (x) => x.totals?.profit, 0, "up"]] : []);
   const compare = sm.shops.length > 1 ? `<section><h2>Сравнение магазинов за ${sumDays} дней</h2>
     <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr))">${cmpMetrics.map(([label, get, dg, good]) => {

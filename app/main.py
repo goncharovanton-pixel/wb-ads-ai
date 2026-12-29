@@ -1659,7 +1659,8 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
     for p in digest["products"]:  # выкуп за 30 дней — только когда заказов достаточно
         if p["nm_id"] in info and (p.get("orders_qty_30") or 0) >= sales_runner.BUYOUT_MIN_ORDERS:
             info[p["nm_id"]]["buyout_pct"] = p.get("buyout_pct_30")
-    out["products"] = dashboard.products_table(sales, ads, funnel, margins, stocks, info, cur, prev)
+    out["products"] = dashboard.products_table(sales, ads, funnel, margins, stocks, info, cur, prev,
+                                                ads_complete=out["totals"]["ads_known"])
     out["spp_subjects"] = dashboard.spp_by_subject(sales, [r["day"] for r in out["current"]], [r["day"] for r in out["previous"]])
     week = [(end - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
     prev_week = [(end - timedelta(days=i)).isoformat() for i in range(13, 6, -1)]
@@ -1741,7 +1742,7 @@ async def dashboard_view(seller_id: int, days: int = 7, user: Principal = Depend
 
 # ---------- общий дашборд по всем магазинам аккаунта ----------
 
-SUM_KEYS = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "returns_qty", "ad_spend", "profit",
+SUM_KEYS = ("orders_qty", "orders_sum", "sales_qty", "sales_sum", "returns_qty", "ad_spend", "ad_spend_known", "profit",
             "ad_views", "ad_clicks", "ad_orders", "cancels")
 
 
@@ -1796,7 +1797,7 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
             continue
         t, tp = d["totals"], d["prev_totals"]
         fin = d.get("finance") or {}
-        row.update({"totals": {k: t.get(k) for k in (*SUM_KEYS, "drr", "avg_check", "buyout_pct")},
+        row.update({"totals": {k: t.get(k) for k in (*SUM_KEYS, "drr", "avg_check", "buyout_pct", "ads_known")},
                     "delta": {k: d["delta"].get(k) for k in ("orders_sum", "orders_qty", "ad_spend", "profit", "drr")},
                     "for_pay": fin.get("for_pay"), "margin_pct": fin.get("margin_pct"),
                     "stock_total": d.get("stock_total"), "out_of_stock": d.get("out_of_stock"),
@@ -1828,6 +1829,10 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
     def pct(a, b):
         return round((a - b) / b * 100, 1) if b else None
     tot = {k: round(v, 2) for k, v in tot.items()}
+    if all((r.get("totals") or {}).get("ad_spend_known") is None for r in shops):
+        tot["ad_spend_known"] = None  # ни одного известного рубля — это не «от 0»
+    # магазин вне общего итога — общий расход тоже неполный, а не только заказы
+    ads_full = ads_full and not any((r.get("data") or {}).get("excluded", True) for r in shops)
     tot["complete"], tot["ads_complete"] = full, ads_full
     prev_ok = prev_ok and full
     if shops and not any((r.get("data") or {}).get("excluded", True) is None for r in shops):  # складывать нечего — это не ноль

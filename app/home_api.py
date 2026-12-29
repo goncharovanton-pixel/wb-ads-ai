@@ -83,7 +83,7 @@ class Shop:
         except Exception:
             log.exception("главная, кабинет %s", x.id)
             self.error = "сводка не собрана"
-        self.ads_state, self.ads_note = _ads_state(x, bool(self.d and self.d["totals"]["ads_days"]))
+        self.ads_state, self.ads_note = _ads_state(x, bool(self.d and (self.d["totals"]["ads_days"] or self.d["totals"].get("ad_spend_known"))))
         if self.ads_note is None and self.d and not self.d["totals"]["ads_known"]:
             self.ads_note = self.d["gaps"]["ads"] or "отчёт неполный"
         if self.d and user.is_owner:
@@ -140,8 +140,8 @@ class Shop:
         no_buyouts = d.get("buyouts_known") is False
         buyouts = self._section("sales", f"{pl}: отчёт о выкупах", "unsupported" if no_buyouts else ss,
                                 "сервис загружает только заказы Ozon, выкупы и возвраты — нет" if no_buyouts else sn, value=t["sales_qty"], sum=t["sales_sum"], delta=dl["sales_qty"], unit="шт.")
-        a_state = self.ads_state if self.ads_state != "ok" else "ok" if t["ads_known"] else "partial" if t["ads_days"] else "loading" if self.loading else "none"
-        ads = self._section("ads", f"{pl}: статистика кампаний", a_state, self.ads_note, value=t["ad_spend"], delta=dl["ad_spend"], views=t["ad_views"],
+        a_state = self.ads_state if self.ads_state != "ok" else "ok" if t["ads_known"] else "partial" if t["ads_days"] or t.get("ad_spend_known") is not None else "loading" if self.loading else "none"
+        ads = self._section("ads", f"{pl}: статистика кампаний", a_state, self.ads_note, value=t["ad_spend"] if t["ads_known"] else t.get("ad_spend_known"), delta=dl["ad_spend"], views=t["ad_views"],
                             clicks=t["ad_clicks"], orders=t["ad_orders"])
         drr = self._section("ads", "Реклама ÷ сумма заказов", "ok" if t["drr"] is not None else "none",
                             None if t["drr"] is not None else (self.ads_note or ("заказы загружены не за все дни" if t["known_days"] and not t["known"] else "заказов нет — делить не на что" if t["known"] and not t["orders_sum"] else sn)),

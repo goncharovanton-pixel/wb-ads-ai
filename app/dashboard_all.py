@@ -24,6 +24,7 @@ def _rows(series: list[list[dict]]) -> list[dict]:
         for m in METRICS:  # неизвестный день одного магазина — неизвестный общий день, а не провал графика
             vals = [r.get(m) for r in day]
             row[m] = None if m not in FUNNEL and any(v is None for v in vals) else _sum(vals)
+        row["ad_spend_known"] = _sum(r.get("ad_spend_known") for r in day)
         row["ads_known"] = all(r.get("ads_known") for r in day)
         row["known"] = all(r.get("known") for r in day)
         row["funnel_known"] = all(r.get("funnel_known") for r in day)
@@ -41,6 +42,7 @@ def _totals(ts: list[dict]) -> dict:
     for m in ("sales_qty", "sales_sum", "returns_qty"):  # выкупы части магазинов неизвестны — общих нет
         if any(x.get(m) is None for x in ts):
             t[m] = None
+    t["ad_spend_known"] = _sum(x.get("ad_spend_known") for x in ts)
     t["funnel_days"] = min((x.get("funnel_days") or 0 for x in ts), default=0)
     z = {m: t[m] if t[m] is not None else 0 for m in METRICS}
     t.update(derived(z, t["funnel_days"] > 0))
@@ -108,19 +110,24 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
     out = {"days": d0["days"], "from": d0["from"], "to": d0["to"],
            "current": _rows([d["current"] for _, d in parts]), "previous": _rows([d["previous"] for _, d in parts])}
     out["totals"] = _totals([d["totals"] for _, d in parts])
+    if excluded:  # охват не всех магазинов: суммы — только известная часть, общей доли нет
+        for row in (*out["current"], *out["previous"], out["totals"]):
+            row["known"] = row["ads_known"] = False
+            row["drr"] = None
     if any(d["prev_totals"].get("orders_sum") is None for _, d in parts):
         out["prev_totals"] = {k: None for k in out["totals"]}
     else:
         out["prev_totals"] = _totals([d["prev_totals"] for _, d in parts])
         if any(d["prev_totals"].get("ad_spend") is None for _, d in parts):
-            for k in ("ad_spend", "drr", "profit", "ctr", "cpc"):
+            for k in ("ad_spend", "ad_spend_known", "drr", "profit", "ctr", "cpc"):
                 out["prev_totals"][k] = None
     t, tp = out["totals"], out["prev_totals"]
     out["excluded"] = excluded
+    out["gaps"] = {k: "; ".join(tag(s, g) for s, d in parts if (g := (d.get("gaps") or {}).get(k))) for k in ("sales", "ads")}
     if excluded or not t["known"]:  # охват неполный: динамика части магазинов выглядела бы общей
         tp = out["prev_totals"] = {k: None for k in t}
     elif not t["ads_known"]:
-        tp = out["prev_totals"] = {**tp, **{k: None for k in ("ad_spend", "drr", "profit", "ctr", "cpc")}}
+        tp = out["prev_totals"] = {**tp, **{k: None for k in ("ad_spend", "ad_spend_known", "drr", "profit", "ctr", "cpc")}}
     out["profit_incomplete"] = bool(excluded) or any(d.get("profit_incomplete") for _, d in parts)
     out["ad_spend_unknown_margin"] = round(sum(d.get("ad_spend_unknown_margin") or 0 for _, d in parts), 2)
     out["delta"] = {k: _pct(t.get(k), tp.get(k)) for k in DELTA}

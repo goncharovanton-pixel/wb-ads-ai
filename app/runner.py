@@ -164,8 +164,8 @@ async def sync_seller(session, seller: Seller) -> int:
                               min(begin, history_begin).isoformat(), end.isoformat(), end.isoformat())
         if past:
             await ad_history.store(session, seller.id, past[0], past[3], [], past[1], past[2], end.isoformat(), backfill=True)
-    else:  # рекламы нет вовсе — это подтверждённый ноль, а не пропуск
-        await coverage.mark_days(session, seller.id, "ads", coverage.day_range(history_from, end.isoformat()), end.isoformat())
+    else:  # рекламы нет вовсе — это подтверждённый ноль, а не пропуск; прежние незакрытые пропуски остаются
+        await ad_history.store(session, seller.id, [], [], [], history_from, end.isoformat(), end.isoformat())
     await coverage.mark_ok(session, seller.id, "ads")
 
     old_items = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
@@ -183,8 +183,9 @@ async def sync_seller(session, seller: Seller) -> int:
         key = (r["advert_id"], r["nm_id"])
         st = stats.get(key, {})
         had = key in old_spend or bool((old_stats.get(key) or {}).get("views"))
-        partial = r["advert_id"] not in answered and (had or key in old_partial)
-        if partial:  # кампании нет в ответе: прежние цифры окна не обнуляем
+        lost_today = key not in stats and bool(old_spend.get(key, (0,))[0])  # расход за сегодня был, а в ответе товара нет
+        partial = lost_today or (r["advert_id"] not in answered and (had or key in old_partial))
+        if partial:  # кампании или товара нет в ответе: прежние цифры окна не обнуляем
             st = old_stats.get(key) or st
         spend_t = dayspend.carry_spend(*old_spend.get((r["advert_id"], r["nm_id"]), (None, None, None)),
                                        stats.get((r["advert_id"], r["nm_id"])), end.isoformat(), stamp)
@@ -514,8 +515,9 @@ async def pace_seller(session, seller: Seller) -> int:
     # частичный или пустой ответ WB: кампании без записи не обнуляем — сохраняем известный расход этих суток
     # (с прежним временем) или считаем неизвестным; темп и лимит по неизвестному не считаем
     for it in list(items) + list(paused):
-        it.stats_partial = it.advert_id not in answered and bool(
-            it.stats_partial or (it.spend_today is not None and it.spend_day == today))
+        lost_today = (it.advert_id, it.nm_id) not in stats and it.spend_day == today and bool(it.spend_today)
+        it.stats_partial = lost_today or (it.advert_id not in answered and bool(
+            it.stats_partial or (it.spend_today is not None and it.spend_day == today)))
         it.spend_today, it.spend_day, it.spend_at = dayspend.carry_spend(
             it.spend_today, it.spend_day, it.spend_at, stats.get((it.advert_id, it.nm_id)), today, stamp)
     await session.flush()

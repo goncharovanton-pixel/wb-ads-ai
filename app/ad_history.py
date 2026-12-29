@@ -8,40 +8,74 @@ AdDay = сумма по кампаниям + остаток старого аг�
 from datetime import date, timedelta
 from typing import Any, Iterable
 
-from sqlalchemy import func, inspect, select, text
+from sqlalchemy import delete, inspect, select, text
 
 from . import coverage, parsing
-from .models import AdCampaignDay, AdDay, AdLegacyDay
+from .models import AdCampaignDay, AdDay, AdGap, AdLegacyDay, DataDay
 
 FIELDS = ("spend", "views", "clicks", "orders", "atbs", "order_sum")
 BACKFILL_DAYS = 180   # 90 дней периода и 90 дней сравнения
 WINDOW = 31           # больше WB за один запрос не отдаёт
+CAMPAIGN_GAP = "WB не прислал статистику кампании "
 
 
 async def store(session, seller_id: int, raw: Any, asked: Iterable[int], active: Iterable[int],
                 begin: str, end: str, today: str, backfill: bool = False) -> dict[str, str]:
-    """Записать ответ fullstats за [begin, end] и отметить полноту дней. Возвращает неполные дни {день: причина}."""
-    await import_campaign_days(session, seller_id, {k: v for k, v in parsing.ad_campaign_days(raw).items() if begin <= k[2] <= end})
-    gaps: dict[str, str] = {}
-    answered = {adv.get("advertId") for adv in raw or []}
+    """Записать ответ fullstats за [begin, end] и отметить полноту дней. Возвращает неполные дни {день: причина}.
+
+    Пропуск запоминается по паре (кампания, день) в AdGap и снимается только ответом с этой кампанией за этот день:
+    повторная неполная загрузка, смена статуса или пропажа кампании из списка не делают день полным.
+    Расход, уже известный по (кампании, товару, дню) и не пришедший в ответе, сохраняется, а день — неполный."""
+    days = coverage.day_range(begin, end)
+    parsed = {k: v for k, v in parsing.ad_campaign_days(raw).items() if begin <= k[2] <= end}
+    stored = (await session.execute(select(AdCampaignDay.advert_id, AdCampaignDay.nm_id, AdCampaignDay.day,
+                                           AdCampaignDay.spend).where(
+        AdCampaignDay.seller_id == seller_id, AdCampaignDay.day >= begin, AdCampaignDay.day <= end))).all()
+    await import_campaign_days(session, seller_id, parsed)
+    answered = {int(adv["advertId"]) for adv in raw or [] if adv.get("advertId") is not None}
+    missing = set(asked) - answered
+
+    owed = await _owed(session, seller_id, begin, end)
+    new: set = set()
     if backfill:
         # По прошлому окну пропуск кампании не отличить от «расхода не было»: дни не считаем полными.
-        missing = set(asked) - answered
-        if missing:
-            note = f"WB не прислал статистику части кампаний ({len(missing)})"
-            gaps = {d: note for d in coverage.day_range(begin, end)}
+        new = {(d, adv) for adv in missing for d in days}
     else:
-        last_known = dict((await session.execute(select(AdCampaignDay.advert_id, func.max(AdCampaignDay.day)).where(
-            AdCampaignDay.seller_id == seller_id, AdCampaignDay.day >= begin, AdCampaignDay.day <= end)
-            .group_by(AdCampaignDay.advert_id))).all())
-        for adv in sorted(set(asked) - answered):
+        last_known: dict = {}
+        for adv, _, day, _ in stored:
+            last_known[adv] = max(day, last_known.get(adv, day))
+        for adv in missing:
             # кампания, о расходе которой мы ничего не знаем и которая не активна, пробелом не считается
             if adv not in last_known and adv not in set(active):
                 continue
-            for d in coverage.day_range(last_known.get(adv, begin), end):  # последний известный день мог быть неполным
-                gaps.setdefault(d, f"WB не прислал статистику кампании {adv}")
-    await coverage.mark_days(session, seller_id, "ads", coverage.day_range(begin, end), today, gaps)
+            new |= {(d, adv) for d in coverage.day_range(last_known.get(adv, begin), end)}  # последний известный день мог быть неполным
+    # кампания в ответе есть, а ранее известного расхода дня в нём нет — ответ по этому дню неполный
+    lost = {(day, adv) for adv, nm, day, spend in stored if adv in answered and spend and (adv, nm, day) not in parsed}
+    owed = {(d, a) for d, a in owed if a not in answered} | new | lost
+
+    await session.execute(delete(AdGap).where(AdGap.seller_id == seller_id, AdGap.day >= begin, AdGap.day <= end))
+    session.add_all([AdGap(seller_id=seller_id, advert_id=a, day=d) for d, a in owed])
+
+    gaps: dict[str, str] = {}
+    if backfill and missing:
+        gaps = {d: f"WB не прислал статистику части кампаний ({len(missing)})" for d in days}
+    for d, adv in sorted(owed):
+        gaps.setdefault(d, f"{CAMPAIGN_GAP}{adv}")
+    await coverage.mark_days(session, seller_id, "ads", days, today, gaps)
     return gaps
+
+
+async def _owed(session, seller_id: int, begin: str, end: str) -> set:
+    """Незакрытые пропуски {(день, кампания)}: из AdGap и из отметок дней, сделанных до появления AdGap."""
+    owed = {(r.day, r.advert_id) for r in (await session.scalars(select(AdGap).where(
+        AdGap.seller_id == seller_id, AdGap.day >= begin, AdGap.day <= end))).all()}
+    for r in (await session.scalars(select(DataDay).where(
+            DataDay.seller_id == seller_id, DataDay.source == "ads", DataDay.complete.is_(False),
+            DataDay.day >= begin, DataDay.day <= end))).all():
+        adv = (r.note or "").removeprefix(CAMPAIGN_GAP)
+        if adv != r.note and adv.isdigit():
+            owed.add((r.day, int(adv)))
+    return owed
 
 
 def backfill_window(oldest: str, today: str):
@@ -128,3 +162,4 @@ def rollback_ad_history(conn) -> None:
                                   "order_sum=MAX(order_sum, :order_sum) WHERE id=:i"), {**dict(r), "i": cur[0]})
     conn.execute(text("DROP TABLE IF EXISTS ad_campaign_days"))
     conn.execute(text("DROP TABLE IF EXISTS ad_days_legacy"))
+    conn.execute(text("DROP TABLE IF EXISTS ad_gaps"))

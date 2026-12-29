@@ -561,6 +561,15 @@ class DataDay(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class AdGap(Base):
+    """Кампания, за день которой WB ещё не отдал статистику. Пока строка есть, день рекламы неполный —
+    даже если следующий ответ эту кампанию уже не спрашивал или она перестала быть активной."""
+    __tablename__ = "ad_gaps"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+
+
 class SourceState(Base):
     """Последний успешный ответ и последняя ошибка источника данных кабинета (sales, ads, stock, finance)."""
     __tablename__ = "source_states"
