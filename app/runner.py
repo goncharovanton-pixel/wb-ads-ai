@@ -36,6 +36,7 @@ EXTERNAL_FREEZE_H = 6
 # кампаний, остальное время все циклы работают по сохранённым ставкам. Порции: новые, активные, затем
 # приостановленные по кругу.
 PAUSED_RESERVE = 10  # одна из скольких позиций порции остаётся приостановленным, даже если активных больше порции
+WINDOW_STATS = ("views", "clicks", "orders", "spend", "revenue")
 BID_STALE_H = 6      # ставка не подтверждена WB дольше — не повышаем: в кабинете она уже может быть другой
 
 
@@ -94,6 +95,16 @@ async def get_rule(session, seller_id: int) -> RuleRow:
     return rule
 
 
+async def distrust_snapshot(session, seller_id: int) -> None:
+    """Сбор статистики упал: прежние цифры остаются, но подтверждёнными не считаются — повышения, пополнения
+    и запуск по ним запрещены, а уже предложенные повышения снимаются. Следующий полный ответ снимает пометку."""
+    await session.execute(update(Item).where(Item.seller_id == seller_id, Item.status.in_(dayspend.LIVE_STATUSES))
+                          .values(stats_partial=True))
+    await session.execute(delete(Decision).where(Decision.seller_id == seller_id, Decision.status == "proposed",
+                                                 Decision.new_bid > Decision.old_bid))
+    await session.commit()
+
+
 async def sync_seller(session, seller: Seller) -> int:
     """Тянет кампании, ставки, минимальные ставки и статистику. Возвращает число строк."""
     client = WBClient(decrypt(seller.token_enc), seller.id)
@@ -136,7 +147,7 @@ async def sync_seller(session, seller: Seller) -> int:
         for (nm_id, zone), rub in found.items():
             floors[(advert_id, nm_id, zone)] = rub
 
-    stats = {}
+    stats, answered = {}, set()
     history_from = (end - timedelta(days=AD_HISTORY_DAYS - 1)).isoformat()
     finished = parsing.finished_campaigns(count, history_from)  # потраченное завершёнными остаётся в истории
     advert_ids = sorted({r["advert_id"] for r in rows} | set(statuses) | set(finished))
@@ -146,6 +157,7 @@ async def sync_seller(session, seller: Seller) -> int:
         history_begin = end - timedelta(days=AD_HISTORY_DAYS - 1)  # 30 дней — для прибыли за месяц
         raw = await client.fullstats(advert_ids, min(begin, history_begin).isoformat(), end.isoformat())
         stats = parsing.fullstats(raw, today=end.isoformat(), since=begin.isoformat())
+        answered = {a.get("advertId") for a in raw or []}
         # история по кампании/товару/дню: только upsert пришедших ключей — неполный ответ и смена статуса 9 → 7 не обнуляют
         past = await _older_stats(session, seller.id, client, count, statuses, end.isoformat())
         await ad_history.store(session, seller.id, raw, advert_ids, [a for a, st in statuses.items() if st == 9],
@@ -162,14 +174,21 @@ async def sync_seller(session, seller: Seller) -> int:
     old_spend = {(i.advert_id, i.nm_id): (i.spend_today, i.spend_day, i.spend_at) for i in old_items
                  if i.spend_today is not None and i.spend_day == end.isoformat()}
     stamp = now()
+    old_stats = {(i.advert_id, i.nm_id): {k: getattr(i, k) for k in WINDOW_STATS} for i in old_items}
+    old_partial = {(i.advert_id, i.nm_id) for i in old_items if i.stats_partial}
     old_at = {(i.advert_id, i.nm_id, i.placement): i.bid_at for i in old_items}
     _note_external(session, seller.id, old_bids, rows)
     await session.execute(delete(Item).where(Item.seller_id == seller.id))
     for r in rows:
-        st = stats.get((r["advert_id"], r["nm_id"]), {})
+        key = (r["advert_id"], r["nm_id"])
+        st = stats.get(key, {})
+        had = key in old_spend or bool((old_stats.get(key) or {}).get("views"))
+        partial = r["advert_id"] not in answered and (had or key in old_partial)
+        if partial:  # кампании нет в ответе: прежние цифры окна не обнуляем
+            st = old_stats.get(key) or st
         spend_t = dayspend.carry_spend(*old_spend.get((r["advert_id"], r["nm_id"]), (None, None, None)),
                                        stats.get((r["advert_id"], r["nm_id"])), end.isoformat(), stamp)
-        session.add(Item(seller_id=seller.id, **r,
+        session.add(Item(seller_id=seller.id, **r, stats_partial=partial,
                          min_bid=floors.get((r["advert_id"], r["nm_id"], r["placement"])),
                          bid_at=stamp if r["advert_id"] in got else old_at.get((r["advert_id"], r["nm_id"], r["placement"])),
                          views=st.get("views", 0), clicks=st.get("clicks", 0),
@@ -229,6 +248,13 @@ async def apply_decision(session, seller: Seller, d: Decision, source: str = "us
             d.status = "rejected" if v.code in ("stale", "old", "noop") else "failed"
         d.error = f"Отказ финальной проверки: {v.reason}"[:500]
         return
+    if d.new_bid > it.bid:
+        ds = dayspend.day_spend((await session.scalars(select(Item).where(Item.seller_id == seller.id))).all(),
+                                msk_now().date().isoformat())
+        why = ds.blocks_raise(d.nm_id, prod.daily_budget if prod else None, seller.daily_cap)
+        if why:
+            d.status, d.error = "rejected", f"Отказ финальной проверки: не повышаем — {why}"[:500]
+            return
     client = WBClient(decrypt(seller.token_enc), seller.id)
     try:
         await client.set_bid(d.advert_id, d.nm_id, d.placement, d.new_bid)
@@ -356,6 +382,8 @@ async def decide_seller(session, seller: Seller) -> int:
                     res = dataclasses.replace(res, reason=f"{res.reason} ({ds.lag_note()})")
         else:
             res = econ
+        if res.new_bid is not None and res.new_bid > it.bid and ds.blocks_raise(it.nm_id, budget, seller.daily_cap):
+            continue  # без подтверждённых данных не повышаем
         if res.new_bid is not None and res.new_bid > it.bid and it.bid_at is not None \
                 and now() - _aware(it.bid_at) > timedelta(hours=BID_STALE_H):
             continue  # ставка давно не сверялась с WB: повышать от старой цифры нельзя
@@ -471,11 +499,23 @@ async def pace_seller(session, seller: Seller) -> int:
     today = msk_now().date().isoformat()
     # расход берём и по кампаниям на паузе: они тоже тратили сегодня и входят в дневной лимит
     stat_ids = sorted(set(ids) | {i.advert_id for i in paused})
-    stats = parsing.fullstats(await client.fullstats(stat_ids, today, today), today=today)
+    seller_id = seller.id
+    try:
+        raw = await client.fullstats(stat_ids, today, today)
+    except WBWait:  # наше окно WB: не сбой, свежесть оценивается по возрасту
+        raise
+    except Exception:
+        await session.rollback()
+        await distrust_snapshot(session, seller_id)
+        raise
+    stats = parsing.fullstats(raw, today=today)
+    answered = {a.get("advertId") for a in raw or []}
     stamp = now()
     # частичный или пустой ответ WB: кампании без записи не обнуляем — сохраняем известный расход этих суток
     # (с прежним временем) или считаем неизвестным; темп и лимит по неизвестному не считаем
     for it in list(items) + list(paused):
+        it.stats_partial = it.advert_id not in answered and bool(
+            it.stats_partial or (it.spend_today is not None and it.spend_day == today))
         it.spend_today, it.spend_day, it.spend_at = dayspend.carry_spend(
             it.spend_today, it.spend_day, it.spend_at, stats.get((it.advert_id, it.nm_id)), today, stamp)
     await session.flush()
@@ -529,7 +569,10 @@ async def run_seller(sid: int):
                 await session.refresh(seller)
                 ads_error = f"Реклама: {e}"[:500]
                 await coverage.mark_error(session, seller.id, "ads", str(e))
-                await session.commit()
+                if isinstance(e, WBWait):
+                    await session.commit()
+                else:
+                    await distrust_snapshot(session, seller.id)
             try:
                 from . import sales_runner
                 await sales_runner.sync_sales(session, seller)
@@ -570,10 +613,10 @@ async def run_seller(sid: int):
 
 async def cabinet_spend(session, seller_id: int):
     """Расход кабинета на рекламу за сутки МСК, ₽ — по кампаниям во всех статусах;
-    None — по какой-то кампании нет свежего расхода (WB не прислал или данные прошлых суток)."""
+    None — по какой-то кампании расход не подтверждён (WB не прислал, просрочен или прошлых суток)."""
     items = (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all()
     ds = dayspend.day_spend(items, msk_now().date().isoformat())
-    return None if ds.cabinet_unknown else ds.cabinet
+    return None if ds.doubt else ds.cabinet
 
 
 CAP_ATTEMPT_TTL = timedelta(minutes=10)  # «попытка» моложе — её ведёт параллельный цикл
@@ -625,6 +668,9 @@ async def _resume_capped(session, seller: Seller, client, today: str) -> str:
             cp.updated_at = now()
             await session.commit()
             continue
+        if await session.scalar(select(Item.id).where(Item.seller_id == seller.id, Item.advert_id == cp.advert_id,
+                                                      Item.stats_partial.is_(True)).limit(1)):
+            continue  # WB не подтвердил расход кампании — не запускаем
         spent = await cabinet_spend(session, seller.id)
         if seller.daily_cap and (spent is None or spent >= seller.daily_cap):
             continue  # потолок на сегодня уже достигнут или расход неизвестен — ждём
@@ -662,8 +708,9 @@ async def enforce_cap(session, seller: Seller) -> str:
     msg = await _resume_capped(session, seller, client, today)
     if not seller.daily_cap:
         return msg
-    spent = await cabinet_spend(session, seller.id)
-    if spent is None or spent < seller.daily_cap:
+    # для паузы хватает известной части расхода: она уже не меньше потолка
+    spent = dayspend.day_spend((await session.scalars(select(Item).where(Item.seller_id == seller.id))).all(), today).cabinet
+    if spent < seller.daily_cap:
         return msg
     ai = {p.nm_id for p in (await session.scalars(select(Product).where(
         Product.seller_id == seller.id, Product.ai_enabled.is_(True)))).all()}

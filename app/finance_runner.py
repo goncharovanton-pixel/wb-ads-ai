@@ -143,6 +143,9 @@ async def get_report(session, seller_id: int, days: int = 30) -> dict:
         kinds[(d.name, d.kind)] = kinds.get((d.name, d.kind), 0.0) + d.amount
     report["deductions"] = sorted(({"name": n, "kind": k, "amount": round(v, 2)} for (n, k), v in kinds.items()),
                                   key=lambda x: -abs(x["amount"]))
+    from . import coverage
+    _, gaps = await coverage.known_days(session, seller_id, "ads", since, until)
+    report["ads_gaps"] = coverage.gap_text(gaps)  # непусто — расход на рекламу неполный, прибыль завышена
     report["period"] = {"days": days, "from": since, "to": until,
                         "last_report_day": max((r["day"] for r in fin), default=None)}
     return report

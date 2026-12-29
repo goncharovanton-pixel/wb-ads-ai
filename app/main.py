@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, inspect, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import notify, reports
+from . import dayspend, notify, reports
 from .ad_history import snapshot_legacy_ad_days
 from .cap_migration import migrate_cap_pauses
 from . import advisor, backup, budget, budget_runner, cluster_runner, comms, comms_runner, costs, coverage, dashboard, factors, factors_runner, finance, finance_runner, fulfillment, llm, manager, market, memory, news_runner, pricing, runner, sales as sales_logic, sales_runner, supply, supply_requests, taxes, wb_client, wb_news
@@ -100,7 +100,7 @@ def _ensure_columns(conn):
         "ad_days": {"views": "INTEGER DEFAULT 0", "clicks": "INTEGER DEFAULT 0", "orders": "INTEGER DEFAULT 0",
                     "atbs": "INTEGER DEFAULT 0", "order_sum": "FLOAT DEFAULT 0"},
         "items": {"bid_at": "DATETIME", "spend_today": "FLOAT DEFAULT 0", "spend_day": "VARCHAR(10)", "spend_at": "DATETIME", "z_views": "INTEGER", "z_clicks": "INTEGER",
-                  "z_orders": "INTEGER", "z_spend": "FLOAT"},
+                  "z_orders": "INTEGER", "z_spend": "FLOAT", "stats_partial": f"BOOLEAN DEFAULT {false}"},
         "finance_days": {"rebill": "FLOAT DEFAULT 0", "deduction_ads": "FLOAT DEFAULT 0", "deduction_loan": "FLOAT DEFAULT 0",
                          "base": "FLOAT DEFAULT 0", "commission_rub": "FLOAT DEFAULT 0"},
         "sellers": {"reviews_mode": "VARCHAR(10) DEFAULT 'draft'", "reviews_auto_min": "INTEGER DEFAULT 4",
@@ -587,12 +587,15 @@ def _campaigns(items) -> dict:
     Статистика у зон одной кампании общая, поэтому суммы считаются по кампаниям, а не по строкам.
     """
     out: dict = {}
+    today = runner.msk_now().date().isoformat()
     for it in items:
         camp = out.setdefault(it.nm_id, {}).setdefault(it.advert_id, {
             "advert_id": it.advert_id, "name": it.name, "status": it.status,
             "bid_type": it.bid_type, "payment_type": it.payment_type,
             "views": it.views, "clicks": it.clicks, "orders": it.orders, "spend": it.spend,
-            "revenue": it.revenue, "spend_today": it.spend_today or 0.0, "placements": []})
+            "revenue": it.revenue, "placements": [], "partial": bool(it.stats_partial),
+            # вчерашнее и неприсланное — неизвестно, а не ноль
+            "spend_today": it.spend_today if it.spend_day == today else None})
         camp["placements"].append({"placement": it.placement, "bid": it.bid, "min_bid": it.min_bid,
                                    "zone": None if it.z_views is None else {
                                        "views": it.z_views, "clicks": it.z_clicks,
@@ -600,8 +603,18 @@ def _campaigns(items) -> dict:
     return out
 
 
+def _spend_today(camps) -> tuple:
+    """(известная часть расхода за сегодня или None, есть ли неподтверждённое). Завершённые сегодня не тратят."""
+    live = [c for c in camps if c["status"] in dayspend.LIVE_STATUSES or c["spend_today"] is not None]
+    known = [c["spend_today"] for c in live if c["spend_today"] is not None]
+    partial = len(known) < len(live) or any(c["partial"] for c in live)
+    return (None if live and not known else round(sum(known), 2)), partial
+
+
 def _totals(camps) -> dict:
-    t = {k: sum(c[k] for c in camps) for k in ("views", "clicks", "orders", "spend", "revenue", "spend_today")}
+    camps = list(camps)
+    t = {k: sum(c[k] for c in camps) for k in ("views", "clicks", "orders", "spend", "revenue")}
+    t["spend_today"], t["spend_today_partial"] = _spend_today(camps)
     t["ctr"] = round(t["clicks"] / t["views"] * 100, 2) if t["views"] else None
     t["cpc"] = round(t["spend"] / t["clicks"], 2) if t["clicks"] else None
     t["drr"] = round(t["spend"] / t["revenue"] * 100, 1) if t["revenue"] else None
@@ -619,11 +632,16 @@ async def sellers(user: Principal = Depends(auth), session: AsyncSession = Depen
         since7 = (runner.msk_now().date() - timedelta(days=6)).isoformat()
         q7, s7 = (await session.execute(select(func.sum(SaleDay.orders_qty), func.sum(SaleDay.orders_sum)).where(
             SaleDay.seller_id == s.id, SaleDay.day >= since7))).one()
-        d.update(orders_qty_7=q7 or 0, orders_sum_7=round(s7 or 0, 2))
+        sales_days, _ = await coverage.known_days(session, s.id, "sales", since7, runner.msk_now().date().isoformat())
+        if q7 is None and not sales_days:  # заказы за неделю не загружались: это не ноль
+            d.update(orders_qty_7=None, orders_sum_7=None)
+        else:
+            d.update(orders_qty_7=q7 or 0, orders_sum_7=round(s7 or 0, 2))
         d.update(products=len(by_nm), campaigns=len(unique),
                  active_campaigns=sum(1 for c in unique if c["status"] == 9),
                  spend=round(sum(c["spend"] for c in camps), 2),
-                 spend_today=round(sum(c["spend_today"] for c in camps), 2))
+                 spend_today=_spend_today(camps)[0],
+                 spend_today_partial=_spend_today(camps)[1])
         out.append(d)
     return out
 
@@ -658,7 +676,7 @@ async def overview(seller_id: int, user: Principal = Depends(auth), session: Asy
             "photo": p.photo if p else None,
             "pending": pending.get(nm_id, 0), "external_bids_24h": nm_id in external,
             "pace": None if not budget else {
-                "budget": budget, "spent": round(totals["spend_today"], 2),
+                "budget": budget, "spent": totals["spend_today"], "partial": totals["spend_today_partial"],
                 "plan": round(budget * share, 2), "share": round(share, 3)},
             "settings": {
                 "margin": p.margin if p else None, "buyout_pct": p.buyout_pct if p else 100.0,
@@ -1349,6 +1367,8 @@ async def refresh(seller_id: int, session: AsyncSession = Depends(get_session)):
             await _reset(session, seller)
             await coverage.mark_error(session, seller_id, "ads", str(e))
             await session.commit()
+            if not isinstance(e, wb_client.WBWait):
+                await runner.distrust_snapshot(session, seller_id)
             raise HTTPException(502, f"Не удалось получить данные WB: {e}")
         result = {"rows": rows, "decisions": 0, "clusters": 0, "cluster_actions": 0,
                   "cluster_error": None, "sales_rows": 0, "sales_error": None}
@@ -1421,8 +1441,10 @@ async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_sessio
     camps: dict[int, dict] = {}
     for it in (await session.scalars(select(Item).where(Item.seller_id == seller_id))).all():
         c = camps.setdefault(int(it.advert_id), {"advert_id": int(it.advert_id), "name": it.name, "status": it.status,
-                                                 "spend_today": 0.0, "nm_ids": []})
-        c["spend_today"] += it.spend_today or 0
+                                                 "spend_today": None, "partial": False, "nm_ids": []})
+        c["partial"] = c["partial"] or bool(it.stats_partial)
+        if it.spend_day == runner.msk_now().date().isoformat() and it.spend_today is not None:
+            c["spend_today"] = (c["spend_today"] or 0) + it.spend_today
         if it.nm_id not in c["nm_ids"]:
             c["nm_ids"].append(it.nm_id)
     rules = {int(r.advert_id): as_dict(r) for r in (await session.scalars(
@@ -1437,13 +1459,14 @@ async def get_budgets(seller_id: int, session: AsyncSession = Depends(get_sessio
         error = f"WB не ответил: {e}"
     for a, c in camps.items():
         c["budget"] = totals.get(a)
-        c["spend_today"] = round(c["spend_today"], 2)
+        if c["spend_today"] is not None:
+            c["spend_today"] = round(c["spend_today"], 2)
         c["rule"] = rules.get(a) or {"advert_id": a, "enabled": False, "threshold": 500.0, "amount": 1000.0,
                                      "daily_cap": 3000.0, "source": 1, "start_after": False}
         c["topped_today"] = await budget_runner.topped_today(session, seller_id, a)
     log_rows = (await session.scalars(select(BudgetTopup).where(BudgetTopup.seller_id == seller_id)
                                       .order_by(BudgetTopup.id.desc()).limit(100))).all()
-    return {"campaigns": sorted(camps.values(), key=lambda c: (c["status"] not in budget.TOPUP_STATUSES, -c["spend_today"])),
+    return {"campaigns": sorted(camps.values(), key=lambda c: (c["status"] not in budget.TOPUP_STATUSES, -(c["spend_today"] or 0))),
             "balance": {k: balance.get(k) for k in ("balance", "net", "bonus")}, "error": error,
             "sources": {k: v[0] for k, v in budget.SOURCES.items()}, "min_deposit": budget.MIN_DEPOSIT,
             "dry_run": settings.dry_run, "log": [as_dict(r) for r in log_rows]}
@@ -2164,7 +2187,7 @@ async def _brief_data(session, seller_id: int) -> dict:
     events = [as_dict(e) for e in (await session.scalars(select(WbEvent).where(
         WbEvent.seller_id == seller_id, WbEvent.date >= since))).all()]
     t = fin["totals"]
-    return {"costs_30d": {**dashboard.revenue_structure(t, fin["shop_costs"]), "ads": t.get("ads"),
+    return {"costs_30d": {**dashboard.revenue_structure(t, fin["shop_costs"]), "ads": t.get("ads"), "ads_gaps": fin["ads_gaps"],
                           "missing_cost_products": len(fin["missing_cost"]), "tax_label": t.get("tax_label")},
             "fulfillment": _fulfillment_compact(await _fulfillment(session, seller_id)),
             "supply": {"totals": plan["totals"], "fbs_share": plan.get("fbs_share"),
@@ -3197,7 +3220,7 @@ async def manager_chat(seller_id: int, body: ChatIn, user: Principal = Depends(a
                 "logistics", "rebill", "storage", "penalty", "ads", "cost_price", "profit", "profit_per_unit",
                 "margin_pct", "abc_revenue", "abc_profit")
         digest["fulfillment"] = _fulfillment_compact(await _fulfillment(session, seller_id), limit=40)
-        digest["finance_30d"] = {"period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
+        digest["finance_30d"] = {"ads_gaps": fin["ads_gaps"], "period": fin["period"], "totals": fin["totals"], "shop_costs": fin["shop_costs"],
                                  "missing_cost": fin["missing_cost"],
                                  "products": [{k: p[k] for k in keep} for p in fin["products"][:150]]}
     digest["memory"] = await _memory_ctx(session, seller_id, user)

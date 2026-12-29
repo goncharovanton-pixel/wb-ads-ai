@@ -14,6 +14,7 @@ from sqlalchemy import delete, select
 
 from . import advisor, factors, memory
 from .config import settings
+from . import coverage
 from .models import AdDay, AiLog, FunnelDay, MemoryNote, ProductDay, SaleDay, Stock
 from .runner import msk_now
 from .wb_client import WBError
@@ -91,7 +92,9 @@ async def build(session, seller_id: int, window: int = WINDOW_DAYS) -> dict:
              for p in (await session.scalars(select(ProductDay).where(ProductDay.seller_id == seller_id, ProductDay.day >= start))).all()]
     info = {s.nm_id: {"article": s.article, "subject": s.subject, "title": s.title}
             for s in (await session.scalars(select(Stock).where(Stock.seller_id == seller_id))).all()}
-    rep = factors.report(days, sales, funnel, ads, snaps, info)
+    ads_known, _ = await coverage.known_days(session, seller_id, "ads", start, days[-1])
+    sales_known, _ = await coverage.known_days(session, seller_id, "sales", start, days[-1])
+    rep = factors.report(days, sales, funnel, ads, snaps, info, ads_known=ads_known, sales_known=sales_known)
     last = await session.scalar(select(AiLog).where(AiLog.seller_id == seller_id, AiLog.kind == "factors")
                                 .order_by(AiLog.id.desc()).limit(1))
     rep["learned"] = {"at": last.created_at, "text": last.answer, "model": last.model} if last else None

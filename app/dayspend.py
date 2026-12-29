@@ -23,10 +23,27 @@ class DaySpend:
     cabinet: float = 0.0                          # известный расход кабинета, ₽
     cabinet_unknown: bool = False                 # есть кампания без свежего расхода
     lag_min: Optional[float] = None               # возраст самого старого значения, мин (None — нет данных)
+    partial_nm: set = field(default_factory=set)  # товары, чью кампанию WB не прислал в последнем ответе
+    doubt_nm: set = field(default_factory=set)    # товары без подтверждения: неизвестно, пропущено или просрочено
+
+    @property
+    def doubt(self) -> bool:
+        """Расход кабинета не подтверждён: известная сумма — только нижняя граница."""
+        return bool(self.doubt_nm)
 
     @property
     def lagging(self) -> bool:
         return self.lag_min is not None and self.lag_min > STALE_MIN
+
+    def blocks_raise(self, nm: int, budget, cap) -> str:
+        """Почему ставку товара нельзя повышать (пустая строка — можно)."""
+        if nm in self.partial_nm:
+            return "WB не прислал статистику кампании в последнем ответе"
+        if budget and nm in self.doubt_nm:
+            return "расход товара за сутки не подтверждён"
+        if cap and self.doubt:
+            return "расход кабинета за сутки не подтверждён"
+        return ""
 
     def lag_note(self) -> str:
         if self.lag_min is None:
@@ -52,11 +69,16 @@ def day_spend(items, today: str, t_now: Optional[datetime] = None) -> DaySpend:
             continue
         seen.add(key)
         fresh = it.spend_today is not None and getattr(it, "spend_day", None) == today
-        if not fresh and getattr(it, "status", 9) not in LIVE_STATUSES:
+        live = getattr(it, "status", 9) in LIVE_STATUSES
+        if not fresh and not live:
             continue  # завершённая/отклонённая кампания сегодня не тратит
+        if live and getattr(it, "stats_partial", False):
+            out.partial_nm.add(it.nm_id)
+            out.doubt_nm.add(it.nm_id)
         if not fresh:
             out.unknown_nm.add(it.nm_id)
             out.cabinet_unknown = True
+            out.doubt_nm.add(it.nm_id)
             out.by_nm.setdefault(it.nm_id, 0.0)
             continue
         out.by_nm[it.nm_id] = out.by_nm.get(it.nm_id, 0.0) + (it.spend_today or 0.0)
@@ -64,6 +86,8 @@ def day_spend(items, today: str, t_now: Optional[datetime] = None) -> DaySpend:
         age = _age_min(getattr(it, "spend_at", None), t_now)
         if age is not None and (out.lag_min is None or age > out.lag_min):
             out.lag_min = age
+        if live and age is not None and age > STALE_MIN:
+            out.doubt_nm.add(it.nm_id)
     return out
 
 

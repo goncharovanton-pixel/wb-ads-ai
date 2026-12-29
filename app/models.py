@@ -235,6 +235,8 @@ class Item(Base):
     spend_today: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # None — WB не прислал расход (не ноль!)
     spend_day: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # сутки МСК, за которые получен spend_today
     spend_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # когда получен
+    # в последнем ответе WB этой кампании не было (или сбор упал): цифры прежние, не подтверждены
+    stats_partial: Mapped[bool] = mapped_column(Boolean, default=False)
     # статистика именно этой зоны (поиск — по кластерам, рекомендации — остаток); None — не делится
     z_views: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     z_clicks: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
