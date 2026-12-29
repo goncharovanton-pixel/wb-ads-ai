@@ -10,13 +10,13 @@ import zipfile
 
 import pypdfium2
 import segno
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response
 
 from .. import config
 from ..auth import Principal
 from ..main import auth
-from . import files, layout, symbols
+from . import a4, files, layout, symbols
 from .schema import MAX_COPIES, MAX_LABELS, MAX_ROWS, Batch, QrIn
 
 router = APIRouter(prefix="/api/labels")
@@ -127,7 +127,29 @@ async def import_file(file: UploadFile = File(...), user: Principal = Depends(au
 @router.get("/options")
 async def options(user: Principal = Depends(auth)):
     return {"pictograms": symbols.PICTOGRAMS, "max_rows": MAX_ROWS, "max_copies": MAX_COPIES, "max_labels": MAX_LABELS,
-            "editor": config.settings.label_editor}
+            "editor": config.settings.label_editor, "a4": config.settings.label_a4}
+
+
+@router.post("/a4")
+async def a4_to_thermal(file: UploadFile = File(...), cols: int = Form(..., ge=1, le=4), rows: int = Form(..., ge=1, le=8),
+                        width: float = Form(..., ge=20, le=210), height: float = Form(..., ge=20, le=297),
+                        margin_x: float = Form(0, ge=0, le=40), margin_y: float = Form(0, ge=0, le=40),
+                        gap_x: float = Form(0, ge=0, le=20), gap_y: float = Form(0, ge=0, le=20),
+                        user: Principal = Depends(auth)):
+    if not config.settings.label_a4:
+        raise HTTPException(404, "Перевод листа А4 выключен на этом сервере")
+    content = await file.read(a4.MAX_FILE + 1)
+
+    def work():
+        with _LOCK:
+            return a4.convert(content, cols, rows, width, height, margin_x, margin_y, gap_x, gap_y)
+    try:
+        data, info = await asyncio.to_thread(work)
+    except a4.A4Fault as e:
+        return JSONResponse({"detail": str(e)}, status_code=422, headers=NO_STORE)
+    r = _file(data, "application/pdf", "thermal.pdf")
+    r.headers.update({"X-Labels": str(info["labels"]), "X-Empty": str(info["empty"]), "X-Scale": str(info["scale"])})
+    return r
 
 
 @router.post("/check")

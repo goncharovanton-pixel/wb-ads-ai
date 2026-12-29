@@ -34,7 +34,7 @@ const MORE = [["brand", "Бренд", "text"], ["country", "Страна", "text
 const KIND = { product: "Товар", box: "Короб/паллета", care: "Наклейка ухода" };
 
 let pictograms = {}, rows = [], tab = "quick", page = 1, pages = 1, errors = {}, previewUrl = "", qrUrl = "";
-let design = null, selected = 0, editor = false;
+let design = null, selected = 0, editor = false, a4On = false;
 let layout = null, dirty = false, imported = [], found = new Map(), picked = new Map(), catalogTotal = 0, catalogSeq = 0, transferRow = null, targets = [];
 
 const blank = (kind = "product") => ({ kind, symbology: kind === "box" ? "code128" : "ean13", code: "", name: "", copies: 1, pictograms: [] });
@@ -166,6 +166,22 @@ async function run(kind, row) {
     drawRows();
     $("#msg").textContent = e.message; $("#msg").className = "err";
   }
+}
+async function convertA4() {
+  const file = $("#a4File").files[0], msg = $("#a4Msg");
+  msg.className = "";
+  if (!file) { msg.textContent = "Выберите PDF"; msg.className = "err"; return; }
+  const form = new FormData();
+  form.append("file", file);
+  for (const [k, id] of [["cols", "a4Cols"], ["rows", "a4Rows"], ["width", "a4W"], ["height", "a4H"], ["margin_x", "a4Mx"], ["margin_y", "a4My"], ["gap_x", "a4Gx"], ["gap_y", "a4Gy"]])
+    form.append(k, $("#" + id).value);
+  msg.textContent = "Готовим…";
+  try {
+    const r = await call("a4", form);
+    const n = r.headers.get("X-Labels"), empty = r.headers.get("X-Empty"), scale = Math.round(Number(r.headers.get("X-Scale")) * 100);
+    download(await r.blob(), "thermal.pdf");
+    msg.textContent = `Наклеек: ${n}, пустых ячеек: ${empty}, масштаб: ${scale} %. ` + (scale < 100 ? "Наклейки уменьшены: проверьте код сканером до печати партии." : "Перед печатью партии проверьте одну сканером.");
+  } catch (e) { msg.textContent = e.message; msg.className = "err"; }
 }
 async function makeQr() {
   $("#qrMsg").textContent = ""; $("#qrimg").hidden = true; $("#qrSave").hidden = true;
@@ -496,6 +512,7 @@ document.addEventListener("click", (e) => {
   if (act === "import-add" || act === "import-replace") return guard("#msg", () => applyImport(act === "import-replace"));
   if (act === "lookup" || act.startsWith("catalog-")) return guard("#catalogMsg", () => catalogAction(act));
   const copy = (it) => ({ ...it, pictograms: [...it.pictograms] });
+  if (act === "a4") return convertA4();
   if (act === "qr") return makeQr();
   if (act === "preview" || act === "pdf" || act === "print" || act === "zip") { page = 1; return run(act); }
   if (act === "row-preview" || act === "row-pdf" || act === "row-print") { page = 1; return run(act.slice(4), i); }
@@ -519,8 +536,8 @@ window.addEventListener("beforeunload", (e) => { if (dirty && rows.some((r) => r
 
 (async () => {
   if (!token) { $("#login").hidden = false; return; }
-  try { ({ pictograms, editor } = await (await call("options")).json()); } catch (e) { $("#login").hidden = false; return; }
-  rows = [blank()]; drawSettings(); drawRows(); $("#app").hidden = false;
+  try { ({ pictograms, editor, a4: a4On } = await (await call("options")).json()); } catch (e) { $("#login").hidden = false; return; }
+  rows = [blank()]; drawSettings(); drawRows(); $("#app").hidden = false; $("#a4Box").hidden = !a4On;
   $("#designNew").replaceChildren(...BLOCKS.map(([v, t]) => el("option", { value: v, textContent: t })));
   drawDesign();
   const query = new URLSearchParams(location.search);  // переход из карточки товара

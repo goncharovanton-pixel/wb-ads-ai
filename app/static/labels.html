@@ -54,6 +54,15 @@ a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 <div class="row"><button class="ghost" data-act="template">Скачать шаблон</button><button class="ghost" data-act="export">Выгрузить партию в XLSX</button></div>
 <label style="margin-top:8px">Файл для загрузки<input id="importFile" type="file" accept=".xlsx,.csv"></label>
 <div id="importPreview"></div></details></section>
+<section id="a4Box" hidden><details><summary>Лист А4 → термопринтер</summary>
+<p class="sub">Ваш PDF с наклейками на А4 раскладывается по одной на страницу без перерисовки и изменения пропорций. Пустые ячейки пропускаются. Файл до 5 МБ, он не сохраняется.</p>
+<div class="g"><label>PDF<input id="a4File" type="file" accept=".pdf,application/pdf"></label>
+<label>Колонок на листе<input id="a4Cols" type="number" min="1" max="4" value="2"></label><label>Рядов на листе<input id="a4Rows" type="number" min="1" max="8" value="2"></label>
+<label>Этикетка: ширина, мм<input id="a4W" type="number" min="20" max="210" value="100"></label><label>Этикетка: высота, мм<input id="a4H" type="number" min="20" max="297" value="150"></label>
+<label>Поле слева и справа, мм<input id="a4Mx" type="number" min="0" max="40" value="0"></label><label>Поле сверху и снизу, мм<input id="a4My" type="number" min="0" max="40" value="0"></label>
+<label>Зазор между колонками, мм<input id="a4Gx" type="number" min="0" max="20" value="0"></label><label>Зазор между рядами, мм<input id="a4Gy" type="number" min="0" max="20" value="0"></label></div>
+<div class="row" style="margin-top:8px"><button data-act="a4">Перевести и скачать</button></div>
+<p id="a4Msg" role="status"></p></details></section>
 <section><details id="catalogBox"><summary>Из каталога WB / Ozon</summary>
 <p class="sub">Только то, что уже загружено в сервис: запросов к площадкам отсюда нет. Штрихкоды есть у товаров WB; для Ozon код нужно ввести вручную.</p>
 <div class="g"><label>Магазин<select id="shop"></select></label><label>Артикул, название или штрихкод<input id="catalogQ" type="search"></label></div>

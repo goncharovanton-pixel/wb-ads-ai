@@ -38,6 +38,8 @@ class Settings:
     comms_minutes: int = int(os.getenv("COMMS_MINUTES", "30"))  # цикл отзывов и чатов
     # Этикетки: редактор своего дизайна наклейки. false — раздел работает как раньше
     label_editor: bool = _bool("LABEL_EDITOR", False)
+    # Этикетки: перевод листа А4 (PDF пользователя) под термопринтер. false — раздела нет
+    label_a4: bool = _bool("LABEL_A4", False)
 
 
 settings = Settings()
