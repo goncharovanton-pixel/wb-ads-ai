@@ -1339,6 +1339,9 @@ function connSection(conns) {
       ${isOwner() ? `<div class="conn add"><b>Подключить ещё кабинет</b><span class="mute" style="font-size:13px">Wildberries или Ozon: каждый кабинет — со своим токеном. Можно несколько кабинетов одной площадки.</span>
         <a class="lk" href="#/shops/add">Добавить магазин</a></div>` : ""}</div></section>`;
 }
+// Заказов нет ни у одного магазина: показываем только известную часть расхода и чего не хватает
+const adsOnlyCover = (d) => `<div class="cover" style="margin:0"><b>Заказы не загружены: известна только часть расхода на рекламу, прибыль и ДРР не посчитать</b>${d.excluded.map((x) => `<span>${esc(x.name)} — ${esc(x.reason)}</span>`).join("")}${d.gaps.ads ? `<span>Реклама — ${esc(d.gaps.ads)}</span>` : ""}</div>`;
+const adsOnlyChart = (d) => `<section style="margin-top:18px"><h2>Известный расход на рекламу по дням</h2><p class="sub">Только известная часть, настоящий расход может быть больше. Дни без данных пропущены.</p>${lineChart("chAds", d.current.map((r) => r.day), [{ name: "Расход на рекламу, ₽", values: d.current.map((r) => r.ad_spend_known), color: "var(--s1)" }])}</section>`;
 let shopsData = null;
 async function viewShops() {
   const [list, sm, conns, all] = await Promise.all([api("/sellers"), api(`/summary?days=${sumDays}`), api("/connections"),
@@ -1395,9 +1398,9 @@ function renderShops() {
           <span style="background:#f0f1f4;border-radius:4px;height:12px;overflow:hidden"><i style="display:block;height:100%;width:${!v ? 0 : Math.max(2, Math.abs(v) / max * 100)}%;background:${v < 0 ? "var(--s8)" : color(x.id)};border-radius:0 4px 4px 0"></i></span>
           <b class="num" style="text-align:right">${v == null ? "—" : num(v, dg)}${best && best.x.id === x.id && vals.length > 1 ? " ★" : ""}</b></div>`).join("")}</div>`;
     }).join("")}</div><p class="mute" style="font-size:12.5px;margin-bottom:0">★ — лучший магазин по показателю. Цвет полосы — цвет магазина на графике.</p></section>` : "";
-  const body = all && all.current ? dashBody("all", all, compare + chart)
-    + (all.failed && all.failed.length ? `<p class="down">Не удалось собрать сводку: ${all.failed.map(esc).join(", ")}</p>` : "")
-    : (all.failure ? `<div class="cover"><b>Подробная сводка не загрузилась</b><span>${esc(all.failure)}. Ниже — только общие итоги.</span><span><button class="plain small" data-action="retry">Повторить</button></span></div>` : "") + `<section>${kpis}</section>${compare}${chart}`;
+  const failedNote = all.failed && all.failed.length ? `<p class="down">Не удалось собрать сводку: ${all.failed.map(esc).join(", ")}</p>` : "";
+  const body = all && all.current && !all.ads_only ? dashBody("all", all, compare + chart) + failedNote
+    : (all.failure ? `<div class="cover"><b>Подробная сводка не загрузилась</b><span>${esc(all.failure)}. Ниже — только общие итоги.</span><span><button class="plain small" data-action="retry">Повторить</button></span></div>` : "") + (all.ads_only ? adsOnlyCover(all) : "") + `<section>${kpis}</section>${all.ads_only ? adsOnlyChart(all) + failedNote : ""}${compare}${chart}`;
   view.innerHTML = head + body + `
     <section><h2>Магазины</h2><div class="scroll"><table><tr><th>Магазин</th><th class="num">Заказы, ₽</th><th class="num">шт.</th><th class="num">Доля</th>
       <th class="num">Реклама, ₽</th><th class="num">ДРР</th>${owner ? '<th class="num">Прибыль, ₽</th>' : ""}<th class="num">Остаток, шт.</th><th>Состояние</th><th></th></tr>${rows}</table></div>

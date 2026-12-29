@@ -258,8 +258,60 @@ def test_api_keeps_spend_of_shop_without_orders(tmp_path):
         common = get("/api/summary/dashboard?days=7")
         main = get("/api/home?days=7")
         assert main["total"]["ad_spend"] == known and not main["total"]["ads_complete"] and main["total"]["drr"] is None
-        if common.get("totals"):
-            assert common["totals"]["ad_spend_known"] == known and common["totals"]["drr"] is None
+        assert common["totals"]["ad_spend_known"] == known and common["totals"]["drr"] is None
+    """)
+
+
+def test_no_orders_anywhere_keeps_known_spend():
+    """agents-hq#352: заказов нет ни у одного магазина — «от 500» не пропадает из общей аналитики."""
+    a, b, usd = spent(500, known=False), spent(None, known=False), spent(70)
+    shops = [bare(1, "А", d=a), bare(2, "Б", d=b), bare(3, "В", "KZT", usd), bare(4, "Г")]
+    out = dashboard_all.merge([(s, s["d"]) for s in shops])
+    t = out["totals"]
+    assert out["ads_only"] and (t["ad_spend"], t["ad_spend_known"]) == (500, 500)
+    assert not t["ads_known"] and not t["known"] and out["profit_incomplete"] and len(out["excluded"]) == 4
+    assert all(t[k] is None for k in ("orders_sum", "orders_qty", "drr", "profit", "sales_sum"))
+    days = {r["day"]: r["ad_spend_known"] for r in out["current"]}
+    assert days[D2] == 500 and sum(days.values()) == 500  # остальные дни — подтверждённые нули
+    assert all(r["orders_sum"] is None and r["drr"] is None for r in out["current"])
+    assert set(out["delta"].values()) == {None} and not {"stock", "products", "low_stock"} & set(out)
+    assert home.total(shops)["ad_spend"] == 500
+    # подтверждённый ноль — не «неизвестно»; без рекламных данных и в чужой валюте — только список не вошедших
+    zero = dashboard_all.merge([(shops[0], spent(0, known=False))])
+    assert zero["totals"]["ad_spend_known"] == 0 and not zero["totals"]["ads_known"]
+    for s, d in ((shops[3], None), (shops[2], usd), (shops[0], dashboard.build([], [], {}, 7, date(2026, 12, 28), sales_known=set(), ads_known=set()))):
+        assert set(dashboard_all.merge([(s, d)])) == {"excluded"}
+
+
+def test_api_without_any_orders_keeps_spend_and_days(tmp_path):
+    scenario(tmp_path, """
+        from sqlalchemy import delete
+        from app.db import Session
+        from app.models import DataDay, SaleDay
+        before = get("/api/summary?days=7")
+        rub = [s for s in before["shops"] if (s["currency"] or "RUB") == "RUB"]
+        known = round(sum(s["totals"]["ad_spend_known"] or 0 for s in rub), 2)
+        by_day = {r["day"]: r["ad_spend"] for r in before["daily"] if r["ad_spend"] is not None}
+        assert known and by_day
+        async def no_orders():
+            async with Session() as s:
+                for shop in before["shops"]:
+                    await s.execute(delete(SaleDay).where(SaleDay.seller_id == shop["id"]))
+                    await s.execute(delete(DataDay).where(DataDay.seller_id == shop["id"], DataDay.source == "sales"))
+                    for d in [r["day"] for r in before["daily"]]:
+                        s.add(DataDay(seller_id=shop["id"], source="sales", day=d, complete=False, note="не получен"))
+                await s.commit()
+        asyncio.run(no_orders())
+        brief = get("/api/summary?days=7")
+        t = brief["totals"]
+        assert t["ad_spend"] == t["ad_spend_known"] == known and t["orders_sum"] is None and t["drr"] is None and t["profit"] is None
+        assert {r["day"]: r["ad_spend"] for r in brief["daily"]} == by_day
+        assert all(r["orders_sum"] is None and not r["ads_complete"] for r in brief["daily"])
+        common = get("/api/summary/dashboard?days=7")
+        assert common["ads_only"] and common["totals"]["ad_spend_known"] == known and common["totals"]["drr"] is None
+        assert {r["day"]: r["ad_spend_known"] for r in common["current"] if r["ad_spend_known"] is not None} == by_day
+        main = get("/api/home?days=7")
+        assert main["total"]["ad_spend"] == known and not main["total"]["ads_complete"] and main["total"]["drr"] is None
     """)
 
 

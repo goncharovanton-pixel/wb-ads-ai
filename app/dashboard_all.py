@@ -107,6 +107,30 @@ def _finance(fs: list[dict]) -> dict:
     return out
 
 
+def _ads_only(aside: list[tuple[dict, dict]], excluded: list[dict]) -> dict:
+    """Заказы не загружены ни у одного магазина, а расход на рекламу частью известен. Отдаём только известную
+    часть расхода (итог и по дням); всё остальное неизвестно (None), а не ноль: без разделов о товарах и остатках,
+    чтобы экран не делал по ним выводов."""
+    d0 = aside[0][1]
+
+    def rows(side):
+        out = []
+        for i, row in enumerate(d0[side]):
+            v = _sum(d[side][i].get("ad_spend_known") for _, d in aside)
+            out.append({**dict.fromkeys(row), "day": row["day"], "ad_spend": v, "ad_spend_known": v,
+                        "known": False, "ads_known": False, "funnel_known": False})
+        return out
+
+    known = _sum(known_ad_spend(s, d) for s, d in aside)
+    totals = {**dict.fromkeys(d0["totals"]), "ad_spend": known, "ad_spend_known": known, "known": False, "ads_known": False}
+    return {"ads_only": True, "days": d0["days"], "from": d0["from"], "to": d0["to"],
+            "current": rows("current"), "previous": rows("previous"), "totals": totals,
+            "prev_totals": dict.fromkeys(totals), "delta": dict.fromkeys((*DELTA, *PP)),
+            "profit_incomplete": True, "excluded": excluded,
+            "gaps": {k: "; ".join(f"[{s['name']}] {g}" for s, d in aside if (g := (d.get("gaps") or {}).get(k)))
+                     for k in ("sales", "ads")}}
+
+
 def merge(parts: list[tuple[dict, dict]]) -> dict:
     """parts: [(магазин {id, name}, сводка магазина)] -> общая сводка той же формы."""
     excluded = [{"id": s["id"], "name": s["name"], "reason": why} for s, d in parts if (why := usable(s, d))]
@@ -114,6 +138,8 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
     aside = [(s, d) for s, d in parts if usable(s, d) and known_ad_spend(s, d) is not None]
     parts = [(s, d) for s, d in parts if not usable(s, d)]
     if not parts:
+        if aside:
+            return _ads_only(aside, excluded)
         return {"excluded": excluded} if excluded else {}
     many = len(parts) > 1
     tag = (lambda s, x: f"[{s['name']}] {x}") if many else (lambda s, x: x)
@@ -126,6 +152,9 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
         for side in ("current", "previous"):
             for row, extra in zip(out[side], d[side]):
                 row["ad_spend_known"] = _sum((row["ad_spend_known"], extra.get("ad_spend_known")))
+    if aside:  # расход вошедших магазинов без остальных не выдаём за общий (например, 0 при известных 500)
+        for row in (*out["current"], *out["previous"], out["totals"]):
+            row["ad_spend"] = row["ad_spend_known"]
     if excluded:  # охват не всех магазинов: суммы — только известная часть, общей доли нет
         for row in (*out["current"], *out["previous"], out["totals"]):
             row["known"] = row["ads_known"] = False

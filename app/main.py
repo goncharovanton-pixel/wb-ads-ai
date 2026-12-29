@@ -1868,6 +1868,10 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
         t = r.get("totals") or {}
         r["share_pct"] = round((t.get("orders_sum") or 0) / tot["orders_sum"] * 100, 1) if tot["orders_sum"] else None
     # account_id — только из авторизованного пользователя (строкой), чтобы потребитель сверил привязку; и при пустых данных
+    # расход известен, а заказы в этот день не вошли ни от одного магазина: день не теряется, заказы — неизвестны
+    for day, spend in ad_by_day.items():
+        by_day.setdefault(day, {"day": day, "orders_sum": None, "orders_qty": None, "profit": None, "by_shop": {},
+                                "ad_spend": spend, "ads_complete": False})
     return {"account_id": str(user.account_id), "days": days, "totals": tot, "delta": delta, "shops": shops,
             "daily": sorted(by_day.values(), key=lambda r: r["day"])}
 
