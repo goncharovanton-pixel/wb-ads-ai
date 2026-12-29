@@ -156,7 +156,8 @@ async def lifespan(app: FastAPI):
         t.cancel()
 
 
-app = FastAPI(title="WB Ads AI", lifespan=lifespan)
+# /docs, /redoc и /openapi.json наружу не отдаём: полный перечень методов сервиса посторонним не нужен
+app = FastAPI(title="WB Ads AI", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -330,6 +331,22 @@ async def index():
 @app.get("/compare")
 async def compare_page():
     return FileResponse(INDEX.parent / "compare.html", headers={"Cache-Control": "no-cache"})
+
+
+# Сборщики для обучения моделей — отказ от всего сайта. Поиск, превью ссылок и запросы по просьбе человека сюда
+# намеренно не входят. robots.txt — просьба, а не защита: закрытое защищает проверка входа.
+AI_TRAINING_BOTS = ("GPTBot", "ClaudeBot", "Google-Extended", "Applebot-Extended", "meta-externalagent", "CCBot")
+ROBOTS = "".join(f"User-agent: {bot}\n" for bot in AI_TRAINING_BOTS) + "Disallow: /\n\nUser-agent: *\nDisallow: /api/\n"
+
+
+@app.get("/robots.txt")
+async def robots():
+    return Response(ROBOTS, media_type="text/plain; charset=utf-8")
+
+
+@app.get("/terms")
+async def terms_page():
+    return FileResponse(INDEX.parent / "terms.html", headers={"Cache-Control": "no-cache"})
 
 
 STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
