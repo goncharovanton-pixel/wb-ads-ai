@@ -4,6 +4,7 @@
 формулы не вычисляются. Разбор ничего не сохраняет: строки возвращаются на предпросмотр."""
 import csv
 import io
+import re
 import zipfile
 from datetime import datetime
 
@@ -82,19 +83,20 @@ def _csv(content: bytes) -> list:
         raise ImportFault("Это не текстовый файл CSV")
     head = text.split("\n", 1)[0]
     delimiter = max(";,\t", key=head.count)
-    try:
+    try:  # strict: незакрытая кавычка не склеивает строки файла в одну ячейку
         return [[(v, False) for v in row] for _, row in
-                zip(range(MAX_SCAN + 1), csv.reader(io.StringIO(text), delimiter=delimiter))]
+                zip(range(MAX_SCAN + 1), csv.reader(io.StringIO(text), delimiter=delimiter, strict=True))]
     except csv.Error:
-        raise ImportFault("Не удалось прочитать CSV")
+        raise ImportFault("Не удалось прочитать CSV: проверьте кавычки — возможно, одна не закрыта")
 
 
-def _item(cells: dict) -> tuple:
+def _item(cells: dict, from_csv: bool = False) -> tuple:
     """(строка или None, ошибки)."""
     errors, values = [], {}
     for field, (value, formula) in cells.items():
         title = next(t for t, f in COLUMNS if f == field)
-        if formula:
+        # в CSV тип ячейки неизвестен: код вида ="0012…" — это формула, а не значение штрихкода
+        if formula or (from_csv and field == "code" and str(value).lstrip().startswith("=")):
             errors.append(f"«{title}»: формулы не выполняются — замените значением")
             continue
         if value is None:
@@ -113,6 +115,8 @@ def _item(cells: dict) -> tuple:
         text = str(value) if field in ("extra", "code") else str(value).strip()
         if text:
             values[field] = text
+    if re.fullmatch(r"\s*\d+([.,]\d+)?[eE]\+\d+\s*", values.get("code", "")):
+        errors.append("«Код» записан в виде 4,6E+12: цифры потеряны — задайте столбцу формат «Текстовый» и внесите код заново")
     kind = KINDS.get(values.get("kind", "").casefold())
     if kind is None:
         errors.append("«Тип»: товар, короб или уход")
@@ -123,7 +127,7 @@ def _item(cells: dict) -> tuple:
         errors.append("«Вид кода»: EAN-13, Code 128 или Code 39")
     values["symbology"] = SYMBOLS.get(raw) or ("ean13" if len(code) == 13 and code.isdigit() else "code128")
     copies = values.get("copies", "1")
-    values["copies"] = int(copies) if copies.isdigit() else copies
+    values["copies"] = int(copies) if re.fullmatch(r"[0-9]{1,4}", copies) else copies
     if errors:
         return None, errors
     try:
@@ -137,6 +141,8 @@ def _item(cells: dict) -> tuple:
         error = barcodes.validate(item.symbology, item.code)
         if error:
             errors.append(error)
+        elif not raw and re.fullmatch(r"[0-9]{12}", item.code) and barcodes.validate("ean13", "0" + item.code) == "":
+            errors.append("«Код» из 12 цифр: если это EAN-13, пропал ведущий ноль — проверьте (иначе будет Code 128)")
     return item.model_dump(), errors
 
 
@@ -167,7 +173,7 @@ def parse(content: bytes, filename: str) -> list:
         cells = {f: row[i] for i, f in columns.items() if i < len(row)}
         if all(v is None or str(v).strip() == "" for v, _ in cells.values()):
             continue
-        item, errors = _item(cells)
+        item, errors = _item(cells, name.endswith(".csv"))
         out.append({"line": line, "item": item, "errors": errors})
         if len(out) > MAX_ROWS:
             raise ImportFault(f"Строк с данными больше {MAX_ROWS} — разделите файл")

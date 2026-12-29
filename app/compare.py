@@ -18,7 +18,12 @@ SCHEMES = ("fbw", "fbs")                      # fbw = склад WB (он же F
 COUNTRIES = {"RU": "Россия", "BY": "Беларусь"}
 CURRENCIES = ("RUB", "BYN")
 STALE_DAYS = 7                                 # тариф старше — не подставляем сами
-TAX_BASES = ("revenue", "profit")
+# база налога — допущение продавца, а не вывод сервиса: какая применяется, зависит от режима и договора
+TAX_BASES = {"revenue": "цена продавца", "buyer": "цена покупателя (после СПП)", "manual": "сумма, заданная вручную",
+             "profit": "прибыль"}
+TAX_NOTE = "База налога — ваше допущение, не налоговая консультация: уточните у бухгалтера, какая применяется к вам."
+TAX_MISSING = {"spp": "СПП (нужна для базы от цены покупателя)", "tax_base": "выбранная база налога",
+               "tax_base_amount": "база налога на 1 выкуп"}
 
 # без этих данных не считаем и не рекомендуем: ничего не подставляем «по умолчанию»
 CRITICAL = {"price": "цена продавца", "cost": "себестоимость", "commission": "комиссия площадки",
@@ -106,6 +111,26 @@ def _ads_per_order(s: dict, price: float) -> tuple[Optional[float], str]:
     return None, ""
 
 
+def tax_ratio(s: dict) -> tuple[Optional[float], Optional[str]]:
+    """База налога с оборота как доля цены продавца, или (None, чего не хватает).
+    Доля считается от введённой цены: при стрессе и поиске безубыточной цены база меняется вместе с ценой.
+    Цена покупателя берётся один раз — СПП из неё повторно не вычитается."""
+    base = s.get("tax_base") or "revenue"
+    if base not in TAX_BASES:
+        return None, "tax_base"
+    price = num(s.get("price"))
+    if base in ("revenue", "profit") or num(s.get("tax_rate")) == 0:
+        return 1.0, None
+    if base == "manual":
+        amount = num(s.get("tax_base_amount"))
+        return (amount / price, None) if amount is not None and amount >= 0 else (None, "tax_base_amount")
+    spp = num(s.get("spp"))
+    if spp is None or not 0 <= spp < 100:
+        return None, "spp"
+    shown = num(s.get("buyer_price")) if s.get("price_mode") == "buyer" else round(price * (1 - spp / 100), 2)
+    return shown / price, None
+
+
 def economics(s: dict, price_k: float = 1.0, buyout_d: float = 0.0, cost_k: float = 1.0) -> dict:
     """Экономика одного товара. price_k/buyout_d/cost_k — стресс: цена ×k, выкуп +d п.п., расходы ×k.
     Возвращает per_* — на выкуп, с формулами. Нет критичных данных — blocked."""
@@ -117,6 +142,11 @@ def economics(s: dict, price_k: float = 1.0, buyout_d: float = 0.0, cost_k: floa
     if price <= 0:
         return {"blocked": True, "missing": ["price"]}
     z = lambda k: (num(s.get(k)) or 0.0) * cost_k
+    ratio = s.get("_tax_ratio")       # зафиксирована в evaluate по введённой цене
+    if ratio is None:
+        ratio, lack = tax_ratio(s)
+        if lack:
+            return {"blocked": True, "missing": [lack]}
     comm_pct = num(s["commission"])
     tax_rate = num(s["tax_rate"])
     base = s.get("tax_base") or "revenue"
@@ -131,11 +161,13 @@ def economics(s: dict, price_k: float = 1.0, buyout_d: float = 0.0, cost_k: floa
     storage_period = z("storage_per_day") * turnover if s.get("scheme") == "fbw" else 0.0   # за один оборот на единицу
     per_ship = fwd + ads + handling                      # на каждую отправку
     commission = price * comm_pct / 100
-    tax_turn = price * tax_rate / 100 if base == "revenue" else 0.0
+    tax_base = None if base == "profit" else price * ratio
+    tax_turn = 0.0 if tax_base is None else tax_base * tax_rate / 100
     unit_pre = price - commission - tax_turn - z("cost") - z("pack") - z("other") - acceptance - storage_period
     if b <= 0:   # никто не выкупает: выручки нет, расходы на отправки остаются; на выкуп считать нечего
         return {"blocked": False, "buyout": 0.0, "per_shipment": per_ship, "per_buyout_before_ship": unit_pre,
                 "profit_per_buyout": None, "zero_buyout": True, "price": price, "commission": commission,
+                "tax_turnover": tax_turn, "tax_base": tax_base,
                 "loss_per_shipment": per_ship + rev, "orders_per_buyout": None}
     ships_per_buyout = 1 / b
     ship_cost = ships_per_buyout * per_ship + (ships_per_buyout - 1) * rev
@@ -143,7 +175,7 @@ def economics(s: dict, price_k: float = 1.0, buyout_d: float = 0.0, cost_k: floa
     tax_profit = max(pre_tax, 0) * tax_rate / 100 if base == "profit" else 0.0
     profit = pre_tax - tax_profit
     return {"blocked": False, "buyout": b, "price": price, "commission": commission, "tax_turnover": tax_turn,
-            "tax_profit": tax_profit, "cost": z("cost"), "pack": z("pack"), "other": z("other"), "acceptance": acceptance,
+            "tax_base": tax_base, "tax_base_kind": base, "tax_rate": tax_rate, "tax_profit": tax_profit, "cost": z("cost"), "pack": z("pack"), "other": z("other"), "acceptance": acceptance,
             "storage": storage_period, "forward": fwd, "ads": ads, "handling": handling, "reverse": rev,
             "per_shipment": per_ship, "orders_per_buyout": ships_per_buyout, "shipping_per_buyout": ship_cost,
             "profit_per_buyout": profit, "profit_before_tax": pre_tax, "margin": profit / price,
@@ -200,6 +232,9 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
         return {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "no_data", "warnings": [],
                 "missing": [spp_info["error"]], "missing_keys": [spp_info.get("missing", "spp")], "spp": spp_info,
                 "note": "Некорректные данные по цене или СПП — не считаем."}
+    s["_tax_ratio"] = None            # из ввода эту служебную долю не берём
+    if num(s.get("price")):
+        s["_tax_ratio"] = tax_ratio(s)[0]
     base = economics(s)
     if s.get("fx_error"):
         return {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "no_data", "warnings": [],
@@ -208,9 +243,10 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
     out: dict = {"name": name, "id": item.get("id"), "scheme": s.get("scheme"), "status": "ok", "warnings": [],
                  "seller_price": num(s.get("price")), "spp": spp_info, "buyer_price": spp_info["buyer_price"]}
     if base["blocked"]:
-        out.update(status="no_data", missing=[CRITICAL[k] for k in base["missing"]], missing_keys=base["missing"],
+        out.update(status="no_data", missing=[CRITICAL.get(k) or TAX_MISSING[k] for k in base["missing"]], missing_keys=base["missing"],
                    note="Не хватает критичных данных — рекомендацию не даём, ноль и чужие ставки не подставляем.")
         return out
+    out["tax"] = tax_view(s, base, spp_info)
     q = num(s["orders_per_day"])
     if q is None or q < 0:
         out.update(status="no_data", missing=[CRITICAL["orders_per_day"]], missing_keys=["orders_per_day"])
@@ -247,7 +283,10 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
         assumptions=["Заказы в день — прогноз продавца, не факт.",
                      f"Заказы округлены вверх: {month_orders} за {DAYS_MONTH} дн.",
                      "Невыкуп возвращается на склад: себестоимость не списывается, возврат продавцу не считаем.",
-                     "Каждый товар считается отдельно с полным бюджетом (это варианты на выбор, не сумма)."])
+                     "Каждый товар считается отдельно с полным бюджетом (это варианты на выбор, не сумма).",
+                    "Цена продавца принята за выручку продавца. " + TAX_NOTE])
+    if (s.get("tax_base") or "revenue") == "manual":
+        out["assumptions"].append("Ручная база задана для введённой цены и меняется пропорционально ей (стресс, безубыточная цена).")
     if limited:
         out["warnings"].append(f"Денег хватает на {afford} шт. из {units_need} по прогнозу спроса — прибыль ограничена бюджетом.")
     # безубыточность и предел рекламы
@@ -267,8 +306,28 @@ def evaluate(common: dict, item: dict, budget: float, horizon_days: int, target:
     return out
 
 
+def tax_view(s: dict, e: dict, spp_info: dict) -> dict:
+    """Что показать о налоге: выбранная база и, при СПП выше нуля, обе цены как разные базы."""
+    kind = s.get("tax_base") or "revenue"
+    rate = num(s.get("tax_rate")) or 0.0
+    out = {"kind": kind, "label": TAX_BASES[kind], "rate": rate, "note": TAX_NOTE,
+           "base": e.get("tax_base"), "amount": None if kind == "profit" else e.get("tax_turnover")}
+    if kind == "profit":
+        out["amount"] = e.get("tax_profit")
+    elif spp_info.get("spp"):
+        out["variants"] = [{"label": TAX_BASES[k], "base": v, "tax": v * rate / 100}
+                           for k, v in (("revenue", num(s["price"])), ("buyer", spp_info["buyer_price"]))]
+    return out
+
+
+def _base_text(e: dict) -> str:
+    if e["tax_base"] is None:
+        return ""
+    return f" ({e['tax_rate']:g} % от базы {e['tax_base']:.2f}: {TAX_BASES[e['tax_base_kind']]})"
+
+
 def _formulas(e: dict) -> list[str]:
-    f = [f"Цена {e['price']:.2f} − комиссия {e['commission']:.2f} − налог с оборота {e['tax_turnover']:.2f} − себестоимость {e['cost']:.2f}"
+    f = [f"Цена {e['price']:.2f} − комиссия {e['commission']:.2f} − налог с оборота {e['tax_turnover']:.2f}{_base_text(e)} − себестоимость {e['cost']:.2f}"
          f" − упаковка {e['pack']:.2f} − прочее {e['other']:.2f} − приёмка {e['acceptance']:.2f} − хранение {e['storage']:.2f}",
          f"Отправок на выкуп: 1 / {e['buyout']:.2f} = {e['orders_per_buyout']:.2f}; на отправку: доставка {e['forward']:.2f} + реклама {e['ads']:.2f}"
          f" + сборка {e['handling']:.2f}; на невыкуп: обратная доставка {e['reverse']:.2f}",

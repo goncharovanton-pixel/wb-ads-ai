@@ -294,3 +294,36 @@ def test_catalog_is_isolated_and_honest(api):
 
     ozon = call("GET", f"catalog/{shops['ozon']}").json()["items"][0]["item"]
     assert (ozon["code"], ozon["vendor_code"], ozon["mp_code"]) == ("", "OZ-1", "222")
+
+
+@pytest.mark.parametrize("copies", ["²", "9" * 5000, "١"])
+def test_import_odd_digits_in_copies_is_a_row_error(api, copies):
+    call, _ = api
+    r = upload(call, f"Код;Название;Копий\n{EAN};Свеча;{copies}\n".encode(), "t.csv")
+    assert r.status_code == 200, r.text
+    row = r.json()["rows"][0]
+    assert row["item"] is None and "копий" in row["errors"][0]
+
+
+@pytest.mark.parametrize("code,word", [('="0012345678905"', "формулы"), ("=1+1", "формулы"), ("4,6E+12", "потеряны"),
+                                       ("4.60000000001e+12", "потеряны")])
+def test_import_csv_does_not_print_spoiled_codes(api, code, word):
+    call, _ = api
+    row = upload(call, f"Код;Название\n{code};Свеча\n".encode(), "t.csv").json()["rows"][0]
+    assert row["item"] is None and word in row["errors"][0]
+
+
+def test_import_marks_possibly_lost_zero_and_keeps_full_code(api):
+    call, _ = api
+    rows = upload(call, "Код;Название\n012345678905;UPC\n0012345678905;A\n12345678905;B\n123456789010;C\n".encode()
+                  + "036000291452;D\n".encode(), "t.csv").json()["rows"]
+    got = {r["item"]["name"]: r for r in rows}
+    assert got["A"]["item"]["code"] == "0012345678905" and not got["A"]["errors"]
+    assert got["D"]["item"]["code"] == "036000291452" and "ведущий ноль" in got["D"]["errors"][0]
+    assert not got["C"]["errors"]  # контрольная цифра не сходится с EAN-13 — не пугаем
+
+
+def test_import_unclosed_quote_does_not_swallow_rows(api):
+    call, _ = api
+    r = upload(call, f'Код;Название\n"{EAN};A\n{EAN};B\n'.encode(), "t.csv")
+    assert r.status_code == 422 and "кавычк" in r.json()["detail"]

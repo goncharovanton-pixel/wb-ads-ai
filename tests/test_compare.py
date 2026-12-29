@@ -465,3 +465,50 @@ def test_target_over_budget_warns_not_enough_and_demand():
     assert r["enough_money"] is False
     r2 = rev(60_000_000, orders=1)
     assert r2["enough_demand"] is False
+
+
+# --- база налога как допущение (agents-hq#332) ---
+def _tax(tax_base="revenue", price=1000, spp=25, common=None, **kw):
+    c = {"commission": 0, "delivery_fwd": 0, "reverse": 0, "pack": 0, "buyout": 100, "tax_base": tax_base, **(common or {})}
+    return run([item("A", price, 100, spp=spp, **kw)], target=1000, common=c, stress={"price_drop": 10})["items"][0]
+
+
+def test_tax_60_and_45_are_labelled_as_different_bases():
+    seller, buyer = _tax(), _tax("buyer")
+    assert (seller["tax"]["base"], seller["tax"]["amount"]) == (1000, 60)
+    assert (buyer["tax"]["base"], buyer["tax"]["amount"]) == (750, 45)
+    assert seller["tax"]["label"] == "цена продавца" and buyer["tax"]["label"] == "цена покупателя (после СПП)"
+    for r in (seller, buyer):
+        assert [(v["base"], v["tax"]) for v in r["tax"]["variants"]] == [(1000, 60), (750, 45)]
+        assert "не налоговая консультация" in r["tax"]["note"]
+    assert buyer["profit_per_buyout"] - seller["profit_per_buyout"] == pytest.approx(15)
+
+
+def test_tax_from_buyer_price_does_not_subtract_spp_twice():
+    r = _tax("buyer", price=None, price_mode="buyer", buyer_price=750)
+    assert r["seller_price"] == 1000 and r["tax"]["base"] == 750 and r["tax"]["amount"] == 45
+
+
+@pytest.mark.parametrize("base,extra,taxed", [("revenue", {}, 1000), ("buyer", {}, 750), ("manual", {"tax_base_amount": 500}, 500)])
+def test_tax_base_drives_max_cost_stress_breakeven(base, extra, taxed):
+    r = _tax(base, **extra)
+    share = taxed / 1000
+    # 30 заказов в день × 2 = 60 выкупов в месяц; прибыль на выкуп = цена − налог − закупка
+    assert r["profit_per_buyout"] == pytest.approx(1000 - taxed * 0.06 - 100)
+    assert r["stress_profit"] == pytest.approx((900 - 900 * share * 0.06 - 100) * r["month_buyouts"])
+    assert r["breakeven_price"] == pytest.approx(math.ceil(100 / (1 - share * 0.06) * 100) / 100)
+    cost = r["reverse"]["max_cost"]
+    profit = lambda c: (1000 - taxed * 0.06 - c) * 60
+    assert profit(cost) >= 1000 > profit(cost + 0.01)
+
+
+@pytest.mark.parametrize("base,spp,extra,key", [("buyer", None, {}, "spp"), ("manual", 25, {}, "tax_base_amount"),
+                                                ("manual", 25, {"tax_base_amount": -1}, "tax_base_amount"),
+                                                ("нет такой", 25, {}, "tax_base")])
+def test_tax_base_without_data_is_not_calculated(base, spp, extra, key):
+    r = _tax(base, spp=spp, **extra)
+    assert r["status"] == "no_data" and r["missing_keys"] == [key] and "month_profit" not in r
+
+
+def test_tax_ratio_is_not_taken_from_input():
+    assert _tax(_tax_ratio=0)["tax"]["amount"] == 60
