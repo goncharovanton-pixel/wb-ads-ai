@@ -812,7 +812,11 @@ function dashBody(id, d, extra = "") {
     kpi("Скоро закончатся", num(d.low_stock.length), null, null, oz ? "меньше 14 дней запаса" : `${shopA(id, "supply", "план поставок")}`),
   ]);
   const m = METRIC[dashMetric];
-  const val = (r) => dashMetric === "avg_check" ? (r.orders_qty ? r.orders_sum / r.orders_qty : null) : r[dashMetric];
+  // реклама: на неполных днях график показывает ту же известную часть, что и плитка
+  const val = (r) => dashMetric === "avg_check" ? (r.orders_qty ? r.orders_sum / r.orders_qty : null)
+    : dashMetric === "ad_spend" && r.ads_known === false ? r.ad_spend_known : r[dashMetric];
+  const adsNote = dashMetric === "ad_spend" && d.current.some((r) => r.ads_known === false && r.ad_spend_known != null)
+    ? '<p class="sub">На неполных днях — только известная часть расхода, настоящий расход может быть больше.</p>' : "";
   const prevOk = d.prev_totals.orders_sum != null && !["open_count", "cart_conv"].includes(dashMetric);
   const mainChart = lineChart("chMain", labels, [
     { name: `Последние ${d.days} дн.`, values: d.current.map(val), color: "var(--s1)" },
@@ -824,7 +828,7 @@ function dashBody(id, d, extra = "") {
   const cover = gapNote.length ? `<div class="cover" style="margin:0"><b>Данные за период неполные: суммы могут быть меньше настоящих${g.ads || t.ads_known === false ? ", а прибыль — выше настоящей" : ""}</b>${gapNote.map((x) => `<span>${esc(x)}</span>`).join("")}</div>` : "";
   return cover + sales + ads + money_ + stock + (owner && !all ? '<div id="advice"></div>' : "") + extra
     + `<section style="margin-top:18px"><div class="between"><h2 style="margin:0">${m[0]} по дням</h2>${metricSeg}</div>
-        ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${mainChart}</section>
+        ${["open_count", "cart_conv"].includes(dashMetric) ? '<p class="sub">Воронку WB отдаёт за последние 7 дней — история копится с 08.12.2026.</p>' : ""}${adsNote}${mainChart}</section>
     ${sppCard(d, labels)}
     ${noBuy ? "" : `<div class="grid2">${owner ? structureCard(d.structure, d.finance_period, id, d.missing_cost) : attentionCard(id, d)}${regionsCard(d.regions)}</div>`}
     ${heatCard(id, d.heatmap)}
@@ -1351,7 +1355,7 @@ function renderShops() {
   const per = [7, 14, 30, 90].map((d) => `<button class="small ${d === sumDays ? "" : "plain"}" data-action="sum-days" data-d="${d}">${d} дней</button>`).join(" ");
   const head = `<div><a class="lk" href="${homeHash()}">← На главную</a></div><div class="between"><div><h1>Подробная аналитика</h1><p class="sub">${list.length ? `Магазинов: ${list.length} · полные сутки по Москве · сравнение с прошлыми ${sumDays} днями` : "Магазинов пока нет"}</p></div>
     <div class="row" style="align-items:center">${list.length ? per : ""}</div></div>`;
-  if (!list.length || !(all.current || sm.totals.orders_sum != null)) { view.innerHTML = head + stateBox("Данных пока нет", list.length ? "Ни у одного магазина ещё не загружены заказы." : "Сначала добавьте магазин.", owner ? '<a class="lk main" href="#/shops/add">Добавить магазин</a>' : "") + connSection(conns); return; }
+  if (!list.length || !(all.current || sm.totals.orders_sum != null || sm.totals.ad_spend_known != null)) { view.innerHTML = head + stateBox("Данных пока нет", list.length ? "Ни у одного магазина ещё не загружены заказы." : "Сначала добавьте магазин.", owner ? '<a class="lk main" href="#/shops/add">Добавить магазин</a>' : "") + connSection(conns); return; }
   const kpis = group(`Итого за ${sumDays} дней`, [
     kpi("Заказы", money(t.orders_sum), dl.orders_sum, "up", `${num(t.orders_qty)} шт. · средний чек ${t.avg_check == null ? "—" : money(t.avg_check)}`),
     kpi("Выкупы", money(t.sales_sum), null, null, `${num(t.sales_qty)} шт.`),

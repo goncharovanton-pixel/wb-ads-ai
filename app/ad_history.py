@@ -23,7 +23,8 @@ async def store(session, seller_id: int, raw: Any, asked: Iterable[int], active:
                 begin: str, end: str, today: str, backfill: bool = False) -> dict[str, str]:
     """Записать ответ fullstats за [begin, end] и отметить полноту дней. Возвращает неполные дни {день: причина}.
 
-    Пропуск запоминается по паре (кампания, день) в AdGap и снимается только ответом с этой кампанией за этот день:
+    Пропуск запоминается по паре (кампания, день) в AdGap и снимается только записью именно этого дня в ответе
+    (явный ноль подтверждает, кампания в ответе без этого дня — нет):
     повторная неполная загрузка, смена статуса или пропажа кампании из списка не делают день полным.
     Расход, уже известный по (кампании, товару, дню) и не пришедший в ответе, сохраняется, а день — неполный."""
     days = coverage.day_range(begin, end)
@@ -51,7 +52,7 @@ async def store(session, seller_id: int, raw: Any, asked: Iterable[int], active:
             new |= {(d, adv) for d in coverage.day_range(last_known.get(adv, begin), end)}  # последний известный день мог быть неполным
     # кампания в ответе есть, а ранее известного расхода дня в нём нет — ответ по этому дню неполный
     lost = {(day, adv) for adv, nm, day, spend in stored if adv in answered and spend and (adv, nm, day) not in parsed}
-    owed = {(d, a) for d, a in owed if a not in answered} | new | lost
+    owed = (owed - parsing.ad_confirmed_days(raw)) | new | lost
 
     await session.execute(delete(AdGap).where(AdGap.seller_id == seller_id, AdGap.day >= begin, AdGap.day <= end))
     session.add_all([AdGap(seller_id=seller_id, advert_id=a, day=d) for d, a in owed])
@@ -63,6 +64,12 @@ async def store(session, seller_id: int, raw: Any, asked: Iterable[int], active:
         gaps.setdefault(d, f"{CAMPAIGN_GAP}{adv}")
     await coverage.mark_days(session, seller_id, "ads", days, today, gaps)
     return gaps
+
+
+async def owed_on(session, seller_id: int, day: str) -> set[int]:
+    """Кампании, по которым за этот день остался незакрытый пропуск."""
+    return set((await session.scalars(select(AdGap.advert_id).where(
+        AdGap.seller_id == seller_id, AdGap.day == day))).all())
 
 
 async def _owed(session, seller_id: int, begin: str, end: str) -> set:

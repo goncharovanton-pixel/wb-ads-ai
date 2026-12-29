@@ -9,7 +9,7 @@ import math
 from typing import Optional
 
 from .dashboard import _pct, _ratio
-from .dashboard_all import usable
+from .dashboard_all import known_ad_spend, usable
 
 PLATFORMS = {"wb": "Wildberries", "ozon": "Ozon"}
 SHORT = {"wb": "WB", "ozon": "Ozon"}
@@ -64,8 +64,8 @@ def total(shops: list[dict]) -> dict:
         "сравнения нет: данных за прошлый период не хватает" if not prev_ok else "в прошлом периоде заказов не было")
     # реклама: расход известен полностью только у магазинов с полным отчётом
     no_ads = [s for s in inside if not s["d"]["totals"]["ads_known"]]
-    spend = [s["d"]["totals"].get("ad_spend_known", s["d"]["totals"].get("ad_spend")) for s in inside]
-    known_spend = [v for v in spend if v is not None]  # вместе с известной частью неполных дней
+    # по всем рублёвым магазинам, а не только вошедшим в сумму заказов: известный расход не пропадает
+    known_spend = [v for s in shops if (v := known_ad_spend(s, s["d"])) is not None]
     out["ad_spend"] = round(sum(known_spend), 2) if known_spend else None
     out["ads_complete"] = bool(inside) and not excluded and not no_ads
     out["drr"] = _ratio(out["ad_spend"], out["orders_sum"]) if out["complete"] and out["ads_complete"] else None

@@ -167,6 +167,9 @@ async def sync_seller(session, seller: Seller) -> int:
     else:  # рекламы нет вовсе — это подтверждённый ноль, а не пропуск; прежние незакрытые пропуски остаются
         await ad_history.store(session, seller.id, [], [], [], history_from, end.isoformat(), end.isoformat())
     await coverage.mark_ok(session, seller.id, "ads")
+    # пропуск за сегодня: расход кампании не подтверждён, повышения, пополнения и запуск по ней не выполняются
+    owed_today = await ad_history.owed_on(session, seller.id, end.isoformat())
+    silent_today = owed_today - {a for d, a in parsing.ad_confirmed_days(raw if advert_ids else []) if d == end.isoformat()}
 
     old_items = (await session.scalars(select(Item).where(Item.seller_id == seller.id))).all()
     old_bids = {(i.advert_id, i.nm_id, i.placement): i.bid for i in old_items}
@@ -187,9 +190,11 @@ async def sync_seller(session, seller: Seller) -> int:
         partial = lost_today or (r["advert_id"] not in answered and (had or key in old_partial))
         if partial:  # кампании или товара нет в ответе: прежние цифры окна не обнуляем
             st = old_stats.get(key) or st
+        # записи за сегодня нет, а пропуск не закрыт: ноль из ответа по другим дням — не расход за сегодня
+        row_today = None if r["advert_id"] in silent_today else stats.get(key)
         spend_t = dayspend.carry_spend(*old_spend.get((r["advert_id"], r["nm_id"]), (None, None, None)),
-                                       stats.get((r["advert_id"], r["nm_id"])), end.isoformat(), stamp)
-        session.add(Item(seller_id=seller.id, **r, stats_partial=partial,
+                                       row_today, end.isoformat(), stamp)
+        session.add(Item(seller_id=seller.id, **r, stats_partial=partial or r["advert_id"] in owed_today,
                          min_bid=floors.get((r["advert_id"], r["nm_id"], r["placement"])),
                          bid_at=stamp if r["advert_id"] in got else old_at.get((r["advert_id"], r["nm_id"], r["placement"])),
                          views=st.get("views", 0), clicks=st.get("clicks", 0),
@@ -512,12 +517,15 @@ async def pace_seller(session, seller: Seller) -> int:
     stats = parsing.fullstats(raw, today=today)
     answered = {a.get("advertId") for a in raw or []}
     stamp = now()
+    silent_today = await ad_history.owed_on(session, seller_id, today) - {
+        a for d, a in parsing.ad_confirmed_days(raw) if d == today}
     # частичный или пустой ответ WB: кампании без записи не обнуляем — сохраняем известный расход этих суток
     # (с прежним временем) или считаем неизвестным; темп и лимит по неизвестному не считаем
     for it in list(items) + list(paused):
         lost_today = (it.advert_id, it.nm_id) not in stats and it.spend_day == today and bool(it.spend_today)
         it.stats_partial = lost_today or (it.advert_id not in answered and bool(
             it.stats_partial or (it.spend_today is not None and it.spend_day == today)))
+        it.stats_partial = it.stats_partial or it.advert_id in silent_today
         it.spend_today, it.spend_day, it.spend_at = dayspend.carry_spend(
             it.spend_today, it.spend_day, it.spend_at, stats.get((it.advert_id, it.nm_id)), today, stamp)
     await session.flush()

@@ -69,6 +69,15 @@ def usable(shop: dict, d: dict) -> Optional[str]:
     return None
 
 
+def known_ad_spend(shop: dict, d: Optional[dict]) -> Optional[float]:
+    """Известная часть расхода на рекламу магазина за период в рублях — одно определение для главной, общего
+    дашборда и /api/summary. От заказов не зависит: магазин без отчёта о заказах расход не теряет.
+    Другая валюта не складывается; None — неизвестно, а не ноль."""
+    if shop.get("currency") not in (None, "RUB") or not d or not d.get("totals"):
+        return None
+    return d["totals"].get("ad_spend_known", d["totals"].get("ad_spend"))
+
+
 def _finance(fs: list[dict]) -> dict:
     fs = [f for f in fs if f]
     if not fs:
@@ -101,6 +110,8 @@ def _finance(fs: list[dict]) -> dict:
 def merge(parts: list[tuple[dict, dict]]) -> dict:
     """parts: [(магазин {id, name}, сводка магазина)] -> общая сводка той же формы."""
     excluded = [{"id": s["id"], "name": s["name"], "reason": why} for s, d in parts if (why := usable(s, d))]
+    # расход на рекламу магазинов, не вошедших из-за заказов, не теряется: он часть известной суммы
+    aside = [(s, d) for s, d in parts if usable(s, d) and known_ad_spend(s, d) is not None]
     parts = [(s, d) for s, d in parts if not usable(s, d)]
     if not parts:
         return {"excluded": excluded} if excluded else {}
@@ -110,6 +121,11 @@ def merge(parts: list[tuple[dict, dict]]) -> dict:
     out = {"days": d0["days"], "from": d0["from"], "to": d0["to"],
            "current": _rows([d["current"] for _, d in parts]), "previous": _rows([d["previous"] for _, d in parts])}
     out["totals"] = _totals([d["totals"] for _, d in parts])
+    for s, d in aside:
+        out["totals"]["ad_spend_known"] = _sum((out["totals"]["ad_spend_known"], known_ad_spend(s, d)))
+        for side in ("current", "previous"):
+            for row, extra in zip(out[side], d[side]):
+                row["ad_spend_known"] = _sum((row["ad_spend_known"], extra.get("ad_spend_known")))
     if excluded:  # охват не всех магазинов: суммы — только известная часть, общей доли нет
         for row in (*out["current"], *out["previous"], out["totals"]):
             row["known"] = row["ads_known"] = False

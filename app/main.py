@@ -1782,6 +1782,8 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
     tot = {k: 0.0 for k in SUM_KEYS}
     prev = {k: 0.0 for k in SUM_KEYS}
     prev_ok, profit_known = True, user.is_owner
+    known_spend: list[float] = []
+    ad_by_day, days_partial = {}, set()
     full = ads_full = True  # все магазины вошли в итог целиком; иначе динамику и доли не показываем
     from . import dashboard_all
     for x in (await session.scalars(select(Seller).where(Seller.account_id == user.account_id).order_by(Seller.id))).all():
@@ -1804,6 +1806,16 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
                     "low_stock": len(d.get("low_stock") or []), "alerts": len(d.get("alerts") or []),
                     "profit_coverage_pct": d.get("profit_coverage_pct"), "missing_cost": d.get("missing_cost")})
         why = dashboard_all.usable({"currency": x.currency}, d)
+        spend = dashboard_all.known_ad_spend({"currency": x.currency}, d)
+        if spend is not None:
+            known_spend.append(spend)
+        if (x.currency or "RUB") == "RUB":  # по дням — тоже известная часть всех рублёвых магазинов
+            for r in d["current"]:
+                v = r.get("ad_spend_known", r.get("ad_spend"))
+                if v is not None:
+                    ad_by_day[r["day"]] = round(ad_by_day.get(r["day"], 0) + v, 2)
+                if not r.get("ads_known", v is not None):
+                    days_partial.add(r["day"])
         row["data"] = {"known": t.get("known"), "ads_known": t.get("ads_known"), "excluded": why, "gaps": d.get("gaps")}
         full, ads_full = full and why is None and bool(t.get("known", True)), ads_full and bool(t.get("ads_known", True))
         if why:
@@ -1817,11 +1829,10 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
         if t.get("profit") is None:
             profit_known = False
         for r in d["current"]:
-            day = by_day.setdefault(r["day"], {"day": r["day"], "orders_sum": 0.0, "orders_qty": 0, "ad_spend": 0.0,
+            day = by_day.setdefault(r["day"], {"day": r["day"], "orders_sum": 0.0, "orders_qty": 0,
                                                "profit": 0.0, "by_shop": {}})
             day["orders_sum"] += r.get("orders_sum") or 0
             day["orders_qty"] += r.get("orders_qty") or 0
-            day["ad_spend"] += r.get("ad_spend") or 0
             day["profit"] += r.get("profit") or 0
             day["by_shop"][x.id] = r.get("orders_sum")
         shops.append(row)
@@ -1829,14 +1840,20 @@ async def _summary(days: int, user: Principal, session: AsyncSession) -> dict:
     def pct(a, b):
         return round((a - b) / b * 100, 1) if b else None
     tot = {k: round(v, 2) for k, v in tot.items()}
-    if all((r.get("totals") or {}).get("ad_spend_known") is None for r in shops):
-        tot["ad_spend_known"] = None  # ни одного известного рубля — это не «от 0»
+    # известная часть — по всем рублёвым магазинам; ни одного известного рубля — это не «от 0»
+    tot["ad_spend_known"] = round(sum(known_spend), 2) if known_spend else None
     # магазин вне общего итога — общий расход тоже неполный, а не только заказы
     ads_full = ads_full and not any((r.get("data") or {}).get("excluded", True) for r in shops)
     tot["complete"], tot["ads_complete"] = full, ads_full
     prev_ok = prev_ok and full
     if shops and not any((r.get("data") or {}).get("excluded", True) is None for r in shops):  # складывать нечего — это не ноль
-        tot = {**{k: None for k in tot}, "complete": full, "ads_complete": ads_full}
+        tot = {**{k: None for k in tot}, "ad_spend_known": tot["ad_spend_known"], "complete": full, "ads_complete": ads_full}
+    if not ads_full:  # как на главной: при неполной рекламе расход — известная часть
+        tot["ad_spend"] = tot["ad_spend_known"]
+    # магазин вне итога (не собран, нет заказов, другая валюта) — расход за день тоже не полный
+    short = any((r.get("data") or {}).get("excluded", True) for r in shops)
+    for day, row in by_day.items():
+        row["ad_spend"], row["ads_complete"] = ad_by_day.get(day), not short and day not in days_partial
     tot["drr"] = round(tot["ad_spend"] / tot["orders_sum"] * 100, 1) if tot["orders_sum"] and full and ads_full else None
     tot["avg_check"] = round(tot["orders_sum"] / tot["orders_qty"]) if tot["orders_qty"] else None
     if not profit_known:

@@ -311,6 +311,20 @@ def ad_days(payload: Any) -> dict[tuple[int, str], dict]:
     return out
 
 
+def ad_confirmed_days(payload: Any) -> set[tuple[str, int]]:
+    """{(день, advert_id)}, за которые ответ /adv/v3/fullstats прислал запись дня (пусть и с нулями).
+    Кампания в ответе без записи дня этот день не подтверждает."""
+    out = set()
+    for adv in payload or []:
+        if adv.get("advertId") is None:
+            continue
+        for day in adv.get("days") or []:
+            d = str(day.get("date") or "")[:10]
+            if len(d) == 10:
+                out.add((d, int(adv["advertId"])))
+    return out
+
+
 def ad_campaign_days(payload: Any) -> dict[tuple[int, int, str], dict]:
     """Ответ /adv/v3/fullstats -> {(advert_id, nm_id, день): {spend, views, clicks, orders, atbs, order_sum}}.
     Только то, что реально пришло: кампании и дни, которых нет в ответе, в результат не попадают."""
