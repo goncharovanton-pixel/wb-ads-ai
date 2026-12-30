@@ -62,11 +62,13 @@ BLOCKERS = {
     "dry_run": "нельзя гарантировать DRY_RUN=true",
     "revoked": "разрешение отозвано или изменилось во время подготовки",
     "health": "кандидат не подтвердил версию или health",
+    "switch": "конфигурацию переключения записать не удалось — оставлена прежняя",
+    "default_tag": "образ по умолчанию не переназначен: обычный docker compose up поднял бы не ту версию",
     "rollback_failed": "откат не удался — нужна помощь, базу не восстанавливали",
     "interrupted": "выпуск прерван на переключении — проверьте сервер и выполните ack",
 }
 # Эти коды останавливают всё до ручного ack.
-HALT = ("rollback_failed", "interrupted", "manual_change")
+HALT = ("rollback_failed", "interrupted", "manual_change", "default_tag")
 
 
 class Refuse(Exception):
@@ -79,10 +81,35 @@ def run(cmd, **kw) -> subprocess.CompletedProcess:
     kw.setdefault("capture_output", True)
     kw.setdefault("text", True)
     kw.setdefault("timeout", 1800)
+    kw.setdefault("env", os.environ | {"GIT_TERMINAL_PROMPT": "0"})  # без доступа git отказывает, а не ждёт ввода
     try:
         return subprocess.run(cmd, **kw)
     except (subprocess.TimeoutExpired, OSError):
         return subprocess.CompletedProcess(cmd, 124, "", "")
+
+
+def sync_dir(folder: Path) -> None:
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_durable(path: Path, text: str) -> None:
+    """Целиком старое или целиком новое содержимое — и оно уже на диске, когда функция вернулась."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    sync_dir(path.parent)
+
+
+def override_text(image: str) -> str:
+    """Переопределение поверх рабочего compose: точный образ и DRY_RUN=true, что бы ни стояло в .env."""
+    return f'services:\n  app:\n    image: "{image}"\n    environment:\n      DRY_RUN: "true"\n'
 
 
 class Docker:
@@ -91,10 +118,11 @@ class Docker:
     def __init__(self, app: Path, state: Path):
         self.app, self.override = app, state / "override.yml"
 
-    def _compose(self, *args):
+    def _compose(self, *args, override: Path | None = None):
+        override = override or self.override
         files = ["-f", str(self.app / "docker-compose.yml")]
-        if self.override.exists():
-            files += ["-f", str(self.override)]
+        if override.exists():
+            files += ["-f", str(override)]
         return run(["docker", "compose", "--project-directory", str(self.app), *files, *args])
 
     def current(self):
@@ -129,14 +157,18 @@ class Docker:
                     "test", "-f", "app/cap_migration.py"]).returncode == 0
 
     def use(self, image: str) -> None:
-        """Переопределение поверх рабочего compose: точный образ и DRY_RUN=true, что бы ни стояло в .env."""
-        self.override.write_text(
-            f'services:\n  app:\n    image: "{image}"\n    environment:\n      DRY_RUN: "true"\n', encoding="utf-8")
+        """Изменить рабочую конфигурацию — только после записи interrupted."""
+        write_durable(self.override, override_text(image))
 
-    def dry_run_ok(self) -> bool:
-        """До запуска приложения: что реально увидит код в этом образе с этим окружением."""
-        r = self._compose("run", "--rm", "--no-deps", "-T", "app", "python", "-c",
-                          "from app.config import settings; print(settings.dry_run)")
+    def dry_run_ok(self, image: str) -> bool:
+        """До запуска приложения: что увидит код в этом образе. Рабочая конфигурация не меняется."""
+        staged = self.override.with_name("candidate.yml")
+        write_durable(staged, override_text(image))
+        try:
+            r = self._compose("run", "--rm", "--no-deps", "-T", "app", "python", "-c",
+                              "from app.config import settings; print(settings.dry_run)", override=staged)
+        finally:
+            staged.unlink(missing_ok=True)
         return r.returncode == 0 and r.stdout.strip() == "True"
 
     def up(self) -> bool:
@@ -266,9 +298,7 @@ class Release:
         return json.loads(p.read_text()) if p.exists() else {}
 
     def save(self, st: dict) -> None:
-        tmp = self.state_dir / "state.json.tmp"
-        tmp.write_text(json.dumps(st, indent=1))
-        os.replace(tmp, self.state_dir / "state.json")
+        write_durable(self.state_dir / "state.json", json.dumps(st, indent=1))
 
     def status(self) -> dict:
         """Закрытый формат (agents-hq#363/#35): только коды, SHA и время."""
@@ -298,6 +328,7 @@ class Release:
 
     def check(self, a: dict, st: dict) -> None:
         sha = a["sha"]
+        st["ci"] = "unknown"  # прежний success ничего не говорит о нынешнем
         if a["expires"] < self.clock():
             raise Refuse("expired", final=True)
         if run(["git", "--git-dir", str(self.repo), "merge-base", "--is-ancestor", sha, "main"]).returncode:
@@ -337,9 +368,12 @@ class Release:
         folder = self.state_dir / "backups"
         folder.mkdir(mode=0o700, exist_ok=True)
         dst = folder / f"before-{seq:09d}.db"
-        if not sqlite_copy(self.db, dst):
-            dst.unlink(missing_ok=True)
+        tmp = dst.with_name(dst.name + ".tmp")  # неудачная попытка не уничтожает прежнюю проверенную копию
+        tmp.unlink(missing_ok=True)
+        if not sqlite_copy(self.db, tmp):
+            tmp.unlink(missing_ok=True)
             raise Refuse("backup")
+        os.replace(tmp, dst)
         for old in sorted(folder.glob("before-*.db"))[:-BACKUPS_KEEP]:
             old.unlink()
         return dst
@@ -358,9 +392,9 @@ class Release:
     def rollback(self, previous: str, previous_id: str) -> bool:
         if not self.docker.stop():
             return False
-        self.docker.use(previous)
-        if not self.docker.dry_run_ok():
+        if not self.docker.dry_run_ok(previous):
             return False  # приложение остаётся остановленным: запускать без гарантии DRY_RUN нельзя
+        self.docker.use(previous)
         if not self.docker.has_cap_migration(previous):
             # docs/release-335.md, «Откат», шаг 3: старый код сам запустил бы все паузы по потолку
             try:
@@ -394,33 +428,54 @@ class Release:
             os.chmod(work, 0o711)
             if not self.docker.rehearse(image, trial):
                 raise Refuse("migration", final=True)
-        # Пока собирали, разрешение могли отозвать
-        fetch(self.repo, self.cfg["url"])
-        if self.next_approval(st)[0] != a:
-            raise Refuse("revoked")
         previous = f"{default.split(':')[0]}:rollback"
         if not self.docker.tag(current_image, previous):
             raise Refuse("config")
-        old_override = self.docker_override()
-        self.docker.use(image)
-        if not self.docker.dry_run_ok():
-            self.restore_override(old_override)
+        if not self.docker.dry_run_ok(image):
             raise Refuse("dry_run", final=True)
-        backup = self.backup(a["seq"])  # свежая копия прямо перед переключением
-        st.update(blocker="interrupted", last_seq=a["seq"])
-        self.save(st)
+        self.backup(a["seq"])  # свежая копия прямо перед переключением
+        self.recheck(a, st, current_image)  # последним: всё выше могло занять много времени
+        self.switch(a, st, image)
         if self.docker.up() and self.confirmed(image):
-            self.docker.tag(image, default)  # обычный `docker compose up` не вернёт старую версию
             st.update(deployed_sha=a["sha"], blocker="none")
+            if not self.docker.tag(image, default):  # иначе обычный `docker compose up` вернёт старую версию
+                raise Refuse("default_tag", final=True)
             return
         if self.rollback(previous, current_image):
-            self.docker.tag(previous, default)
             st.pop("deployed_sha", None)  # на сервере прежний образ; его SHA берём только из метки
             cur = self.docker.current()
             if cur and cur[1]:
                 st["deployed_sha"] = cur[1]
+            if not self.docker.tag(previous, default):
+                raise Refuse("default_tag", final=True)
             raise Refuse("health", final=True)
         raise Refuse("rollback_failed", final=True)
+
+    def recheck(self, a: dict, st: dict, current_image: str) -> None:
+        """Последняя проверка перед изменением рабочей конфигурации: всё могло измениться за время подготовки."""
+        fetch(self.repo, self.cfg["url"])
+        if self.next_approval(st)[0] != a:  # отозвано, заменено, ключ больше не тот
+            raise Refuse("revoked")
+        self.check(a, st)  # срок, main, монотонность, свежий CI
+        if self.preflight(st)[0] != current_image:
+            raise Refuse("manual_change")
+        if a["expires"] < self.clock():  # сами проверки тоже занимают время
+            raise Refuse("expired", final=True)
+
+    def switch(self, a: dict, st: dict, image: str) -> None:
+        """Граница переключения: сначала interrupted на диске, только потом рабочая конфигурация."""
+        old = self.docker_override()
+        marker = {"blocker": "interrupted", "last_seq": a["seq"]}
+        self.save(st | marker)  # не записалось — исключение, рабочая конфигурация не тронута
+        try:
+            self.docker.use(image)
+        except OSError:
+            try:
+                self.restore_override(old)
+            except OSError:
+                raise Refuse("interrupted") from None  # что на диске — неизвестно: стоп до ack
+            raise Refuse("switch") from None
+        st.update(marker)
 
     def docker_override(self):
         p = self.state_dir / "override.yml"
@@ -428,10 +483,26 @@ class Release:
 
     def restore_override(self, text) -> None:
         p = self.state_dir / "override.yml"
+        if self.docker_override() == text:
+            return
         if text is None:
             p.unlink(missing_ok=True)
+            sync_dir(p.parent)
         else:
-            p.write_text(text)
+            write_durable(p, text)
+
+    def ack(self) -> bool:
+        """Владелец проверил сервер. Блокер снимается, только если образ по умолчанию = работающему."""
+        st = self.load()
+        cur = self.docker.current()
+        if cur and not self.docker.tag(cur[0], self.cfg["image"]):
+            return False
+        st["blocker"] = "none"
+        st.pop("deployed_sha", None)
+        if cur and cur[1]:
+            st["deployed_sha"] = cur[1]
+        self.save(st)
+        return True
 
     def run(self) -> str:
         """Один проход. Возвращает код: idle | ok | код из BLOCKERS | busy."""
@@ -487,6 +558,8 @@ def cron_text(paths) -> str:
 def install(args, paths=Paths, docker=None, apply=True) -> list:
     """Один раз: настройки и расписание. Ничего не выпускает: прежние разрешения помечаются обработанными."""
     app = Path(args.app).resolve()
+    if re.match(r"^https?://[^/]*@", args.url):  # адрес попадает в настройки и список процессов
+        raise SystemExit("--url: без логина и токена в адресе — ничего не изменено")
     key = Path(args.key).read_text().strip().split()
     if len(key) < 2 or not key[0].startswith(("ssh-", "sk-", "ecdsa-")):
         raise SystemExit("--key: нужен открытый SSH-ключ владельца (файл .pub)")
@@ -534,7 +607,7 @@ def main(argv=None, paths=Paths) -> int:
     p = argparse.ArgumentParser(description="Автовыпуск WB Ads")
     p.add_argument("command", choices=("install", "dry-run", "status", "run", "disable", "ack"))
     p.add_argument("--app", default="/root/wb-ads-ai")
-    p.add_argument("--url", default=f"git@github.com:{SLUG}.git")
+    p.add_argument("--url", default=f"https://github.com/{SLUG}.git")
     p.add_argument("--key", help="открытый SSH-ключ владельца для проверки подписи")
     p.add_argument("--token-file", help="файл с токеном GitHub только на чтение (проверка CI)")
     args = p.parse_args(argv)
@@ -564,13 +637,9 @@ def main(argv=None, paths=Paths) -> int:
               ("есть только непроверяемое разрешение" if rejected else "новых разрешений нет"))
         print("(ничего не выпущено)")
     elif args.command == "ack":
-        st = r.load()
-        st["blocker"] = "none"
-        st.pop("deployed_sha", None)
-        cur = r.docker.current()
-        if cur and cur[1]:
-            st["deployed_sha"] = cur[1]
-        r.save(st)
+        if not r.ack():
+            print("блокер не снят: образ по умолчанию не переназначить — проверьте Docker")
+            return 1
         print("✓ блокер снят")
     else:
         code = r.run()

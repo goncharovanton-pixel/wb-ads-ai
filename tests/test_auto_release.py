@@ -66,8 +66,8 @@ class FakeDocker:
         self.selected = image
         (self.state / "override.yml").write_text(image)
 
-    def dry_run_ok(self):
-        return "dry_run" not in self.fail and not ("dry_run_old" in self.fail and self.selected.endswith("rollback"))
+    def dry_run_ok(self, image):
+        return "dry_run" not in self.fail and not ("dry_run_old" in self.fail and image.endswith("rollback"))
 
     def up(self):
         self.calls.append("up")
@@ -400,3 +400,228 @@ def test_approve_script_produces_accepted_tag(w, tmp_path):
     sh(clone, "bash", "deploy/approve.sh", w.sha, "http://example.invalid/r", str(tmp_path / "owner"))
     w.now = 1  # срок в теге настоящий
     assert w.r.run() == "ok"
+
+
+# ---------- agents-hq#408: до границы переключения рабочая конфигурация не меняется ----------
+
+def live(w):
+    p = w.r.state_dir / "override.yml"
+    return p.read_text() if p.exists() else None
+
+
+def before_switch(w, previous):
+    """Отказ до переключения: прежняя версия работает, конфигурация та же, up не вызывался."""
+    assert live(w) == previous
+    assert w.docker.running == "old" and "up" not in w.docker.calls
+
+
+def during_rehearse(w, action):
+    real = w.docker.rehearse
+
+    def rehearse(*a):
+        ok = real(*a)
+        action()
+        return ok
+
+    w.docker.rehearse = rehearse
+
+
+def second_backup(w, error):
+    real, seen = w.r.backup, []
+
+    def backup(seq):
+        seen.append(seq)
+        if len(seen) == 2:
+            raise error
+        return real(seq)
+
+    w.r.backup = backup
+
+
+@pytest.fixture(params=[None, "previous release\n"], ids=["no-override", "override"])
+def previous(w, request):
+    if request.param:
+        (w.r.state_dir / "override.yml").write_text(request.param)
+    return request.param
+
+
+def test_second_backup_refusal_keeps_live_config(w, previous):
+    w.approve(1)
+    second_backup(w, rel.Refuse("backup"))
+    assert w.r.run() == "backup"
+    before_switch(w, previous)
+    assert w.r.run() == "ok"  # следующий cron: то же разрешение, свежая копия
+
+
+def test_sudden_stop_before_switch_keeps_live_config(w, previous):
+    w.approve(1)
+    second_backup(w, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        w.r.run()
+    before_switch(w, previous)
+    assert w.r.run() == "ok"
+
+
+def test_interrupted_is_on_disk_before_live_config_changes(w, previous):
+    w.approve(1)
+    seen = []
+
+    def use(image):
+        seen.append(w.r.load()["blocker"])
+        raise KeyboardInterrupt
+
+    w.docker.use = use
+    with pytest.raises(KeyboardInterrupt):
+        w.r.run()
+    assert seen == ["interrupted"]
+    before_switch(w, previous)
+    assert w.r.run() == "interrupted"
+
+
+def test_state_write_error_does_not_touch_live_config(w, previous):
+    w.approve(1)
+    real = w.r.save
+
+    def save(st):
+        if st.get("blocker") == "interrupted":
+            raise OSError("disk full")
+        real(st)
+
+    w.r.save = save
+    with pytest.raises(OSError):
+        w.r.run()
+    before_switch(w, previous)
+
+
+def half_written(w):
+    def use(image):
+        (w.r.state_dir / "override.yml").write_text("half")
+        raise OSError("disk full")
+
+    w.docker.use = use
+
+
+def test_config_write_error_restores_previous(w, previous):
+    w.approve(1)
+    half_written(w)
+    assert w.r.run() == "switch"
+    before_switch(w, previous)
+    assert w.r.load().get("last_seq", 0) == 0  # разрешение не израсходовано
+
+
+def test_config_restore_error_halts(w, previous):
+    w.approve(1)
+    half_written(w)
+
+    def restore(text):
+        raise OSError("read-only")
+
+    w.r.restore_override = restore
+    assert w.r.run() == "interrupted"
+    assert "up" not in w.docker.calls
+    assert w.r.run() == "interrupted"
+
+
+def test_expired_during_preparation(w, previous):
+    w.approve(1, expires=w.now + 1)
+    during_rehearse(w, lambda: setattr(w, "now", w.now + 2))
+    assert w.r.run() == "expired"
+    before_switch(w, previous)
+    assert w.r.run() == "idle"
+
+
+def test_expired_during_final_ci_check(w):
+    w.approve(1, expires=w.now + 1)
+    calls = []
+
+    def ci(cfg, repo, sha):
+        calls.append(sha)
+        if len(calls) == 2:
+            w.now += 2
+
+    w.r.ci = ci
+    assert w.r.run() == "expired"
+    before_switch(w, None)
+
+
+@pytest.mark.parametrize("code,shown", [("ci_failed", "failed"), ("ci_unknown", "unknown")])
+def test_ci_changes_during_preparation(w, previous, code, shown):
+    w.approve(1)
+    during_rehearse(w, lambda: setattr(w, "ci_code", code))
+    assert w.r.run() == code
+    before_switch(w, previous)
+    assert w.r.load()["ci"] == shown
+
+
+def test_sha_leaves_main_during_preparation(w):
+    first = w.sha
+    w.sha = w.commit("v2")
+    w.approve(1)
+    during_rehearse(w, lambda: sh(w.origin, "git", "reset", "-q", "--hard", first))
+    assert w.r.run() == "not_in_main"
+    before_switch(w, None)
+
+
+@pytest.mark.parametrize("change,code", [("state", "downgrade"), ("server", "config"), ("key", "revoked")])
+def test_state_changes_during_preparation(w, change, code):
+    first = w.sha
+    w.sha = w.commit("v2")
+    newer = w.commit("v3")
+    w.approve(1, sha=w.sha)
+    st = {}
+
+    def act():
+        if change == "state":
+            st_real = w.r.check
+
+            def check(a, state):
+                state["deployed_sha"] = newer
+                st_real(a, state)
+
+            w.r.check = check
+        elif change == "server":
+            w.docker.running = None
+        else:
+            (w.r.etc / "allowed_signers").write_text("")
+
+    during_rehearse(w, act)
+    assert w.r.run() == code, (first, st)
+    assert live(w) is None and "up" not in w.docker.calls
+
+
+def test_failed_fresh_backup_keeps_earlier_verified_copy(w):
+    w.r.state_dir.mkdir(exist_ok=True)
+    good = w.r.backup(1)
+    before = good.read_bytes()
+    (w.app / "data" / "wbads.db").write_bytes(b"not a database" * 100)
+    with pytest.raises(rel.Refuse):
+        w.r.backup(1)
+    assert good.read_bytes() == before
+    assert list(good.parent.iterdir()) == [good]
+
+
+@pytest.mark.parametrize("fail", [[], ["health"]], ids=["after-start", "after-rollback"])
+def test_default_tag_failure_is_not_success(w, fail):
+    w.approve(1)
+    w.docker.fail.update(fail)
+    real = w.docker.tag
+    w.docker.tag = lambda image, name: False if name == "wb-ads-ai-app" else real(image, name)
+    assert w.r.run() == "default_tag"
+    assert w.r.run() == "default_tag"  # следующий cron ничего не делает
+    assert w.docker.calls.count("up") == (2 if fail else 1)
+    assert w.r.ack() is False
+    w.docker.tag = real
+    assert w.r.ack() is True
+    assert w.docker.tags["wb-ads-ai-app"] == w.docker.running
+    assert w.r.load()["blocker"] == "none"
+
+
+def test_url_with_credentials_is_not_stored(w, tmp_path):
+    class P:
+        etc, lib, state, cron = tmp_path / "e", tmp_path / "l", tmp_path / "s", tmp_path / "c"
+
+    args = argparse.Namespace(app=str(w.app), url="https://x:synthetic@github.com/o/r.git",
+                              key=str(tmp_path / "owner.pub"), token_file=None)
+    with pytest.raises(SystemExit) as e:
+        rel.install(args, P, docker=w.docker)
+    assert "synthetic" not in str(e.value) and not P.etc.exists()
