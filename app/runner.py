@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from . import ad_history, coverage, dayspend
+from . import ad_history, ad_retry, coverage, dayspend
 from . import engine as eng
 from . import parsing
 from .bidcheck import check_bid
@@ -151,21 +151,26 @@ async def sync_seller(session, seller: Seller) -> int:
     history_from = (end - timedelta(days=AD_HISTORY_DAYS - 1)).isoformat()
     finished = parsing.finished_campaigns(count, history_from)  # потраченное завершёнными остаётся в истории
     advert_ids = sorted({r["advert_id"] for r in rows} | set(statuses) | set(finished))
+    days = max(1, min(31, rule.window_days))
+    begin = end - timedelta(days=days - 1)
+    history_begin = end - timedelta(days=AD_HISTORY_DAYS - 1)  # 30 дней — для прибыли за месяц
+    main_begin = min(begin, history_begin).isoformat()  # это окно перечитывается каждым проходом
     if advert_ids:
-        days = max(1, min(31, rule.window_days))
-        begin = end - timedelta(days=days - 1)
-        history_begin = end - timedelta(days=AD_HISTORY_DAYS - 1)  # 30 дней — для прибыли за месяц
-        raw = await client.fullstats(advert_ids, min(begin, history_begin).isoformat(), end.isoformat())
+        raw = await client.fullstats(advert_ids, main_begin, end.isoformat())
         stats = parsing.fullstats(raw, today=end.isoformat(), since=begin.isoformat())
         answered = {a.get("advertId") for a in raw or []}
+    # старые пропуски спрашиваем и когда кампаний в списке уже нет; все запросы — до записи в базу
+    retried = await ad_retry.fetch(session, seller.id, client, main_begin, end.isoformat())
+    if advert_ids:
         # история по кампании/товару/дню: только upsert пришедших ключей — неполный ответ и смена статуса 9 → 7 не обнуляют
         past = await _older_stats(session, seller.id, client, count, statuses, end.isoformat())
         await ad_history.store(session, seller.id, raw, advert_ids, [a for a, st in statuses.items() if st == 9],
-                              min(begin, history_begin).isoformat(), end.isoformat(), end.isoformat())
+                              main_begin, end.isoformat(), end.isoformat())
         if past:
             await ad_history.store(session, seller.id, past[0], past[3], [], past[1], past[2], end.isoformat(), backfill=True)
     else:  # рекламы нет вовсе — это подтверждённый ноль, а не пропуск; прежние незакрытые пропуски остаются
         await ad_history.store(session, seller.id, [], [], [], history_from, end.isoformat(), end.isoformat())
+    await ad_retry.apply(session, seller.id, retried, end.isoformat())
     await coverage.mark_ok(session, seller.id, "ads")
     # пропуск за сегодня: расход кампании не подтверждён, повышения, пополнения и запуск по ней не выполняются
     owed_today = await ad_history.owed_on(session, seller.id, end.isoformat())
