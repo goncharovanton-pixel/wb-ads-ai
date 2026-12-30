@@ -13,7 +13,7 @@ from sqlalchemy import delete, select
 
 from . import ad_history, coverage, parsing
 from .models import AdCampaignDay, AdGap, AdRetry, DataDay, now
-from .wb_client import WBWait
+from .wb_client import WBLimited, WBWait
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +54,7 @@ async def fetch(session, seller_id: int, client, main_begin: str, today: str) ->
     try:
         raw = await client.fullstats(sorted(ids), begin, max(day for day, _ in pairs)) or []
         parsing.ad_campaign_days(raw), parsing.ad_confirmed_days(raw)  # кривой ответ — тоже неудачная попытка
-    except WBWait:  # запрос не отправлялся: попыткой не считается
+    except (WBWait, WBLimited):  # лимит WB ничего не говорит о данных: попыткой не считается
         return None
     except Exception as e:
         log.warning("повтор истории рекламы, seller %s: %s", seller_id, e)

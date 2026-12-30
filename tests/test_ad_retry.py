@@ -1,10 +1,11 @@
 """agents-hq#386: незакрытые пропуски старых окон рекламы догружаются повторно. Только синтетика."""
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
 
-from app import ad_retry, coverage, runner
+from app import ad_retry, coverage, runner, wb_client
 from app.models import AdCampaignDay, AdDay, AdGap, AdRetry, AppSetting, DataDay, Seller
 from app.wb_client import WBError, WBLimited, WBWait
 from tests.test_ad_history import raw, run, setup
@@ -315,4 +316,67 @@ def test_legacy_mark_is_requested_kept_until_confirmed_and_not_doubled(tmp_path,
             other = await s.get(DataDay, (2, "ads", d))
             assert (other.complete, other.note) == (False, mark)
         assert await state(m, seller=2) == (set(), {}, set())
+    run(go())
+
+
+@pytest.mark.parametrize("error", [WBWait("рано"), WBLimited("лимит")])
+def test_retry_limit_is_not_an_attempt(tmp_path, monkeypatch, error):
+    """agents-hq#402: ожидание лимита не растит паузу — спрашиваем в первый же проход после него."""
+    m = setup(tmp_path)
+    clock(monkeypatch)
+
+    async def go():
+        await owe(m, (76, 101))
+        wb = WB(error, error, [raw(101, ago(76), 10, 70)])
+        for passes in (1, 2):  # каждый проход — не больше одного запроса
+            await cycle(m, wb)
+            assert len(wb.asked) == passes
+            assert await state(m) == ({(ago(76), 101)}, {}, set())
+            async with m() as s:
+                assert (await s.scalars(select(AdRetry))).all() == []
+        await cycle(m, wb)  # лимит снят: то же время, без паузы
+        assert await state(m) == (set(), {ago(76): 70}, {ago(76)})
+    run(go())
+
+
+def test_retry_keeps_earlier_backoff_while_limited(tmp_path, monkeypatch):
+    m = setup(tmp_path)
+
+    async def rows():
+        async with m() as s:
+            return [(r.tries, r.next_at) for r in await s.scalars(select(AdRetry))]
+
+    async def go():
+        await owe(m, (76, 101))
+        clock(monkeypatch)
+        await cycle(m, WB(WBError("500")))  # настоящая ошибка — пауза
+        before = await rows()
+        assert before == [(1, ad_retry.now().timestamp() + ad_retry.FIRST_PAUSE)]
+        clock(monkeypatch, 7)
+        await cycle(m, WB(WBLimited("лимит")))
+        assert await rows() == before
+        await cycle(m, WB(WBError("500")))
+        assert await rows() == [(2, ad_retry.now().timestamp() + 2 * ad_retry.FIRST_PAUSE)]
+    run(go())
+
+
+def test_retry_real_client_under_penalty_sends_nothing(tmp_path, monkeypatch):
+    """Настоящий WBClient при действующем запрете WB бросает WBLimited до HTTP."""
+    m = setup(tmp_path)
+    clock(monkeypatch)
+    client = wb_client.WBClient("synthetic-token", 1)
+    method, path, _ = wb_client.ENDPOINTS["fullstats"]
+    group = wb_client.LIMIT_GROUP.get("fullstats", "fullstats")
+    monkeypatch.setitem(wb_client._penalty, ("synthetic-token"[-16:], group), time.time() + 600)
+
+    def no_http(*a, **kw):
+        raise AssertionError("запрос не должен уходить")
+    monkeypatch.setattr(wb_client.httpx, "AsyncClient", no_http)
+
+    async def go():
+        await owe(m, (76, 101))
+        await cycle(m, client)
+        assert await state(m) == ({(ago(76), 101)}, {}, set())
+        async with m() as s:
+            assert (await s.scalars(select(AdRetry))).all() == []
     run(go())
