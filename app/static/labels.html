@@ -63,6 +63,12 @@ a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 <div class="g"><label>…или из файла .txt / .csv<input id="lookupFile" type="file" accept=".txt,.csv"></label></div>
 <div class="row" style="margin-top:8px"><button class="ghost" data-act="lookup">Найти и добавить</button></div>
 <p id="catalogMsg" role="status" style="white-space:pre-line"></p></details></section>
+<section id="pickBox" hidden><details id="pickDetails"><summary>Лист подбора FBS</summary>
+<p class="sub">Файл .xlsx или .csv до 2 МБ и 1000 строк. В первой строке: «Номер заказа», «Артикул продавца» или «Штрихкод», по желанию «Название», «Цвет», «Размер», «Количество» (пусто — 1).
+Файл не сохраняется, статусы заказов не меняются. Пока в файле есть ошибки, лист не строится.</p>
+<label>Файл заказов<input id="pickFile" type="file" accept=".xlsx,.csv"></label>
+<div class="row" style="margin-top:8px"><button id="pickPdf" data-act="pick-pdf" disabled>Скачать лист подбора (PDF)</button></div>
+<p id="pickMsg" role="status" style="white-space:pre-line"></p><div id="pickList"></div></details></section>
 <section><h2>Печать</h2><div class="g" id="settings"></div>
 <details><summary>Поля, шрифт и расположение</summary><div class="g" id="advanced"></div></details></section>
 <section><h2 id="rowsTitle">Этикетка</h2><div id="rows"></div>

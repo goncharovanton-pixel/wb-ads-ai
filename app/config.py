@@ -38,6 +38,8 @@ class Settings:
     comms_minutes: int = int(os.getenv("COMMS_MINUTES", "30"))  # цикл отзывов и чатов
     # Этикетки: редактор своего дизайна наклейки. false — раздел работает как раньше
     label_editor: bool = _bool("LABEL_EDITOR", False)
+    # Лист подбора FBS из файла пользователя. false — раздела нет
+    label_picklist: bool = _bool("LABEL_PICKLIST", False)
 
 
 settings = Settings()

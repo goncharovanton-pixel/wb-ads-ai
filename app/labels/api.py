@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, Response
 from .. import config
 from ..auth import Principal
 from ..main import auth
-from . import files, layout, symbols
+from . import files, layout, picklist, symbols
 from .schema import MAX_COPIES, MAX_LABELS, MAX_ROWS, Batch, QrIn
 
 router = APIRouter(prefix="/api/labels")
@@ -127,7 +127,7 @@ async def import_file(file: UploadFile = File(...), user: Principal = Depends(au
 @router.get("/options")
 async def options(user: Principal = Depends(auth)):
     return {"pictograms": symbols.PICTOGRAMS, "max_rows": MAX_ROWS, "max_copies": MAX_COPIES, "max_labels": MAX_LABELS,
-            "editor": config.settings.label_editor}
+            "editor": config.settings.label_editor, "picklist": config.settings.label_picklist}
 
 
 @router.post("/check")
@@ -173,3 +173,37 @@ def _qr(q: QrIn) -> Response:
 @router.post("/qr")
 async def qr(body: QrIn, user: Principal = Depends(auth)):
     return await _work(_qr, body)
+
+
+PICKLIST_OFF = "Лист подбора выключен на этом сервере: попросите включить LABEL_PICKLIST"
+
+
+async def _picklist(file: UploadFile, done):
+    if not config.settings.label_picklist:
+        return JSONResponse({"detail": PICKLIST_OFF}, status_code=404)
+    content = await file.read(files.MAX_FILE + 1)
+
+    def work():
+        with _LOCK:
+            return done(picklist.parse(content, file.filename or ""))
+    try:
+        return await asyncio.to_thread(work)
+    except files.ImportFault as e:
+        return JSONResponse({"detail": str(e)}, status_code=422, headers=NO_STORE)
+
+
+@router.post("/picklist/check")
+async def picklist_check(file: UploadFile = File(...), user: Principal = Depends(auth)):
+    return await _picklist(file, lambda data: JSONResponse(data, headers=NO_STORE))
+
+
+def _picklist_pdf(data: dict) -> Response:
+    if data["errors"]:  # лист без части строк приведёт к недособранному заказу
+        return JSONResponse({"detail": "Исправьте строки файла — неполный лист не строится",
+                             "errors": data["errors"]}, status_code=422, headers=NO_STORE)
+    return _file(picklist.render(data), "application/pdf", "picklist.pdf")
+
+
+@router.post("/picklist/pdf")
+async def picklist_pdf(file: UploadFile = File(...), user: Principal = Depends(auth)):
+    return await _picklist(file, _picklist_pdf)
