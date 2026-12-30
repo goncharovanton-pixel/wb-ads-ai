@@ -34,7 +34,7 @@ const MORE = [["brand", "Бренд", "text"], ["country", "Страна", "text
 const KIND = { product: "Товар", box: "Короб/паллета", care: "Наклейка ухода" };
 
 let pictograms = {}, rows = [], tab = "quick", page = 1, pages = 1, errors = {}, previewUrl = "", qrUrl = "";
-let design = null, selected = 0, editor = false;
+let design = null, selected = 0, editor = false, picklist = false, pickSeq = 0;
 let layout = null, dirty = false, imported = [], found = new Map(), picked = new Map(), catalogTotal = 0, catalogSeq = 0, transferRow = null, targets = [];
 
 const blank = (kind = "product") => ({ kind, symbology: kind === "box" ? "code128" : "ean13", code: "", name: "", copies: 1, pictograms: [] });
@@ -501,6 +501,7 @@ document.addEventListener("click", (e) => {
   if (act === "row-preview" || act === "row-pdf" || act === "row-print") { page = 1; return run(act.slice(4), i); }
   if (act === "prev" || act === "next") { page = Math.min(pages, Math.max(1, page + (act === "next" ? 1 : -1))); return run("preview"); }
   if (act.startsWith("design-")) return guard("#msg", () => designAction(act));
+  if (act === "pick-pdf") return guard("#pickMsg", pickPdf);
   if (act === "add") rows.push(blank());
   if (act === "add-box") rows.push(blank("box"));
   if (act === "add-care") rows.push(blank("care"));
@@ -512,6 +513,32 @@ document.addEventListener("click", (e) => {
   if (act === "clear" && confirm("Очистить всю партию?")) rows = [blank()];
   errors = {}; transferRow = null; edited(); drawRows();
 });
+function pickForm() {
+  const f = $("#pickFile").files[0];
+  if (!f) throw new Error("Выберите файл");
+  const body = new FormData(); body.append("file", f);
+  return body;
+}
+async function pickCheck() {
+  const seq = ++pickSeq;  // ответ по прежнему файлу не должен открыть кнопку для нового
+  $("#pickPdf").disabled = true; $("#pickList").replaceChildren();
+  if (!$("#pickFile").files.length) return;
+  const d = await (await call("picklist/check", pickForm())).json();
+  if (seq !== pickSeq) return;
+  const lines = d.errors.length
+    ? d.errors.slice(0, 50).map((r) => `Строка ${r.line}: ${r.errors.join("; ")}`)
+    : d.items.map((i) => [i.vendor_code || i.code, i.name, i.color, i.size].filter(Boolean).join(" · ") + ` — ${i.quantity} шт.`);
+  $("#pickList").replaceChildren(...lines.map((t) => el("div", { className: "line", textContent: t })));
+  $("#pickPdf").disabled = !!d.errors.length;
+  note("#pickMsg", d.errors.length ? `Ошибок в строках: ${d.errors.length}. Исправьте файл и выберите его снова.`
+    : `Позиций: ${d.items.length}, заказов: ${d.orders}, штук: ${d.units}`, !!d.errors.length);
+}
+async function pickPdf() {
+  const url = URL.createObjectURL(await (await call("picklist/pdf", pickForm())).blob());
+  el("a", { href: url, download: "picklist.pdf" }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+$("#pickFile").addEventListener("change", () => guard("#pickMsg", pickCheck));
 $("#designDetails").addEventListener("toggle", drawDesign);
 $("#rows").addEventListener("input", () => drawDesign());
 window.addEventListener("resize", drawDesign);
@@ -519,10 +546,11 @@ window.addEventListener("beforeunload", (e) => { if (dirty && rows.some((r) => r
 
 (async () => {
   if (!token) { $("#login").hidden = false; return; }
-  try { ({ pictograms, editor } = await (await call("options")).json()); } catch (e) { $("#login").hidden = false; return; }
+  try { ({ pictograms, editor, picklist } = await (await call("options")).json()); } catch (e) { $("#login").hidden = false; return; }
   rows = [blank()]; drawSettings(); drawRows(); $("#app").hidden = false;
   $("#designNew").replaceChildren(...BLOCKS.map(([v, t]) => el("option", { value: v, textContent: t })));
   drawDesign();
+  $("#pickBox").hidden = !picklist;
   const query = new URLSearchParams(location.search);  // переход из карточки товара
   if (query.get("shop") && query.get("nm")) guard("#catalogMsg", async () => {
     await loadShops();
