@@ -170,3 +170,4 @@ def rollback_ad_history(conn) -> None:
     conn.execute(text("DROP TABLE IF EXISTS ad_campaign_days"))
     conn.execute(text("DROP TABLE IF EXISTS ad_days_legacy"))
     conn.execute(text("DROP TABLE IF EXISTS ad_gaps"))
+    conn.execute(text("DROP TABLE IF EXISTS ad_retries"))
