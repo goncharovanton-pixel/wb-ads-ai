@@ -339,6 +339,11 @@ async def labels_page():
     return FileResponse(INDEX.parent / "labels.html", headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/labels/scan")
+async def scan_page():
+    return FileResponse(INDEX.parent / "scan.html", headers={"Cache-Control": "no-cache"})
+
+
 # Сборщики для обучения моделей — отказ от всего сайта. Поиск, превью ссылок и запросы по просьбе человека сюда
 # намеренно не входят. robots.txt — просьба, а не защита: закрытое защищает проверка входа.
 AI_TRAINING_BOTS = ("GPTBot", "ClaudeBot", "Google-Extended", "Applebot-Extended", "meta-externalagent", "CCBot")
@@ -355,7 +360,8 @@ async def terms_page():
     return FileResponse(INDEX.parent / "terms.html", headers={"Cache-Control": "no-cache"})
 
 
-STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript", "labels.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
+STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript", "labels.js": "text/javascript",
+          "scan.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
 
 
 @app.get("/static/{name}")

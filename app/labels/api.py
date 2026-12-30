@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, Response
 from .. import config
 from ..auth import Principal
 from ..main import auth
-from . import files, layout, symbols
+from . import files, layout, scan, symbols
 from .schema import MAX_COPIES, MAX_LABELS, MAX_ROWS, Batch, QrIn
 
 router = APIRouter(prefix="/api/labels")
@@ -124,10 +124,26 @@ async def import_file(file: UploadFile = File(...), user: Principal = Depends(au
         return JSONResponse({"detail": str(e)}, status_code=422, headers=NO_STORE)
 
 
+@router.post("/scan")
+async def scan_file(file: UploadFile = File(...), user: Principal = Depends(auth)):
+    if not config.settings.label_scan:
+        return JSONResponse({"detail": "Проверка сборки выключена на этом сервере"}, status_code=404)
+    content = await file.read(files.MAX_FILE + 1)
+
+    def work():
+        with _LOCK:
+            return scan.parse(content, file.filename or "")
+    try:
+        return JSONResponse(await asyncio.to_thread(work), headers=NO_STORE)
+    except files.ImportFault as e:
+        return JSONResponse({"detail": str(e)}, status_code=422, headers=NO_STORE)
+
+
 @router.get("/options")
 async def options(user: Principal = Depends(auth)):
     return {"pictograms": symbols.PICTOGRAMS, "max_rows": MAX_ROWS, "max_copies": MAX_COPIES, "max_labels": MAX_LABELS,
-            "editor": config.settings.label_editor}
+            "editor": config.settings.label_editor,
+            "scan": config.settings.label_scan, "me": f"{user.account_id}:{user.login}"}
 
 
 @router.post("/check")

@@ -38,6 +38,8 @@ class Settings:
     comms_minutes: int = int(os.getenv("COMMS_MINUTES", "30"))  # цикл отзывов и чатов
     # Этикетки: редактор своего дизайна наклейки. false — раздел работает как раньше
     label_editor: bool = _bool("LABEL_EDITOR", False)
+    # «Этикетки»: проверка сборки FBS сканером (agents-hq#319)
+    label_scan: bool = _bool("LABEL_SCAN", False)
 
 
 settings = Settings()

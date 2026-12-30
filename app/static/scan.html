@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Сборка со сканером — WB Ads AI</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#191919;--mute:#666;--line:#e7e8eb;--bad:#c0302f;--badbg:#fdecec;--ok:#17693a;--okbg:#e8f6ee;--acc:#4b3bd6}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:860px;margin:0 auto;padding:12px}h1{font-size:22px;margin:6px 0}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0;min-width:0;overflow-wrap:anywhere}
+label{display:grid;gap:3px;font-size:12.5px;color:var(--mute)}
+input{font:inherit;color:var(--ink);padding:9px;border:1px solid #cfd2d8;border-radius:8px;min-height:44px;width:100%;background:#fff}
+#scan{font-size:22px;min-height:56px}
+button{font:inherit;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--acc);background:#fff;color:var(--acc);cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.sub{color:var(--mute);font-size:13px;margin:0 0 8px}
+#result{font-size:18px;font-weight:600;border-radius:10px;padding:12px;margin:10px 0}#result:empty{display:none}
+#result.ok{background:var(--okbg);color:var(--ok)}#result.bad{background:var(--badbg);color:var(--bad)}
+#count{font-size:20px;font-weight:700}
+.order{border-top:1px solid var(--line);padding:8px 0}.order.done{color:var(--ok)}.order.current{background:#eeecfd;border-radius:8px;padding:8px}
+.err{color:var(--bad)}a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
+</style></head><body><main>
+<div class="row" style="justify-content:space-between"><h1>Сборка со сканером</h1><a class="lk" href="/labels">← Этикетки</a></div>
+<p class="sub">Сначала сканируйте стикер (или номер) заказа, затем товар. Отметки — это ваша проверка сборки: в WB и Ozon ничего не отправляется,
+статусы заказов и остатки не меняются. Они хранятся только в этом браузере и не видны с других устройств.</p>
+<div id="login" hidden><section>Нужно войти в панель: <a href="/">открыть панель</a>, затем вернитесь сюда.</section></div>
+<div id="off" hidden><section>Проверка сборки выключена на этом сервере.</section></div>
+<div id="app" hidden>
+<section><label>Файл поставки (.xlsx или .csv)<input id="file" type="file" accept=".xlsx,.csv"></label>
+<p class="sub" style="margin-top:8px">Обязательны столбцы «Номер заказа» и «Штрихкод». По желанию: «Стикер», «Количество», «Артикул продавца», «Название», «Цвет», «Размер». Коды храните в текстовых ячейках.</p>
+<div id="fileMsg" role="status"></div></section>
+<div id="work" hidden>
+<section><label>Поле сканера<input id="scan" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="200"></label>
+<div id="result" role="status" aria-live="assertive"></div>
+<div id="count"></div>
+<div class="row" style="margin-top:10px"><button data-act="undo" id="undo">Отменить последнюю отметку</button><button data-act="reset">Начать заново</button><button data-act="forget">Удалить поставку из браузера</button></div></section>
+<section><div id="orders"></div></section>
+</div></div>
+</main><script src="/static/scan.js"></script></body></html>

@@ -18,7 +18,7 @@ SCRIPT = textwrap.dedent(r'''
     asyncio.run(init())
 
     # всё, что отвечает без входа; новый открытый метод добавляется сюда осознанно
-    PUBLIC = {("get", "/"), ("get", "/compare"), ("get", "/labels"), ("get", "/terms"), ("get", "/robots.txt"), ("get", "/static/{name}"),
+    PUBLIC = {("get", "/"), ("get", "/compare"), ("get", "/labels"), ("get", "/labels/scan"), ("get", "/terms"), ("get", "/robots.txt"), ("get", "/static/{name}"),
               ("get", "/api/health"), ("post", "/api/login"),
               ("get", "/api/join/{code}"), ("post", "/api/join")}   # по одноразовому приглашению
     c = TestClient(m.app)  # без with: фоновые циклы не запускаются
