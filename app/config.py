@@ -38,6 +38,8 @@ class Settings:
     comms_minutes: int = int(os.getenv("COMMS_MINUTES", "30"))  # цикл отзывов и чатов
     # Этикетки: редактор своего дизайна наклейки. false — раздел работает как раньше
     label_editor: bool = _bool("LABEL_EDITOR", False)
+    # Упаковочные листы коробов и палет. false — блока нет
+    label_packing: bool = _bool("LABEL_PACKING", False)
 
 
 settings = Settings()
