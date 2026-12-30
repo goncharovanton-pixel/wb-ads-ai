@@ -519,7 +519,7 @@ window.addEventListener("beforeunload", (e) => { if (dirty && rows.some((r) => r
 
 (async () => {
   if (!token) { $("#login").hidden = false; return; }
-  try { ({ pictograms, editor } = await (await call("options")).json()); } catch (e) { $("#login").hidden = false; return; }
+  try { const o = await (await call("options")).json(); ({ pictograms, editor } = o); $("#scanLink").hidden = !o.scan; } catch (e) { $("#login").hidden = false; return; }
   rows = [blank()]; drawSettings(); drawRows(); $("#app").hidden = false;
   $("#designNew").replaceChildren(...BLOCKS.map(([v, t]) => el("option", { value: v, textContent: t })));
   drawDesign();
