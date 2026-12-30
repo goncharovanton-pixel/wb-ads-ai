@@ -172,6 +172,10 @@ class WBWait(WBError):
     сохранённым данным и спросим, когда окно откроется."""
 
 
+class WBLimited(WBError):
+    """WB ограничил частоту запросов. Про доступность самих данных это ничего не говорит."""
+
+
 class WBIncomplete(WBError):
     """WB отдал не все страницы: импортировать такую выгрузку нельзя — недостающее выглядело бы нулём."""
 
@@ -230,7 +234,7 @@ class WBClient:
         # запрет мог быть записан под именем метода до объединения в группу (st_orders -> statistics)
         left = max(_penalty.get(key, 0), _penalty.get((key[0], name), 0)) - time.time()
         if left > 0:  # WB уже сказал ждать — не стучимся и не держим цикл (запрос раньше срока продлил бы запрет)
-            raise WBError(f"{method} {path}: WB ограничил запросы ещё на {int(left)} с")
+            raise WBLimited(f"{method} {path}: WB ограничил запросы ещё на {int(left)} с")
         planned = _planned.get(key, 0) - time.time()
         if planned > 0:
             raise WBWait(f"{method} {path}: следующий запрос по лимиту WB — через {int(planned // 60) + 1} мин")
@@ -264,7 +268,7 @@ class WBClient:
                         if wait >= 1800:
                             from . import notify
                             await notify.send(f"⏳ WB ограничил запросы {path} на {int(wait // 60)} мин — сервис подождёт и продолжит сам")
-                        raise WBError(f"{method} {path}: WB ограничил запросы на {int(wait)} с")
+                        raise WBLimited(f"{method} {path}: WB ограничил запросы на {int(wait)} с")
                     await asyncio.sleep(wait)
                     continue
                 if resp.status_code >= 400:
@@ -291,7 +295,7 @@ class WBClient:
                     _planned[key] = max(_planned.get(key, 0), time.time() + max(gap, _learned.get(key, 0) if group in MIN_GAP else 0))
                     _save_blocks()
                 return resp.json() if resp.content else None
-        raise WBError(f"{method} {path}: превышен лимит запросов")
+        raise WBLimited(f"{method} {path}: превышен лимит запросов")
 
     async def campaigns_count(self) -> dict:
         return await self._call("count") or {}

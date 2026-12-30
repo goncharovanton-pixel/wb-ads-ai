@@ -3,7 +3,8 @@
 Дни моложе окна основной синхронизации перечитываются каждым проходом сами. Пропуски старше (AdGap) спрашиваются
 здесь: не больше одного запроса за проход (до 31 дня и 50 кампаний), не старше BACKFILL_DAYS, с растущей паузой
 после неудачи. Счётчики попыток лежат в базе и переживают перезапуск. Пропуск снимается только записью именно
-этой кампании за именно этот день; прочие дни из ответа не записываются."""
+этой кампании за именно этот день; прочие дни из ответа не записываются.
+Отметки дней, сделанные до появления AdGap и называющие кампанию, тоже считаются пропусками и переносятся в AdGap."""
 import logging
 from datetime import date, timedelta
 from typing import NamedTuple, Optional
@@ -30,18 +31,18 @@ async def fetch(session, seller_id: int, client, main_begin: str, today: str) ->
     """Выбрать созревшие пропуски старше main_begin и спросить WB. В базу не пишет: пока ждём сеть,
     SQLite не должен держать блокировку записи. Сбой не мешает основной синхронизации."""
     limit = (date.fromisoformat(today) - timedelta(days=ad_history.BACKFILL_DAYS)).isoformat()
-    gaps = (await session.scalars(select(AdGap).where(
-        AdGap.seller_id == seller_id, AdGap.day >= limit, AdGap.day < main_begin))).all()
+    last_old = (date.fromisoformat(main_begin) - timedelta(days=1)).isoformat()
+    gaps = await ad_history.owed_pairs(session, seller_id, limit, last_old)
     if not gaps:
         return None
     state = {(r.day, r.advert_id): r for r in (await session.scalars(select(AdRetry).where(
         AdRetry.seller_id == seller_id))).all()}
     t = now().timestamp()
     due = []  # (попыток, когда созрел, день, кампания): реже спрошенные и дольше ждущие — первыми
-    for g in gaps:
-        s = state.get((g.day, g.advert_id))
+    for day, adv in gaps:
+        s = state.get((day, adv))
         if s is None or s.next_at <= t:
-            due.append((s.tries if s else 0, s.next_at if s else 0.0, g.day, g.advert_id))
+            due.append((s.tries if s else 0, s.next_at if s else 0.0, day, adv))
     if not due:
         return None
     due.sort()
@@ -67,8 +68,11 @@ async def apply(session, seller_id: int, got: Optional[Fetched], today: str) -> 
     await session.execute(delete(AdRetry).where(AdRetry.seller_id == seller_id, AdRetry.day < limit))
     if got is None:
         return
-    owed = {(r.day, r.advert_id) for r in (await session.scalars(select(AdGap).where(
+    stored = {(r.day, r.advert_id) for r in (await session.scalars(select(AdGap).where(
         AdGap.seller_id == seller_id))).all()}
+    owed = stored | await ad_history.owed_pairs(session, seller_id, limit, today)
+    # старая отметка дня будет переписана ниже — кампанию из неё сначала сохраняем в очереди
+    session.add_all([AdGap(seller_id=seller_id, advert_id=a, day=d) for d, a in owed - stored])
     wanted = got.pairs & owed
     parsed = {k: v for k, v in parsing.ad_campaign_days(got.raw).items() if (k[2], k[0]) in wanted}
     known = (await session.execute(select(AdCampaignDay.advert_id, AdCampaignDay.nm_id, AdCampaignDay.day).where(

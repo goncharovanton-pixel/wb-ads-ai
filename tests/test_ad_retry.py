@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from app import ad_retry, coverage, runner
 from app.models import AdCampaignDay, AdDay, AdGap, AdRetry, AppSetting, DataDay, Seller
-from app.wb_client import WBError, WBWait
+from app.wb_client import WBError, WBLimited, WBWait
 from tests.test_ad_history import raw, run, setup
 from tests.test_history import D, AdsWB, _day, _seller, maker  # noqa: F401
 
@@ -214,4 +214,105 @@ def test_sync_retries_old_gap_of_finished_campaign(maker, listed):
             assert not (await s.scalars(select(AdGap))).all() and not (await s.scalars(select(AdRetry))).all()
             assert await _day(s, sid, day) == 300
             assert (await s.get(DataDay, (sid, "ads", day))).complete
+    run(go())
+
+
+# ---- agents-hq#391: недоступное окно первичной истории и старые отметки ----
+
+class Only:
+    """Отвечает на любой запрос одним и тем же: список или исключение."""
+
+    def __init__(self, result):
+        self.result, self.asked = result, []
+
+    async def fullstats(self, ids, begin, end):
+        self.asked.append((ids, begin, end))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+async def older(m, wb, monkeypatch, hours):
+    monkeypatch.setattr(runner, "now", lambda: datetime(2026, 12, 30, tzinfo=timezone.utc) + timedelta(hours=hours))
+    count = {"adverts": [{"status": 9, "advert_list": [{"advertId": 101}]}]}
+    async with m() as s:  # новая сессия на каждый проход — как после перезапуска
+        past = await runner._older_stats(s, 1, wb, count, {101: 9}, TODAY.isoformat())
+        if past:
+            await runner.ad_history.store(s, 1, past[0], past[3], [], past[1], past[2], TODAY.isoformat(), backfill=True)
+        await s.commit()
+        mark = await s.get(AppSetting, "ads_history:1")
+    return past, mark.value if mark else None
+
+
+@pytest.mark.parametrize("error", [WBError("500"), ValueError("кривой ответ")])
+def test_unavailable_window_is_deferred_after_bounded_tries(tmp_path, monkeypatch, error):
+    m = setup(tmp_path)
+
+    async def go():
+        bad = Only(error)
+        for _ in range(20):  # проходы подряд: пауза не даёт долбить WB и быстро сдаться
+            assert await older(m, bad, monkeypatch, 0) == (None, None)
+        assert len(bad.asked) == 1
+        await older(m, bad, monkeypatch, 1)
+        past, mark = await older(m, bad, monkeypatch, 3)
+        first = bad.asked[0][1:]
+        assert len(bad.asked) == runner.OLDER_TRIES and mark == first[0] and past[1:3] == first
+        owed, _, done = await state(m)
+        assert len(owed) == 31 and not done  # пробелы явные, ни один день не полный
+        nxt, _ = await older(m, Only([]), monkeypatch, 4)  # история идёт дальше без задержки
+        assert nxt[2] < first[0]
+        async with m() as s:
+            assert await s.get(AppSetting, "ads_history_fail:1") is None
+        clock(monkeypatch, 5)  # отложенное догружает обычный повтор
+        wb = WB([], [raw(101, first[1], 10, 70)])  # сначала спросят более старое окно (пустой ответ выше)
+        await cycle(m, wb)
+        await cycle(m, wb)
+        assert wb.asked[1][2] == first[1]
+        owed, spend, done = await state(m)
+        assert (first[1], 101) not in owed and spend == {first[1]: 70} and first[1] in done
+    run(go())
+
+
+@pytest.mark.parametrize("error", [WBWait("рано"), WBLimited("лимит")])
+def test_limit_waiting_never_skips_window(tmp_path, monkeypatch, error):
+    m = setup(tmp_path)
+
+    async def go():
+        wb = Only(error)
+        for hour in range(0, 200, 10):
+            assert await older(m, wb, monkeypatch, hour) == (None, None)
+        assert len(wb.asked) == 20 and not (await state(m))[0]
+    run(go())
+
+
+def test_legacy_mark_is_requested_kept_until_confirmed_and_not_doubled(tmp_path, monkeypatch):
+    m = setup(tmp_path)
+    clock(monkeypatch)
+
+    async def go():
+        d, general, mark = ago(45), ago(46), "WB не прислал статистику кампании 2"
+        async with m() as s:
+            s.add(Seller(name="Второй", token_enc="x"))
+            s.add(AdDay(seller_id=1, nm_id=11, day=d, spend=40))
+            s.add(AdCampaignDay(seller_id=1, advert_id=2, nm_id=11, day=d, spend=40))
+            for sid in (1, 2):
+                s.add(DataDay(seller_id=sid, source="ads", day=d, complete=False, note=mark))
+            s.add(DataDay(seller_id=1, source="ads", day=general, complete=False,
+                          note="WB не прислал статистику части кампаний (2)"))
+            await s.commit()
+        wb = WB()
+        await cycle(m, wb)  # ответа нет — отметка остаётся и переезжает в очередь
+        assert wb.asked == [([2], d, d)]
+        assert await state(m) == ({(d, 2)}, {d: 40}, set())
+
+        clock(monkeypatch, 7)
+        await cycle(m, WB([raw(2, d, 11, 40)]))
+        assert await state(m) == (set(), {d: 40}, {d})  # общая отметка без номера так и осталась неполной
+        again = WB()
+        await cycle(m, again)
+        assert again.asked == [] and (await state(m))[1] == {d: 40}
+        async with m() as s:
+            other = await s.get(DataDay, (2, "ads", d))
+            assert (other.complete, other.note) == (False, mark)
+        assert await state(m, seller=2) == (set(), {}, set())
     run(go())
