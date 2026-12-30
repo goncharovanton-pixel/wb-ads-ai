@@ -1,5 +1,6 @@
 """Автовыпуск (agents-hq#405): настоящие git, SSH-подпись и SQLite; Docker и CI — заглушки. Без сети."""
 import argparse
+import hashlib
 import importlib.util
 import io
 import json
@@ -40,6 +41,16 @@ class FakeDocker:
         self.fail = set()
         self.calls = []
         self.tags = {}
+        self.code = {}
+
+    def image_id(self, name):
+        return self.tags.get(name, "")
+
+    def files(self):
+        return self.code
+
+    def dry_running(self):
+        return "dry_running" not in self.fail
 
     def current(self):
         return (self.running, self.images[self.running]) if self.running else None
@@ -115,6 +126,7 @@ class World:
         pub = (tmp / "owner.pub").read_text().split()
         (etc / "allowed_signers").write_text(f'owner namespaces="git" {pub[0]} {pub[1]}\n')
         self.docker = FakeDocker(state)
+        self.docker.images["old"] = self.sha  # на сервере доказанная версия v1
         self.ci_code = None
         self.now = 1_000_000
         cfg = {"app": str(self.app), "state": str(state), "url": str(self.origin), "image": "wb-ads-ai-app"}
@@ -296,7 +308,7 @@ def test_interrupted_switch_halts(w):
 def test_manual_change_halts(w):
     w.approve(1)
     assert w.r.run() == "ok"
-    w.docker.running = "old"
+    w.docker.running, w.docker.images["old"] = "old", ""  # ручная сборка метки не имеет
     w.sha = w.commit("v2")
     w.approve(2)
     assert w.r.run() == "manual_change"
@@ -325,6 +337,7 @@ def test_parallel_run_is_busy(w):
 
 
 def test_status_is_closed_format(w):
+    w.docker.images["old"] = ""  # образ без метки и без подтверждения
     s = w.r.status()
     assert set(s) == {"project", "approved_sha", "running_sha", "ci", "checked_at", "health", "last_attempt",
                       "blocker"}
@@ -609,9 +622,9 @@ def test_default_tag_failure_is_not_success(w, fail):
     assert w.r.run() == "default_tag"
     assert w.r.run() == "default_tag"  # следующий cron ничего не делает
     assert w.docker.calls.count("up") == (2 if fail else 1)
-    assert w.r.ack() is False
+    assert w.r.ack() == "default_tag"
     w.docker.tag = real
-    assert w.r.ack() is True
+    assert w.r.ack() == "ok"
     assert w.docker.tags["wb-ads-ai-app"] == w.docker.running
     assert w.r.load()["blocker"] == "none"
 
@@ -625,3 +638,192 @@ def test_url_with_credentials_is_not_stored(w, tmp_path):
     with pytest.raises(SystemExit) as e:
         rel.install(args, P, docker=w.docker)
     assert "synthetic" not in str(e.value) and not P.etc.exists()
+
+
+# ---------- agents-hq#418: без даунгрейда и без ложного ack ----------
+
+def two_versions(w):
+    a = w.sha
+    return a, w.commit("v2")
+
+
+@pytest.mark.parametrize("state", [{}, {"last_seq": 1}], ids=["empty", "after-install"])
+def test_older_candidate_than_running_refused_on_first_release(w, state):
+    a, b = two_versions(w)
+    w.r.save(state)
+    w.docker.images["old"] = b
+    w.approve(5, sha=a)
+    assert w.r.run() == "downgrade"
+    assert w.docker.calls == [] and live(w) is None
+    assert w.r.run() == "idle"
+
+
+@pytest.mark.parametrize("label", ["", "f" * 40], ids=["unlabeled", "sha-not-in-main"])
+def test_unproven_running_version_fails_closed(w, label):
+    w.docker.images["old"] = label
+    w.approve(1)
+    assert w.r.run() == "unknown_version"
+    assert w.r.run() == "unknown_version"  # разрешение не израсходовано, но ничего не выпускается
+    assert w.docker.calls == [] and live(w) is None
+    assert "deployed_sha" not in w.r.load()
+
+
+def test_running_version_is_rechecked_at_switch(w):
+    a, b = two_versions(w)
+    w.approve(1, sha=a)
+    during_rehearse(w, lambda: w.docker.images.__setitem__("old", b))
+    assert w.r.run() == "downgrade"
+    before_switch(w, None)
+
+
+def code_of(text="v1"):
+    return {"app/x.py": hashlib.sha256(text.encode()).hexdigest()}
+
+
+@pytest.fixture
+def manual(w):
+    """Версия, выложенная вручную: образ без метки, код в контейнере = дереву SHA."""
+    (w.origin / "app").mkdir()
+    (w.origin / "app" / "x.py").write_text("v1")
+    w.sha = w.commit("code")
+    w.docker.images["old"] = ""
+    w.docker.tags["wb-ads-ai-app"] = "old"
+    w.docker.code = code_of()
+    return w
+
+
+def test_init_proves_manual_version_then_releases(manual):
+    w = manual
+    first = w.sha
+    w.approve(1)
+    assert w.r.run() == "unknown_version"
+    assert w.r.init(first) == "ok"
+    assert w.docker.calls == []  # init ничего не выпускает
+    assert w.r.status()["running_sha"] == first and w.r.status()["blocker"] == "none"
+    w.sha = w.commit("v2")
+    w.approve(2)
+    assert w.r.run() == "ok"
+
+
+def test_failed_first_release_keeps_proven_sha_of_unlabeled_image(manual):
+    w = manual
+    first = w.sha
+    assert w.r.init(first) == "ok"
+    w.sha = w.commit("v2")
+    w.approve(1)
+    w.docker.fail.add("health")
+    assert w.r.run() == "health"
+    assert w.r.load()["deployed_sha"] == first
+    w.docker.fail.clear()
+    w.approve(2)
+    assert w.r.run() == "ok"
+
+
+@pytest.mark.parametrize("broken,code", [
+    ("code", "wrong_sha"), ("extra", "wrong_sha"), ("unreadable", "wrong_sha"), ("short", "wrong_sha"),
+    ("branch", "wrong_sha"), ("label", "wrong_sha"), ("stopped", "no_app"), ("dry_running", "unsafe_dry_run"),
+    ("health", "unhealthy"), ("default", "default_tag")])
+def test_init_refusals_record_nothing(manual, broken, code):
+    w = manual
+    sha = w.sha
+    if broken == "code":
+        w.docker.code = code_of("other")
+    elif broken == "extra":
+        w.docker.code |= {"app/stale.py": "0"}
+    elif broken == "unreadable":
+        w.docker.code = {}
+    elif broken == "short":
+        sha = sha[:12]
+    elif broken == "branch":
+        sh(w.origin, "git", "checkout", "-qb", "feature")
+        sha = w.commit("pr")
+        sh(w.origin, "git", "checkout", "-q", "main")
+    elif broken == "label":
+        w.docker.images["old"] = "f" * 40
+    elif broken == "stopped":
+        w.docker.running = None
+    elif broken == "default":
+        w.docker.tags["wb-ads-ai-app"] = "new"
+    elif broken == "health":
+        w.docker.healthy = lambda: False
+    else:
+        w.docker.fail.add(broken)
+    assert w.r.init(sha) == code
+    assert "deployed_sha" not in w.r.load()
+    assert w.r.load()["last_attempt"].endswith(f"init:{code}")
+
+
+def halted(w):
+    """Остановка rollback_failed: подтверждён B, last_seq=2, работает B."""
+    a, b = two_versions(w)
+    w.docker.images["old"] = b
+    w.docker.tags["wb-ads-ai-app"] = "old"
+    w.r.state_dir.mkdir(exist_ok=True)
+    w.r.save({"blocker": "rollback_failed", "deployed_sha": b, "deployed_image": "old", "last_seq": 2})
+    return a, b
+
+
+@pytest.mark.parametrize("broken,code", [
+    ("stopped", "no_app"), ("unlabeled", "unknown_version"), ("older", "wrong_sha"), ("foreign", "wrong_sha"),
+    ("contradiction", "unknown_version"), ("dry_running", "unsafe_dry_run"), ("health", "unhealthy"),
+    ("tag", "default_tag"), ("tag_ignored", "default_tag"), ("github", "fetch")])
+def test_ack_refuses_and_keeps_halt(w, broken, code):
+    a, b = halted(w)
+    if broken == "stopped":
+        w.docker.running = None
+    elif broken in ("unlabeled", "older", "foreign"):
+        w.docker.running = "new"
+        w.docker.images["new"] = {"unlabeled": "", "older": a, "foreign": "f" * 40}[broken]
+    elif broken == "contradiction":
+        w.docker.images["old"] = a
+    elif broken == "health":
+        w.docker.healthy = lambda: False
+    elif broken == "tag":
+        w.docker.tag = lambda image, name: False
+    elif broken == "tag_ignored":  # docker tag «успешен», а образ по умолчанию прежний
+        w.docker.tags["wb-ads-ai-app"] = "new"
+        w.docker.tag = lambda image, name: True
+    elif broken == "github":
+        w.r.cfg["url"] = str(w.tmp / "nowhere")
+    else:
+        w.docker.fail.add(broken)
+    for _ in range(2):
+        assert w.r.ack() == code
+        st = w.r.load()
+        assert (st["blocker"], st["deployed_sha"], st["last_seq"]) == ("rollback_failed", b, 2)
+        assert st["last_attempt"].endswith(f"ack:{code}")
+    w.approve(3, sha=b)
+    assert w.r.run() == "rollback_failed"
+    assert w.docker.calls == []
+
+
+@pytest.mark.parametrize("running", ["confirmed", "newer"])
+def test_ack_recovers_on_safe_proven_version(w, running):
+    a, b = halted(w)
+    expected = b
+    if running == "newer":
+        expected = w.commit("v3")
+        w.docker.running, w.docker.images["new"] = "new", expected
+    assert w.r.ack() == "ok"
+    st = w.r.load()
+    assert (st["blocker"], st["deployed_sha"], st["last_seq"]) == ("none", expected, 2)
+    assert w.docker.tags["wb-ads-ai-app"] == w.docker.running
+    assert w.docker.calls == []
+
+
+def test_ack_and_init_wait_for_running_release(w):
+    import fcntl
+    halted(w)
+    with open(w.r.state_dir / "lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        assert w.r.ack() == "busy" and w.r.init(w.sha) == "busy"
+    assert w.r.load()["blocker"] == "rollback_failed"
+
+
+def test_running_code_hashes_match_repository_layout(tmp_path):
+    (tmp_path / "app" / "__pycache__").mkdir(parents=True)
+    (tmp_path / "app" / "a.py").write_text("a")
+    (tmp_path / "app" / "__pycache__" / "a.pyc").write_text("x")
+    (tmp_path / "requirements.txt").write_text("r")
+    out = subprocess.run([sys.executable, "-c", rel.HASHES], cwd=tmp_path, check=True, capture_output=True, text=True)
+    assert set(json.loads(out.stdout)) == {"app/a.py", "requirements.txt"}

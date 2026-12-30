@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Автовыпуск WB Ads: сервер сам забирает ровно тот SHA, который владелец разрешил подписанным тегом.
 
-Команды (на сервере, под root): install | dry-run | status | run | disable | ack
+Команды (на сервере, под root): install | init | dry-run | status | run | disable | ack
 Подробно — docs/auto-release.md. Только стандартная библиотека.
 
 Правило одно: всё, что не доказано (подпись, происхождение из main, CI, копия базы, DRY_RUN, версия в
 контейнере), считается отказом. Секреты и .env не читаются и не печатаются; наружу — только коды и SHA.
 """
 import argparse
+import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -44,12 +46,21 @@ async def go():
 asyncio.run(go())
 """
 
+# Отпечатки кода в работающем контейнере: то, что Dockerfile копирует из репозитория.
+HASHES = """
+import hashlib, json, pathlib
+files = [p for p in pathlib.Path('app').rglob('*') if p.is_file() and '__pycache__' not in p.parts]
+files += [p for p in [pathlib.Path('requirements.txt')] if p.is_file()]
+print(json.dumps({p.as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}))
+"""
+
 BLOCKERS = {
     "fetch": "GitHub недоступен (git)",
     "approval": "подписанное разрешение не прошло проверку",
     "expired": "срок разрешения истёк",
     "not_in_main": "SHA не из main",
-    "downgrade": "SHA старее уже выпущенного",
+    "downgrade": "SHA старее работающего или уже выпущенного",
+    "unknown_version": "SHA работающей версии не доказан — один раз выполните init --sha",
     "ci_unknown": "статус CI получить нельзя",
     "ci_failed": "обязательный CI не зелёный для этого дерева",
     "disk": "мало места",
@@ -66,6 +77,12 @@ BLOCKERS = {
     "default_tag": "образ по умолчанию не переназначен: обычный docker compose up поднял бы не ту версию",
     "rollback_failed": "откат не удался — нужна помощь, базу не восстанавливали",
     "interrupted": "выпуск прерван на переключении — проверьте сервер и выполните ack",
+    # почему ack или init отказали (остановка при этом не снимается)
+    "busy": "идёт другой проход — повторите позже",
+    "no_app": "приложение не запущено",
+    "wrong_sha": "SHA не из main, старее подтверждённого или не совпадает с кодом в контейнере",
+    "unsafe_dry_run": "в работающем контейнере DRY_RUN не true",
+    "unhealthy": "работающая версия не отвечает на health",
 }
 # Эти коды останавливают всё до ручного ack.
 HALT = ("rollback_failed", "interrupted", "manual_change", "default_tag")
@@ -141,6 +158,23 @@ class Docker:
                  "-f", str(self.app / "docker-compose.yml"), "config", "--images", "app"])
         names = r.stdout.split()
         return names[0] if r.returncode == 0 and len(names) == 1 else ""
+
+    def image_id(self, name: str) -> str:
+        r = run(["docker", "image", "inspect", "-f", "{{.Id}}", name])
+        return "" if r.returncode else r.stdout.strip()
+
+    def files(self) -> dict:
+        """{путь: sha256} кода в работающем контейнере; {} — прочитать не удалось."""
+        r = self._compose("exec", "-T", "app", "python", "-c", HASHES)
+        try:
+            return json.loads(r.stdout) if r.returncode == 0 else {}
+        except ValueError:
+            return {}
+
+    def dry_running(self) -> bool:
+        r = self._compose("exec", "-T", "app", "python", "-c",
+                          "from app.config import settings; print(settings.dry_run)")
+        return r.returncode == 0 and r.stdout.strip() == "True"
 
     def build(self, src: Path, tag: str, sha: str) -> str:
         if run(["docker", "build", "-q", "--label", f"wb.sha={sha}", "-t", tag, str(src)]).returncode:
@@ -306,7 +340,7 @@ class Release:
         cur = self.docker.current()
         return {"project": PROJECT,
                 "approved_sha": st.get("approved_sha") or "unknown",
-                "running_sha": (cur and cur[1]) or "unknown",
+                "running_sha": self.running_sha(cur, st) or "unknown",
                 "ci": st.get("ci", "unknown"),
                 "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())),
                 "health": "unknown" if not cur else ("ok" if self.docker.healthy() else "bad"),
@@ -334,30 +368,54 @@ class Release:
         if run(["git", "--git-dir", str(self.repo), "merge-base", "--is-ancestor", sha, "main"]).returncode:
             raise Refuse("not_in_main")
         done = st.get("deployed_sha")
-        if done and run(["git", "--git-dir", str(self.repo), "merge-base", "--is-ancestor", done, sha]).returncode:
+        if done and not self.ancestor(done, sha):
             raise Refuse("downgrade", final=True)
         self.ci(self.cfg, self.repo, sha)
         st["ci"] = "success"
 
-    def preflight(self, st: dict):
+    def ancestor(self, old: str, new: str) -> bool:
+        return run(["git", "--git-dir", str(self.repo), "merge-base", "--is-ancestor", old, new]).returncode == 0
+
+    @staticmethod
+    def running_sha(cur, st: dict) -> str:
+        """Доказанный SHA работающей версии: метка нашей сборки или образ, подтверждённый раньше. Иначе ""."""
+        if not cur:
+            return ""
+        image, label = cur
+        if image == st.get("deployed_image"):
+            known = st.get("deployed_sha", "")
+            return known if label in ("", known) else ""
+        return label
+
+    def preflight(self, st: dict, sha: str):
+        """(id работающего образа, его доказанный SHA). Кандидат sha не может быть старее."""
         if not (self.app / ".env").is_file() or not self.db.is_file():
             raise Refuse("config")
         cur = self.docker.current()
         if not cur:  # откатываться было бы некуда
             raise Refuse("config")
-        if st.get("deployed_sha") and cur[1] != st["deployed_sha"]:
+        running = self.running_sha(cur, st)
+        if st.get("deployed_sha") and running != st["deployed_sha"]:
             raise Refuse("manual_change")
+        if not running or not self.ancestor(running, "main"):
+            raise Refuse("unknown_version")  # не угадываем: нужна проверенная инициализация
+        if not self.ancestor(running, sha):
+            raise Refuse("downgrade", final=True)
         need = self.db.stat().st_size * 4 // (1 << 20) + MIN_FREE_MB
         if shutil.disk_usage(self.state_dir).free // (1 << 20) < need:
             raise Refuse("disk")
-        return cur
+        return cur[0], running
 
-    def source(self, sha: str, work: Path) -> Path:
+    def unpack(self, sha: str, work: Path) -> Path:
         src, tar = work / "src", work / "src.tar"
         src.mkdir()
         git(self.repo, "archive", "--format=tar", "-o", str(tar), sha)
         if run(["tar", "-xf", str(tar), "-C", str(src)]).returncode:
             raise Refuse("build", final=True)
+        return src
+
+    def source(self, sha: str, work: Path) -> Path:
+        src = self.unpack(sha, work)
         for name in INFRA:
             want, have = src / name, self.app / name
             if want.is_file() != have.is_file() or (want.is_file() and want.read_bytes() != have.read_bytes()):
@@ -410,7 +468,7 @@ class Release:
         return self.docker.up() and self.confirmed(previous_id)
 
     def deploy(self, a: dict, st: dict) -> None:
-        current_image, _ = self.preflight(st)
+        current_image, current_sha = self.preflight(st, a["sha"])
         default = self.cfg["image"]
         with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
             work = Path(tmp)
@@ -435,17 +493,15 @@ class Release:
             raise Refuse("dry_run", final=True)
         self.backup(a["seq"])  # свежая копия прямо перед переключением
         self.recheck(a, st, current_image)  # последним: всё выше могло занять много времени
+        # последняя подтверждённая версия переживает любой исход переключения
+        st.update(deployed_sha=current_sha, deployed_image=current_image)
         self.switch(a, st, image)
         if self.docker.up() and self.confirmed(image):
-            st.update(deployed_sha=a["sha"], blocker="none")
+            st.update(deployed_sha=a["sha"], deployed_image=image, blocker="none")
             if not self.docker.tag(image, default):  # иначе обычный `docker compose up` вернёт старую версию
                 raise Refuse("default_tag", final=True)
             return
         if self.rollback(previous, current_image):
-            st.pop("deployed_sha", None)  # на сервере прежний образ; его SHA берём только из метки
-            cur = self.docker.current()
-            if cur and cur[1]:
-                st["deployed_sha"] = cur[1]
             if not self.docker.tag(previous, default):
                 raise Refuse("default_tag", final=True)
             raise Refuse("health", final=True)
@@ -457,7 +513,7 @@ class Release:
         if self.next_approval(st)[0] != a:  # отозвано, заменено, ключ больше не тот
             raise Refuse("revoked")
         self.check(a, st)  # срок, main, монотонность, свежий CI
-        if self.preflight(st)[0] != current_image:
+        if self.preflight(st, a["sha"])[0] != current_image:
             raise Refuse("manual_change")
         if a["expires"] < self.clock():  # сами проверки тоже занимают время
             raise Refuse("expired", final=True)
@@ -491,26 +547,98 @@ class Release:
         else:
             write_durable(p, text)
 
-    def ack(self) -> bool:
-        """Владелец проверил сервер. Блокер снимается, только если образ по умолчанию = работающему."""
-        st = self.load()
-        cur = self.docker.current()
-        if cur and not self.docker.tag(cur[0], self.cfg["image"]):
-            return False
-        st["blocker"] = "none"
-        st.pop("deployed_sha", None)
-        if cur and cur[1]:
-            st["deployed_sha"] = cur[1]
-        self.save(st)
-        return True
-
-    def run(self) -> str:
-        """Один проход. Возвращает код: idle | ok | код из BLOCKERS | busy."""
+    # --- команды владельца ---
+    @contextlib.contextmanager
+    def locked(self):
+        """True, если мы единственный исполнитель."""
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with open(self.state_dir / "lock", "w") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                yield False
+                return
+            yield True
+
+    def safe_running(self):
+        """Работающий контейнер с DRY_RUN=true и ответом health — или отказ."""
+        cur = self.docker.current()
+        if not cur:
+            raise Refuse("no_app")
+        if not self.docker.dry_running():
+            raise Refuse("unsafe_dry_run")
+        if not self.docker.healthy():
+            raise Refuse("unhealthy")
+        return cur
+
+    def owner_command(self, name: str, action) -> str:
+        """Отказ ничего не меняет, кроме записи о попытке: ни остановку, ни подтверждённый SHA."""
+        with self.locked() as alone:
+            if not alone:
+                return "busy"
+            st = self.load()
+            try:
+                fetch(self.repo, self.cfg["url"])
+                action(st)
+                code = "ok"
+            except Refuse as e:
+                code = e.code
+                st = self.load()
+            st["last_attempt"] = f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.clock()))} {name}:{code}"
+            self.save(st)
+            return code
+
+    def ack(self) -> str:
+        """Владелец проверил сервер. Остановка снимается, только если работает безопасная подтверждённая версия."""
+        def action(st):
+            cur = self.safe_running()
+            sha = self.running_sha(cur, st)
+            if not sha:
+                raise Refuse("unknown_version")
+            last = st.get("deployed_sha")
+            if not self.ancestor(sha, "main") or (last and not self.ancestor(last, sha)):
+                raise Refuse("wrong_sha")
+            default = self.cfg["image"]
+            # переназначаем только после всех проверок и не верим коду возврата без сверки
+            if not self.docker.tag(cur[0], default) or self.docker.image_id(default) != cur[0]:
+                raise Refuse("default_tag")
+            if self.docker.current() != cur:
+                raise Refuse("no_app")
+            st.update(deployed_sha=sha, deployed_image=cur[0], blocker="none")
+
+        return self.owner_command("ack", action)
+
+    def init(self, sha: str) -> str:
+        """Для версии, выложенной вручную: SHA называет владелец, код в контейнере это доказывает.
+        Ничего не выпускает и остановку не снимает."""
+        def action(st):
+            if not SHA_RE.match(sha or "") or not self.ancestor(sha, "main"):
+                raise Refuse("wrong_sha")
+            cur = self.safe_running()
+            if cur[1] not in ("", sha):
+                raise Refuse("wrong_sha")
+            with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
+                src = self.unpack(sha, Path(tmp))
+                files = [p for p in (src / "app").rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+                files += [p for p in [src / "requirements.txt"] if p.is_file()]
+                want = {p.relative_to(src).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+            if not want or self.docker.files() != want:
+                raise Refuse("wrong_sha")
+            if self.docker.image_id(self.cfg["image"]) != cur[0]:
+                raise Refuse("default_tag")
+            if self.docker.current() != cur:
+                raise Refuse("no_app")
+            st.update(deployed_sha=sha, deployed_image=cur[0])
+            if st.get("blocker") == "unknown_version":
+                st["blocker"] = "none"
+
+        return self.owner_command("init", action)
+
+    # --- один проход по расписанию ---
+    def run(self) -> str:
+        """Один проход. Возвращает код: idle | ok | код из BLOCKERS | busy."""
+        with self.locked() as alone:
+            if not alone:
                 return "busy"
             st = self.load()
             if st.get("blocker") in HALT:
@@ -569,7 +697,8 @@ def install(args, paths=Paths, docker=None, apply=True) -> list:
     if args.token_file and not Path(args.token_file).is_file():
         raise SystemExit("--token-file не найден — ничего не изменено")
     plan = [f"настройки: {paths.etc}", f"программа: {paths.lib}/release.py", f"расписание: {paths.cron}",
-            "выпуск не запускается; уже существующие разрешения не применяются"]
+            "выпуск не запускается; уже существующие разрешения не применяются",
+            "перед первым выпуском один раз: init --sha <SHA выложенной вручную версии>"]
     if not apply:
         return plan
     docker = docker or Docker(app, paths.state)
@@ -605,11 +734,12 @@ def install(args, paths=Paths, docker=None, apply=True) -> list:
 
 def main(argv=None, paths=Paths) -> int:
     p = argparse.ArgumentParser(description="Автовыпуск WB Ads")
-    p.add_argument("command", choices=("install", "dry-run", "status", "run", "disable", "ack"))
+    p.add_argument("command", choices=("install", "init", "dry-run", "status", "run", "disable", "ack"))
     p.add_argument("--app", default="/root/wb-ads-ai")
     p.add_argument("--url", default=f"https://github.com/{SLUG}.git")
     p.add_argument("--key", help="открытый SSH-ключ владельца для проверки подписи")
     p.add_argument("--token-file", help="файл с токеном GitHub только на чтение (проверка CI)")
+    p.add_argument("--sha", help="init: полный SHA версии, выложенной вручную")
     args = p.parse_args(argv)
     os.umask(0o077)
     if args.command == "disable":
@@ -636,11 +766,12 @@ def main(argv=None, paths=Paths) -> int:
         print(f"будет проверен к выпуску: {a['sha']}" if a else
               ("есть только непроверяемое разрешение" if rejected else "новых разрешений нет"))
         print("(ничего не выпущено)")
-    elif args.command == "ack":
-        if not r.ack():
-            print("блокер не снят: образ по умолчанию не переназначить — проверьте Docker")
+    elif args.command in ("ack", "init"):
+        code = r.ack() if args.command == "ack" else r.init(args.sha)
+        if code != "ok":
+            print(f"отказ, ничего не изменено — {code}: {BLOCKERS.get(code, code)}")
             return 1
-        print("✓ блокер снят")
+        print("✓ блокер снят" if args.command == "ack" else "✓ версия подтверждена, выпуск не запускался")
     else:
         code = r.run()
         print(code + (f": {BLOCKERS[code]}" if code in BLOCKERS else ""))

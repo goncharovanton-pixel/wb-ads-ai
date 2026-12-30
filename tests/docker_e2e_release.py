@@ -1,7 +1,7 @@
 """Стенд автовыпуска (agents-hq#408): настоящие Docker + compose + git + SSH-подпись + SQLite; приложение и CI
 синтетические. Вручную, не в pytest и не на боевом сервере: python tests/docker_e2e_release.py
 Нужны Docker, ssh-keygen и образ python:3.12-slim. Создаёт и убирает свой compose-проект wbe2e-app."""
-import importlib.util, json, os, shutil, sqlite3, subprocess, sys, tempfile
+import importlib.util, json, os, shutil, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,7 +43,7 @@ sh(origin, "git", "config", "user.name", "t")
 def commit(msg):
     sh(origin, "git", "add", "-A"); sh(origin, "git", "commit", "-qm", msg)
     return sh(origin, "git", "rev-parse", "HEAD")
-commit("v1")
+v1 = commit("v1")
 sh(tmp, "cp", "-r", str(origin) + "/.", str(app)); shutil.rmtree(app / ".git")
 (app / ".env").write_text("DRY_RUN=false\nRELEASE_DRY_RUN=false\n")
 (app / "data").mkdir(); c = sqlite3.connect(app / "data" / "wbads.db"); c.execute("create table t(v)"); c.commit(); c.close()
@@ -80,6 +80,18 @@ try:
     ok(env_dry() == "false", "исходный контейнер: DRY_RUN=false")
 
     (origin / "app" / "v").write_text("2"); v2 = commit("v2"); approve(1, v2)
+    # версия выложена вручную, без метки: выпуск стоит до проверенной инициализации
+    code = release().run()
+    ok(code == "unknown_version" and override() is None, f"недоказанная версия ({code}): отказ")
+    code = release().init(v1)
+    ok(code == "unsafe_dry_run", f"init при DRY_RUN=false отказывает ({code})")
+    (app / ".env").write_text("DRY_RUN=false\nRELEASE_DRY_RUN=true\n")
+    compose("up", "-d", "--no-deps", "--no-build", "app"); time.sleep(3)
+    code = release().init(v2)
+    ok(code == "wrong_sha", f"init с чужим SHA отказывает ({code})")
+    code = release().init(v1)
+    ok(code == "ok" and release().docker.current()[1] == "", f"init сверил код в контейнере с v1 ({code})")
+    (app / ".env").write_text("DRY_RUN=false\nRELEASE_DRY_RUN=false\n")
     r = release(); before = (container(), override())
     real, n = r.backup, []
     def backup(seq):
@@ -117,7 +129,12 @@ try:
         pass
     ok((container(), override()) == before and r.load()["blocker"] == "interrupted", "прерывание на границе: всё прежнее, interrupted")
     ok(release().run() == "interrupted", "следующий cron стоит")
-    ok(release().ack() and release().run() == "idle", "после ack разрешение израсходовано")
+    compose("stop", "app")
+    code = release().ack()
+    ok(code == "no_app" and release().load()["blocker"] == "interrupted", f"ack без приложения ({code}): стоп остаётся")
+    release().docker.up(); time.sleep(3)
+    code = release().ack()
+    ok(code == "ok" and release().run() == "idle", f"после ack ({code}) разрешение израсходовано")
 finally:
     subprocess.run(["docker", "compose", "--project-directory", str(app), "-f", str(app / "docker-compose.yml"), "down", "-t", "1"], capture_output=True)
     ids = subprocess.run(["docker", "images", "-q", "wbe2e-app-app"], capture_output=True, text=True).stdout.split()
