@@ -34,6 +34,14 @@ a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 <div id="app" hidden>
 <div class="tabs" role="tablist"><button role="tab" data-tab="quick" aria-selected="true">Одна этикетка</button><button role="tab" data-tab="batch" aria-selected="false">Партия</button><button role="tab" data-tab="qr" aria-selected="false">QR-код</button></div>
 <div id="labels">
+<section id="packBox" hidden><details><summary>Упаковочный лист короба или палеты</summary>
+<p class="sub">Лист A4 на каждое место. Состав можно не добавлять — тогда останутся строки для записи от руки. Файл состава .xlsx или .csv до 2 МБ и 1000 строк, в первой строке: «Место», «Количество», «Артикул продавца» или «Штрихкод», по желанию «Название», «Цвет», «Размер».
+Это памятка, она не заменяет официальный стикер и QR поставки. Ничего не сохраняется.</p>
+<form id="packForm"><div class="g"><label>Номер поставки<input name="supply" maxlength="120" required></label><label>Склад<input name="warehouse" maxlength="120" required></label>
+<label>Продавец (необязательно)<input name="seller" maxlength="120"></label><label>Грузоместо<select name="kind"><option value="box">Короб</option><option value="pallet">Палета</option></select></label>
+<label>Число мест<input name="places" type="number" min="1" max="100" value="1" required></label><label>Файл состава (необязательно)<input name="file" type="file" accept=".xlsx,.csv"></label></div>
+<div class="row" style="margin-top:8px"><button>Скачать упаковочные листы (PDF)</button></div></form>
+<p id="packMsg" role="status" style="white-space:pre-line"></p></details></section>
 <section id="designBox" hidden><details id="designDetails"><summary>Свой дизайн наклейки</summary>
 <p class="sub">Блоки двигаются мышью или пальцем, за уголок меняется размер. С клавиатуры: стрелки — 1 мм, с Shift — 5 мм, с Alt — размер. Сетка — 1 мм.
 Холст показывает расположение; точный вид — в «Предпросмотре». Шаблон сохраняется вместе с макетом и применяется ко всей партии.</p>
@@ -81,4 +89,5 @@ a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 <div class="row" style="margin-top:10px"><button data-act="qr">Создать</button><a class="lk" id="qrSave" hidden>Скачать</a></div><p id="qrMsg" role="status"></p><img id="qrimg" alt="QR-код" hidden></section>
 </div></main>
 <script src="/static/labels.js"></script>
+<script src="/static/packing.js"></script>
 </body></html>
