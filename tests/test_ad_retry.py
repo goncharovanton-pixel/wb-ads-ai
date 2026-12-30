@@ -316,3 +316,56 @@ def test_legacy_mark_is_requested_kept_until_confirmed_and_not_doubled(tmp_path,
             assert (other.complete, other.note) == (False, mark)
         assert await state(m, seller=2) == (set(), {}, set())
     run(go())
+
+
+# ---- agents-hq#402: лимит WB в повторе пропусков — не неудача ----
+
+@pytest.mark.parametrize("error", [WBWait("рано"), WBLimited("лимит")])
+def test_retry_limit_changes_nothing_and_next_pass_closes_gap(tmp_path, monkeypatch, error):
+    """Наследованный пропуск с уже известным расходом и накопленной паузой: лимит не трогает ничего."""
+    m = setup(tmp_path)
+    clock(monkeypatch)
+
+    async def go():
+        d = ago(76)
+        async with m() as s:
+            s.add(AdDay(seller_id=1, nm_id=11, day=d, spend=40))
+            s.add(AdCampaignDay(seller_id=1, advert_id=101, nm_id=11, day=d, spend=40))
+            await s.commit()
+        await owe(m, (76, 101))
+        for tries in (0, 2):
+            if tries:
+                async with m() as s:
+                    s.add(AdRetry(seller_id=1, advert_id=101, day=d, tries=tries, next_at=1.0))
+                    await s.commit()
+            wb = WB(error, error)
+            await cycle(m, wb)
+            await cycle(m, wb)  # следующий проход спрашивает снова — без паузы, по одному запросу
+            assert wb.asked == [([101], d, d)] * 2
+            async with m() as s:
+                rows = [(r.tries, r.next_at) for r in await s.scalars(select(AdRetry))]
+            assert rows == ([(tries, 1.0)] if tries else [])
+            assert await state(m) == ({(d, 101)}, {d: 40}, set())
+        await cycle(m, WB([raw(101, d, 11, 40)]))  # лимит снят
+        assert await state(m) == (set(), {d: 40}, {d})
+        async with m() as s:
+            assert not (await s.scalars(select(AdRetry))).all()
+    run(go())
+
+
+@pytest.mark.parametrize("answer", [WBError("500"), [{"advertId": 101, "days": "мусор"}]])
+def test_retry_real_failure_still_backs_off(tmp_path, monkeypatch, answer):
+    m = setup(tmp_path)
+    clock(monkeypatch)
+
+    async def go():
+        await owe(m, (76, 101))
+        wb = WB(answer)
+        await cycle(m, wb)
+        await cycle(m, wb)  # пауза идёт
+        async with m() as s:
+            row = (await s.scalars(select(AdRetry))).one()
+        t = datetime(2026, 12, 30, tzinfo=timezone.utc).timestamp()
+        assert len(wb.asked) == 1 and (row.tries, row.next_at) == (1, t + ad_retry.FIRST_PAUSE)
+        assert (await state(m))[0] == {(ago(76), 101)}
+    run(go())
