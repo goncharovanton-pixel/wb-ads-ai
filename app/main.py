@@ -1368,7 +1368,7 @@ async def delete_seller(seller_id: int, user: Principal = Depends(owner), sessio
         if "seller_id" in table.c and table.name != "sellers":
             await session.execute(table.delete().where(table.c.seller_id == seller_id))
     # SQLite отдаёт освободившийся номер следующему кабинету: отметки загрузки не должны достаться ему
-    await session.execute(delete(AppSetting).where(AppSetting.key.in_((f"sales_full:{seller_id}", f"ads_history:{seller_id}", f"ozon_orders:{seller_id}"))))
+    await session.execute(delete(AppSetting).where(AppSetting.key.in_((f"sales_full:{seller_id}", f"ads_history:{seller_id}", f"ads_history_fail:{seller_id}", f"ozon_orders:{seller_id}"))))
     await audit(session, user, "Кабинет удалён", seller.name)
     await session.delete(seller)
     await session.commit()

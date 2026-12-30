@@ -570,6 +570,16 @@ class AdGap(Base):
     day: Mapped[str] = mapped_column(String(10), primary_key=True)
 
 
+class AdRetry(Base):
+    """Попытки догрузить старый пропуск рекламы (ad_retry): сколько было и когда спрашивать снова."""
+    __tablename__ = "ad_retries"
+    seller_id: Mapped[int] = mapped_column(ForeignKey("sellers.id", ondelete="CASCADE"), primary_key=True)
+    advert_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    tries: Mapped[int] = mapped_column(Integer, default=0)
+    next_at: Mapped[float] = mapped_column(Float, default=0.0)  # unix-время
+
+
 class SourceState(Base):
     """Последний успешный ответ и последняя ошибка источника данных кабинета (sales, ads, stock, finance)."""
     __tablename__ = "source_states"

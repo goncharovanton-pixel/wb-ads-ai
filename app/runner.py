@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from . import ad_history, coverage, dayspend
+from . import ad_history, ad_retry, coverage, dayspend
 from . import engine as eng
 from . import parsing
 from .bidcheck import check_bid
@@ -16,11 +16,13 @@ from .config import settings
 from .crypto import decrypt
 from .db import Session
 from .models import AppSetting, BidChange, CapPause, Cluster, Decision, Item, Product, RuleRow, Seller, now, served
-from .wb_client import ADVERTS_BATCH, WBClient, WBError, WBNetworkError, WBWait
+from .wb_client import ADVERTS_BATCH, WBClient, WBError, WBLimited, WBNetworkError, WBWait
 
 log = logging.getLogger("runner")
 RULE_FIELDS = [f.name for f in dataclasses.fields(eng.Rule)]
 AD_HISTORY_DAYS = 30
+OLDER_TRIES = 3        # неудач подряд, после которых старое окно откладывается в повторную догрузку
+OLDER_PAUSE = 3600     # с: пауза после первой неудачи, дальше удваивается
 MSK = ZoneInfo("Europe/Moscow")  # сутки, дневной бюджет и статистика WB — по Москве
 # Тяжёлая синхронизация, быстрый цикл ставок и кнопка «Обновить» не должны идти одновременно:
 # каждая пересобирает строки кампаний.
@@ -151,21 +153,26 @@ async def sync_seller(session, seller: Seller) -> int:
     history_from = (end - timedelta(days=AD_HISTORY_DAYS - 1)).isoformat()
     finished = parsing.finished_campaigns(count, history_from)  # потраченное завершёнными остаётся в истории
     advert_ids = sorted({r["advert_id"] for r in rows} | set(statuses) | set(finished))
+    days = max(1, min(31, rule.window_days))
+    begin = end - timedelta(days=days - 1)
+    history_begin = end - timedelta(days=AD_HISTORY_DAYS - 1)  # 30 дней — для прибыли за месяц
+    main_begin = min(begin, history_begin).isoformat()  # это окно перечитывается каждым проходом
     if advert_ids:
-        days = max(1, min(31, rule.window_days))
-        begin = end - timedelta(days=days - 1)
-        history_begin = end - timedelta(days=AD_HISTORY_DAYS - 1)  # 30 дней — для прибыли за месяц
-        raw = await client.fullstats(advert_ids, min(begin, history_begin).isoformat(), end.isoformat())
+        raw = await client.fullstats(advert_ids, main_begin, end.isoformat())
         stats = parsing.fullstats(raw, today=end.isoformat(), since=begin.isoformat())
         answered = {a.get("advertId") for a in raw or []}
+    # старые пропуски спрашиваем и когда кампаний в списке уже нет; все запросы — до записи в базу
+    retried = await ad_retry.fetch(session, seller.id, client, main_begin, end.isoformat())
+    if advert_ids:
         # история по кампании/товару/дню: только upsert пришедших ключей — неполный ответ и смена статуса 9 → 7 не обнуляют
         past = await _older_stats(session, seller.id, client, count, statuses, end.isoformat())
         await ad_history.store(session, seller.id, raw, advert_ids, [a for a, st in statuses.items() if st == 9],
-                              min(begin, history_begin).isoformat(), end.isoformat(), end.isoformat())
+                              main_begin, end.isoformat(), end.isoformat())
         if past:
             await ad_history.store(session, seller.id, past[0], past[3], [], past[1], past[2], end.isoformat(), backfill=True)
     else:  # рекламы нет вовсе — это подтверждённый ноль, а не пропуск; прежние незакрытые пропуски остаются
         await ad_history.store(session, seller.id, [], [], [], history_from, end.isoformat(), end.isoformat())
+    await ad_retry.apply(session, seller.id, retried, end.isoformat())
     await coverage.mark_ok(session, seller.id, "ads")
     # пропуск за сегодня: расход кампании не подтверждён, повышения, пополнения и запуск по ней не выполняются
     owed_today = await ad_history.owed_on(session, seller.id, end.isoformat())
@@ -209,7 +216,9 @@ async def sync_seller(session, seller: Seller) -> int:
 
 
 async def _older_stats(session, seller_id: int, client, count: dict, statuses: dict, today: str):
-    """Одно окно истории рекламы назад за проход, пока не наберётся период с сравнением. Сбой не мешает циклу."""
+    """Одно окно истории рекламы назад за проход, пока не наберётся период с сравнением. Сбой не мешает циклу.
+    Окно, не полученное OLDER_TRIES раза подряд (с паузами), записывается пропуском: история идёт дальше,
+    а пропуск догружает ad_retry. Счётчик лежит в базе; ожидание по лимиту WB неудачей не считается."""
     key = f"ads_history:{seller_id}"
     mark = await session.get(AppSetting, key)
     oldest = mark.value if mark and mark.value else (date.fromisoformat(today) - timedelta(days=AD_HISTORY_DAYS - 1)).isoformat()
@@ -217,11 +226,27 @@ async def _older_stats(session, seller_id: int, client, count: dict, statuses: d
     if win is None:
         return None
     ids = sorted(set(statuses) | set(parsing.finished_campaigns(count, win[0])))
-    try:
-        raw = await client.fullstats(ids, *win)
-    except WBError as e:
-        log.warning("история рекламы, seller %s: %s", seller_id, e)
+    fail = await session.get(AppSetting, f"ads_history_fail:{seller_id}")
+    tries, _, next_at = (fail.value if fail else "0:0").partition(":")
+    if now().timestamp() < float(next_at):
         return None
+    try:
+        raw = await client.fullstats(ids, *win) or []
+        parsing.ad_campaign_days(raw), parsing.ad_confirmed_days(raw)  # кривой ответ — тоже неудача
+    except (WBWait, WBLimited):
+        return None
+    except Exception as e:
+        log.warning("история рекламы, seller %s: %s", seller_id, e)
+        tries = int(tries) + 1
+        if tries < OLDER_TRIES:
+            if fail is None:
+                fail = AppSetting(key=f"ads_history_fail:{seller_id}")
+                session.add(fail)
+            fail.value = f"{tries}:{now().timestamp() + OLDER_PAUSE * 2 ** (tries - 1)}"
+            return None
+        raw = []  # дни окна помечаются неполными по всем запрошенным кампаниям
+    if fail is not None:
+        await session.delete(fail)
     if mark is None:
         mark = AppSetting(key=key)
         session.add(mark)

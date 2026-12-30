@@ -36,7 +36,7 @@ async def store(session, seller_id: int, raw: Any, asked: Iterable[int], active:
     answered = {int(adv["advertId"]) for adv in raw or [] if adv.get("advertId") is not None}
     missing = set(asked) - answered
 
-    owed = await _owed(session, seller_id, begin, end)
+    owed = await owed_pairs(session, seller_id, begin, end)
     new: set = set()
     if backfill:
         # По прошлому окну пропуск кампании не отличить от «расхода не было»: дни не считаем полными.
@@ -72,7 +72,7 @@ async def owed_on(session, seller_id: int, day: str) -> set[int]:
         AdGap.seller_id == seller_id, AdGap.day == day))).all())
 
 
-async def _owed(session, seller_id: int, begin: str, end: str) -> set:
+async def owed_pairs(session, seller_id: int, begin: str, end: str) -> set:
     """Незакрытые пропуски {(день, кампания)}: из AdGap и из отметок дней, сделанных до появления AdGap."""
     owed = {(r.day, r.advert_id) for r in (await session.scalars(select(AdGap).where(
         AdGap.seller_id == seller_id, AdGap.day >= begin, AdGap.day <= end))).all()}
@@ -170,3 +170,4 @@ def rollback_ad_history(conn) -> None:
     conn.execute(text("DROP TABLE IF EXISTS ad_campaign_days"))
     conn.execute(text("DROP TABLE IF EXISTS ad_days_legacy"))
     conn.execute(text("DROP TABLE IF EXISTS ad_gaps"))
+    conn.execute(text("DROP TABLE IF EXISTS ad_retries"))
