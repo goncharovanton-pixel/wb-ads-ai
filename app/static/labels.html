@@ -34,6 +34,14 @@ a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 <div id="app" hidden>
 <div class="tabs" role="tablist"><button role="tab" data-tab="quick" aria-selected="true">Одна этикетка</button><button role="tab" data-tab="batch" aria-selected="false">Партия</button><button role="tab" data-tab="qr" aria-selected="false">QR-код</button></div>
 <div id="labels">
+<section id="kizBox" hidden><details><summary>Свои коды маркировки (Data Matrix)</summary>
+<p class="sub">Только уже выданные вам коды. Файл .txt или .csv в UTF-8: по одному коду в строке, до 500, вместе с разделителями GS. Excel не подходит — он их теряет.
+Файл товаров (необязательно) — шаблон партии .xlsx или .csv: в «Код» EAN-13 или GTIN, тогда на этикетке будет название, артикул, цвет и размер.
+Коды не создаются, не сохраняются и никуда не отправляются. Повторы проверяются только внутри одного файла: повторную печать того же файла сервис не отслеживает.</p>
+<form id="kizForm"><div class="g"><label>Файл кодов<input name="codes" type="file" accept=".txt,.csv" required></label><label>Файл товаров (необязательно)<input name="goods" type="file" accept=".xlsx,.csv"></label>
+<label>Этикетка, мм<select name="size"><option value="58x40">58×40</option><option value="58x30">58×30</option><option value="40x30">40×30</option><option value="30x20">30×20</option></select></label></div>
+<div class="row" style="margin-top:8px"><button>Скачать этикетки (PDF)</button></div></form>
+<p id="kizMsg" role="status" style="white-space:pre-line"></p></details></section>
 <section id="designBox" hidden><details id="designDetails"><summary>Свой дизайн наклейки</summary>
 <p class="sub">Блоки двигаются мышью или пальцем, за уголок меняется размер. С клавиатуры: стрелки — 1 мм, с Shift — 5 мм, с Alt — размер. Сетка — 1 мм.
 Холст показывает расположение; точный вид — в «Предпросмотре». Шаблон сохраняется вместе с макетом и применяется ко всей партии.</p>
@@ -81,4 +89,5 @@ a.lk{color:var(--acc);min-height:44px;display:inline-flex;align-items:center}
 <div class="row" style="margin-top:10px"><button data-act="qr">Создать</button><a class="lk" id="qrSave" hidden>Скачать</a></div><p id="qrMsg" role="status"></p><img id="qrimg" alt="QR-код" hidden></section>
 </div></main>
 <script src="/static/labels.js"></script>
+<script src="/static/marking.js"></script>
 </body></html>

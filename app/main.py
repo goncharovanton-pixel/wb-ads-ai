@@ -355,7 +355,7 @@ async def terms_page():
     return FileResponse(INDEX.parent / "terms.html", headers={"Cache-Control": "no-cache"})
 
 
-STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript", "labels.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
+STATIC = {"cabinet.css": "text/css", "cabinet.js": "text/javascript", "labels.js": "text/javascript", "marking.js": "text/javascript"}  # явный список: из папки отдаём только эти файлы
 
 
 @app.get("/static/{name}")
@@ -3425,5 +3425,6 @@ app.include_router(home_api.router)
 from . import compare_api  # noqa: E402
 app.include_router(compare_api.router)
 from .labels import api as labels_api, catalog as labels_catalog, store as labels_store  # noqa: E402
-for _r in (labels_api, labels_catalog, labels_store):
+from .labels import marking as labels_marking  # noqa: E402
+for _r in (labels_api, labels_catalog, labels_store, labels_marking):
     app.include_router(_r.router)
